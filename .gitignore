@@ -1,0 +1,15 @@
+# Build & publish outputs
+bin/
+obj/
+dist/
+ui_audit/
+
+# IDE & user-specific files
+.vs/
+*.user
+*.suo
+*.cache
+
+# Local signing certificates / private keys
+*.pfx
+*.p12

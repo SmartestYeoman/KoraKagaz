@@ -1,0 +1,2052 @@
+using System.Globalization;
+using System.Windows.Interop;
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Security.Cryptography.X509Certificates;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Shapes;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
+using Wpf.Ui.Controls;
+using Button = System.Windows.Controls.Button;
+using Image = System.Windows.Controls.Image;
+using Path = System.IO.Path;
+using CheckBox = System.Windows.Controls.CheckBox;
+using ComboBox = System.Windows.Controls.ComboBox;
+using ListBox = System.Windows.Controls.ListBox;
+using MessageBox = System.Windows.MessageBox;
+using MessageBoxButton = System.Windows.MessageBoxButton;
+using MessageBoxImage = System.Windows.MessageBoxImage;
+using MessageBoxResult = System.Windows.MessageBoxResult;
+using PasswordBox = System.Windows.Controls.PasswordBox;
+using RadioButton = System.Windows.Controls.RadioButton;
+using ScrollViewer = System.Windows.Controls.ScrollViewer;
+using TextBlock = System.Windows.Controls.TextBlock;
+using TextBox = System.Windows.Controls.TextBox;
+
+namespace KoraKagaz;
+
+// ===========================================================================
+// 1. Auto-Detect PII & Keyword Permanent Redaction Dialog
+// ===========================================================================
+public sealed class RedactPiiDialog : FluentWindow
+{
+    private readonly PdfEngine _engine;
+    private readonly CheckBox _chkPan, _chkAadhaar, _chkGstin, _chkTan, _chkMobile, _chkEmail, _chkIfsc, _chkDin, _chkBank, _chkNames, _chkQr, _chkAutoOcr;
+    private readonly TextBox _keywordsBox;
+    private readonly ListBox _matchesList;
+    private readonly Image _previewPageImg;
+    private readonly Canvas _previewOverlay;
+    private readonly TextBlock _previewCaption;
+    private int _previewRenderedPage = -1;
+    private readonly TextBlock _summaryText;
+    private readonly TextBlock _auditText;
+    private readonly Button _scanBtn;
+    private readonly Button _stageBtn;
+    private readonly Button _burnBtn;
+    private readonly ObservableCollection<PiiCandidate> _candidates = [];
+    private readonly CancellationTokenSource _scanCts = new();
+    private bool _isClosed;
+    private bool _isScanning;
+
+    public bool StageOnPageRequested { get; private set; }
+    public List<RedactionRegion> SelectedRedactions { get; } = [];
+    public List<string> SelectedTerms { get; } = [];
+    public List<int> FailedOcrPages { get; } = [];
+
+    public RedactPiiDialog(PdfEngine engine)
+    {
+        _engine = engine;
+        Grid body = DialogChrome.CreateShell(this, "Permanent PII & Keyword Redaction", 880, 610, resizable: true);
+        Closed += (_, _) => { _isClosed = true; _scanCts.Cancel(); _scanCts.Dispose(); };
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var checksWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        _chkPan = MakeCheck("PAN", true);
+        _chkAadhaar = MakeCheck("Aadhaar (Verhoeff)", true);
+        _chkGstin = MakeCheck("GSTIN", true);
+        _chkTan = MakeCheck("TAN", true);
+        _chkDin = MakeCheck("DIN / UDIN / CIN", true);
+        _chkMobile = MakeCheck("Mobile / Phone", true);
+        _chkEmail = MakeCheck("Email", true);
+        _chkIfsc = MakeCheck("IFSC", false);
+        _chkBank = MakeCheck("Bank A/C, UPI & IDs", true);
+        _chkNames = MakeCheck("Client Names & Addresses", true);
+        _chkQr = MakeCheck("QR Codes", true);
+        _chkAutoOcr = MakeCheck("Auto-OCR scanned pages", true);
+        foreach (CheckBox cb in new[] { _chkPan, _chkAadhaar, _chkGstin, _chkTan, _chkDin, _chkMobile, _chkEmail, _chkIfsc, _chkBank, _chkNames, _chkQr, _chkAutoOcr })
+            checksWrap.Children.Add(cb);
+        Grid.SetRow(checksWrap, 0);
+        body.Children.Add(checksWrap);
+
+        var kwPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+        _keywordsBox = new TextBox();
+        var profRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        var profLbl = new TextBlock { Text = "Saved Profile:", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.8, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) };
+        DockPanel.SetDock(profLbl, Dock.Left);
+        var profCombo = new ComboBox { FontSize = 11.8, ItemsSource = RedactionProfileStore.LoadAll(), Margin = new Thickness(0, 0, 6, 0) };
+        if (profCombo.Items.Count > 0) profCombo.SelectedIndex = 0;
+        var saveProfBtn = new Button { Content = "Save Profile", Padding = new Thickness(8, 3, 8, 3), FontSize = 11.2, Margin = new Thickness(0, 0, 4, 0) };
+        var delProfBtn = new Button { Content = "Del", Padding = new Thickness(7, 3, 7, 3), FontSize = 11.2 };
+        DockPanel.SetDock(delProfBtn, Dock.Right);
+        DockPanel.SetDock(saveProfBtn, Dock.Right);
+        profRow.Children.Add(profLbl);
+        profRow.Children.Add(delProfBtn);
+        profRow.Children.Add(saveProfBtn);
+        profRow.Children.Add(profCombo);
+
+        profCombo.SelectionChanged += (_, _) =>
+        {
+            if (profCombo.SelectedItem is not RedactionProfile rp) return;
+            _chkPan.IsChecked = rp.Pan; _chkAadhaar.IsChecked = rp.Aadhaar; _chkGstin.IsChecked = rp.Gstin;
+            _chkTan.IsChecked = rp.Tan; _chkDin.IsChecked = rp.DinUdinCin; _chkMobile.IsChecked = rp.Mobile;
+            _chkEmail.IsChecked = rp.Email; _chkIfsc.IsChecked = rp.Ifsc; _chkBank.IsChecked = rp.BankAndUpi;
+            _chkNames.IsChecked = rp.ClientNamesAddresses; _chkQr.IsChecked = rp.QrCodes; _chkAutoOcr.IsChecked = rp.AutoOcr;
+            if (!rp.IsBuiltIn) _keywordsBox.Text = rp.CustomKeywordsCsv;
+        };
+        saveProfBtn.Click += (_, _) =>
+        {
+            string name = $"Profile {DateTime.Now:ddMMM_HHmm}";
+            var dlgName = new NoteInputDialog { Owner = this, Title = "Save Redaction Profile Name" };
+            if (dlgName.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlgName.NoteText))
+                name = dlgName.NoteText.Trim().Split('\n')[0];
+            else return;
+            try
+            {
+                RedactionProfileStore.SaveUserProfile(new RedactionProfile(
+                    name, _chkPan.IsChecked == true, _chkAadhaar.IsChecked == true, _chkGstin.IsChecked == true,
+                    _chkTan.IsChecked == true, _chkDin.IsChecked == true, _chkMobile.IsChecked == true,
+                    _chkEmail.IsChecked == true, _chkIfsc.IsChecked == true, _chkBank.IsChecked == true,
+                    _chkNames.IsChecked == true, _chkQr.IsChecked == true, _chkAutoOcr.IsChecked == true,
+                    true, _keywordsBox.Text.Trim()));
+                profCombo.ItemsSource = RedactionProfileStore.LoadAll();
+                profCombo.SelectedIndex = profCombo.Items.Count - 1;
+            }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Save Profile", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        };
+        delProfBtn.Click += (_, _) =>
+        {
+            if (profCombo.SelectedItem is RedactionProfile rp && !rp.IsBuiltIn)
+            {
+                try
+                {
+                    if (RedactionProfileStore.DeleteUserProfile(rp.Name))
+                    {
+                        profCombo.ItemsSource = RedactionProfileStore.LoadAll();
+                        if (profCombo.Items.Count > 0) profCombo.SelectedIndex = 0;
+                    }
+                }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, "Delete Profile", MessageBoxButton.OK, MessageBoxImage.Warning); }
+            }
+        };
+        kwPanel.Children.Add(profRow);
+        kwPanel.Children.Add(DialogChrome.SectionLabel("Custom words / client names to redact (comma-separated, optional):"));
+        kwPanel.Children.Add(_keywordsBox);
+        Grid.SetRow(kwPanel, 1);
+        body.Children.Add(kwPanel);
+
+        var ocrLangRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+        ocrLangRow.Children.Add(new TextBlock { Text = "OCR Language (Scans):", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) });
+        var ocrLangChoices = PdfOcrService.GetLanguageChoices();
+        var ocrLangCombo = new ComboBox { Width = 310, FontSize = 12 };
+        int selLangIdx = 0;
+        for (int li = 0; li < ocrLangChoices.Count; li++)
+        {
+            ocrLangCombo.Items.Add(ocrLangChoices[li].DisplayName);
+            if (ocrLangChoices[li].Tag.Equals(PdfOcrService.DefaultLanguageTag, StringComparison.OrdinalIgnoreCase))
+                selLangIdx = li;
+        }
+        if (ocrLangCombo.Items.Count > 0) ocrLangCombo.SelectedIndex = selLangIdx;
+        ocrLangCombo.SelectionChanged += (_, _) =>
+        {
+            if (ocrLangCombo.SelectedIndex >= 0 && ocrLangCombo.SelectedIndex < ocrLangChoices.Count)
+                PdfOcrService.DefaultLanguageTag = ocrLangChoices[ocrLangCombo.SelectedIndex].Tag;
+        };
+        ocrLangRow.Children.Add(ocrLangCombo);
+        kwPanel.Children.Add(ocrLangRow);
+
+        var scanRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        _scanBtn = new Button { Content = "Scan PDF for Matches", Padding = new Thickness(14, 6, 14, 6), FontWeight = FontWeights.SemiBold };
+        _scanBtn.Click += async (_, _) => await RunScanAsync();
+        DockPanel.SetDock(_scanBtn, Dock.Left);
+
+        var toggleAllBtn = new Button { Content = "Select / Deselect All", Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(8, 0, 0, 0) };
+        toggleAllBtn.Click += (_, _) => ToggleAllCandidates();
+        DockPanel.SetDock(toggleAllBtn, Dock.Left);
+
+        _summaryText = new TextBlock
+        {
+            Text = "Click 'Scan PDF for Matches' to preview detections before burning.",
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Opacity = 0.78,
+            FontSize = 12,
+            Margin = new Thickness(12, 0, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        scanRow.Children.Add(_scanBtn);
+        scanRow.Children.Add(toggleAllBtn);
+        scanRow.Children.Add(_summaryText);
+        Grid.SetRow(scanRow, 2);
+        body.Children.Add(scanRow);
+
+        var contentSplit = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        contentSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.18, GridUnitType.Star), MinWidth = 310 });
+        contentSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        contentSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.82, GridUnitType.Star), MinWidth = 240 });
+
+        _matchesList = new ListBox
+        {
+            ItemsSource = _candidates
+        };
+        _matchesList.ItemTemplate = BuildCandidateTemplate();
+        _matchesList.SelectionChanged += (_, _) => RefreshPiiPagePreview(_matchesList.SelectedItem as PiiCandidate);
+        _matchesList.AddHandler(CheckBox.ClickEvent, new RoutedEventHandler((_, _) => RefreshPiiPagePreview(_matchesList.SelectedItem as PiiCandidate)));
+        Grid.SetColumn(_matchesList, 0);
+        contentSplit.Children.Add(_matchesList);
+
+        var previewCard = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8)
+        };
+        previewCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
+        previewCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        var prevDock = new DockPanel();
+        _previewCaption = new TextBlock
+        {
+            Text = "Live Match Preview — click any match to inspect on page",
+            FontSize = 11.2,
+            FontWeight = FontWeights.SemiBold,
+            Opacity = 0.80,
+            Margin = new Thickness(0, 0, 0, 6),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        DockPanel.SetDock(_previewCaption, Dock.Top);
+        prevDock.Children.Add(_previewCaption);
+
+        _previewPageImg = new Image { Stretch = Stretch.Uniform };
+        RenderOptions.SetBitmapScalingMode(_previewPageImg, BitmapScalingMode.HighQuality);
+        _previewOverlay = new Canvas { IsHitTestVisible = false };
+        var imgOverlayGrid = new Grid { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        imgOverlayGrid.Children.Add(_previewPageImg);
+        imgOverlayGrid.Children.Add(_previewOverlay);
+        var stageBorder = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(235, 237, 242)),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(4),
+            ClipToBounds = true,
+            Child = imgOverlayGrid
+        };
+        _previewPageImg.SizeChanged += (_, _) => RedrawPiiPreviewBoxes(_matchesList.SelectedItem as PiiCandidate);
+        prevDock.Children.Add(stageBorder);
+        previewCard.Child = prevDock;
+        Grid.SetColumn(previewCard, 2);
+        contentSplit.Children.Add(previewCard);
+
+        Grid.SetRow(contentSplit, 3);
+        body.Children.Add(contentSplit);
+        Loaded += (_, _) => RefreshPiiPagePreview(null);
+
+        var footerDock = new DockPanel { LastChildFill = false };
+        _auditText = new TextBlock
+        {
+            Text = "Audit: Ready",
+            FontSize = 11.5,
+            Opacity = 0.78,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 220
+        };
+        DockPanel.SetDock(_auditText, Dock.Left);
+
+        var footerBtns = new StackPanel { Orientation = Orientation.Horizontal };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+        _burnBtn = new Button { Content = "Burn Directly", IsEnabled = false, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+        _burnBtn.Click += (_, _) => ConfirmBurn(stageOnPage: false);
+        _stageBtn = new Button { Content = "Stage on Page (Live Preview)", IsDefault = true, IsEnabled = false, Padding = new Thickness(14, 6, 14, 6), FontWeight = FontWeights.SemiBold };
+        _stageBtn.Click += (_, _) => ConfirmBurn(stageOnPage: true);
+        footerBtns.Children.Add(cancelBtn);
+        footerBtns.Children.Add(_burnBtn);
+        footerBtns.Children.Add(_stageBtn);
+        DockPanel.SetDock(footerBtns, Dock.Right);
+
+        footerDock.Children.Add(_auditText);
+        footerDock.Children.Add(footerBtns);
+        Grid.SetRow(footerDock, 4);
+        body.Children.Add(footerDock);
+    }
+
+    private static CheckBox MakeCheck(string text, bool isChecked)
+        => new() { Content = text, IsChecked = isChecked, Margin = new Thickness(0, 0, 14, 6) };
+
+    private static DataTemplate BuildCandidateTemplate()
+    {
+        var factory = new FrameworkElementFactory(typeof(CheckBox));
+        factory.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.Selected)));
+        factory.SetBinding(CheckBox.ContentProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.DisplayLine)));
+        factory.SetValue(CheckBox.MarginProperty, new Thickness(2, 3, 2, 3));
+        return new DataTemplate { VisualTree = factory };
+    }
+
+    internal async Task RunScanAsync()
+    {
+        if (_isScanning || _isClosed) return;
+        _isScanning = true;
+        _scanBtn.IsEnabled = false;
+        string prevOcrLang = PdfOcrService.DefaultLanguageTag;
+        try
+        {
+            var keywords = _keywordsBox.Text
+                .Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(s => s.Trim())
+                .Where(s => s.Length >= 2)
+                .ToList();
+
+            var opts = new PiiScanOptions(
+                Pan: _chkPan.IsChecked == true,
+                Aadhaar: _chkAadhaar.IsChecked == true,
+                Gstin: _chkGstin.IsChecked == true,
+                Mobile: _chkMobile.IsChecked == true,
+                Email: _chkEmail.IsChecked == true,
+                Ifsc: _chkIfsc.IsChecked == true,
+                DinCin: _chkDin.IsChecked == true,
+                CustomKeywords: keywords,
+                Tan: _chkTan.IsChecked == true,
+                BankPassport: _chkBank.IsChecked == true,
+                AutoOcrScannedPages: _chkAutoOcr.IsChecked == true,
+                ClientNamesAddresses: _chkNames.IsChecked == true,
+                RedactQrCodes: _chkQr.IsChecked == true);
+
+            if (opts.AutoOcrScannedPages)
+            {
+                if (!PdfOcrService.EnsureHindiOcrReadyOrPrompt(this, prevOcrLang, out string effectiveLang))
+                    return;
+                PdfOcrService.DefaultLanguageTag = effectiveLang;
+            }
+
+            _summaryText.Text = "Scanning pages...";
+            _candidates.Clear();
+
+            var prog = new Progress<string>(msg => { if (!_isClosed) _summaryText.Text = msg; });
+            List<PiiCandidate> found;
+            int ocrdPages;
+            FailedOcrPages.Clear();
+            (found, ocrdPages) = await PdfRedaction.ScanForPiiAsync(_engine, opts, prog, _scanCts.Token, failedOcrPages: FailedOcrPages);
+            if (_isClosed) return;
+
+            foreach (PiiCandidate c in found)
+                _candidates.Add(c);
+
+            string ocrSuffix = ocrdPages > 0 ? $" ({ocrdPages} scanned pg OCR'd)" : "";
+            string failSuffix = FailedOcrPages.Count > 0
+                ? $" ⚠ OCR FAILED on page(s) {string.Join(", ", FailedOcrPages)} — UNSCANNED!"
+                : "";
+            _summaryText.Text = found.Count == 0
+                ? (FailedOcrPages.Count > 0
+                    ? $"WARNING: OCR failed on page(s) {string.Join(", ", FailedOcrPages)} — document is NOT verified clean!"
+                    : "No matches found (try enabling Auto-OCR or draw manual boxes).")
+                : $"Found {found.Count} match(es) across {found.Select(x => x.PageIndex).Distinct().Count()} page(s){ocrSuffix}.{failSuffix}";
+            RedactionAuditReport audit = await Task.Run(() => PdfRedaction.RunHeuristicAudit(_engine, found), _scanCts.Token);
+            if (_isClosed) return;
+            _auditText.Text = audit.Summary;
+            _burnBtn.IsEnabled = found.Count > 0;
+            _stageBtn.IsEnabled = found.Count > 0;
+            if (found.Count > 0)
+            {
+                _matchesList.SelectedIndex = 0;
+                RefreshPiiPagePreview(found[0]);
+            }
+            else
+            {
+                RefreshPiiPagePreview(null);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Redact", "PII scan failed", ex);
+            if (!_isClosed)
+            {
+                _summaryText.Text = $"Scan failed: {ex.Message}";
+                MessageBox.Show(this, $"PII scan failed: {ex.Message}", "Permanent Redaction", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            PdfOcrService.DefaultLanguageTag = prevOcrLang;
+            _isScanning = false;
+            if (!_isClosed) _scanBtn.IsEnabled = true;
+        }
+    }
+
+    private void RefreshPiiPagePreview(PiiCandidate? focused)
+    {
+        if (_isClosed || _engine.PageCount <= 0) return;
+        int pageIdx = focused is not null ? Math.Clamp(focused.PageIndex, 0, _engine.PageCount - 1) : 0;
+        if (_previewRenderedPage != pageIdx)
+        {
+            _previewRenderedPage = pageIdx;
+            try
+            {
+                PdfPageSize sz = _engine.PageSizes[pageIdx];
+                double scale = Math.Min(360.0 / Math.Max(1.0, sz.WidthPt), 440.0 / Math.Max(1.0, sz.HeightPt));
+                int pxW = Math.Clamp((int)Math.Round(sz.WidthPt * scale * 1.5), 140, 720);
+                int pxH = Math.Clamp((int)Math.Round(sz.HeightPt * scale * 1.5), 140, 900);
+                _previewPageImg.Source = _engine.RenderPage(pageIdx, pxW, pxH, rotationSteps: 0, dpi: 110, forPrint: false, lcdText: false);
+            }
+            catch { }
+        }
+        int onPage = _candidates.Count(c => c.PageIndex == pageIdx && c.Selected);
+        _previewCaption.Text = focused is not null
+            ? $"Page {pageIdx + 1} / {_engine.PageCount} • {onPage} selected box(es) • Focused: {focused.Category}"
+            : $"Page {pageIdx + 1} / {_engine.PageCount} • {onPage} selected redaction(s)";
+        RedrawPiiPreviewBoxes(focused);
+    }
+
+    private void RedrawPiiPreviewBoxes(PiiCandidate? focused)
+    {
+        _previewOverlay.Children.Clear();
+        if (_previewRenderedPage < 0 || _previewRenderedPage >= _engine.PageCount) return;
+        double imgW = _previewPageImg.ActualWidth;
+        double imgH = _previewPageImg.ActualHeight;
+        if (imgW < 20 || imgH < 20) return;
+        _previewOverlay.Width = imgW;
+        _previewOverlay.Height = imgH;
+
+        PdfPageSize sz = _engine.PageSizes[_previewRenderedPage];
+        PageCoordMap map = _engine.GetPageCoordMap(_previewRenderedPage, imgW, imgH, rotationSteps: 0);
+        double sx = imgW / Math.Max(1.0, sz.WidthPt);
+        double sy = imgH / Math.Max(1.0, sz.HeightPt);
+
+        foreach (PiiCandidate cand in _candidates)
+        {
+            if (cand.PageIndex != _previewRenderedPage || !cand.Selected) continue;
+            bool isFocused = ReferenceEquals(cand, focused);
+            foreach (PdfRect r in cand.Rects)
+            {
+                double x, y, w, h;
+                if (map.IsValid)
+                {
+                    Rect dip = map.PdfRectToDip(r);
+                    if (dip.IsEmpty) continue;
+                    x = Math.Clamp(dip.Left, 0, imgW);
+                    y = Math.Clamp(dip.Top, 0, imgH);
+                    w = Math.Max(4.0, Math.Min(imgW - x, dip.Width));
+                    h = Math.Max(3.0, Math.Min(imgH - y, dip.Height));
+                }
+                else
+                {
+                    x = Math.Clamp(Math.Min(r.Left, r.Right) * sx, 0, imgW);
+                    w = Math.Max(4.0, Math.Abs(r.Right - r.Left) * sx);
+                    y = Math.Clamp((sz.HeightPt - Math.Max(r.Top, r.Bottom)) * sy, 0, imgH);
+                    h = Math.Max(3.0, Math.Abs(r.Top - r.Bottom) * sy);
+                }
+                var box = new Rectangle
+                {
+                    Width = w,
+                    Height = h,
+                    Fill = new SolidColorBrush(isFocused ? Color.FromArgb(135, 220, 38, 56) : Color.FromArgb(80, 220, 38, 56)),
+                    Stroke = new SolidColorBrush(isFocused ? Color.FromRgb(255, 210, 48) : Color.FromRgb(220, 38, 56)),
+                    StrokeThickness = isFocused ? 1.8 : 1.0
+                };
+                Canvas.SetLeft(box, x);
+                Canvas.SetTop(box, y);
+                _previewOverlay.Children.Add(box);
+            }
+        }
+    }
+
+    private void ToggleAllCandidates()
+    {
+        if (_candidates.Count == 0) return;
+        bool target = _candidates.Any(c => !c.Selected);
+        foreach (PiiCandidate c in _candidates) c.Selected = target;
+        _matchesList.Items.Refresh();
+        RedrawPiiPreviewBoxes(_matchesList.SelectedItem as PiiCandidate);
+    }
+
+    private void ConfirmBurn(bool stageOnPage)
+    {
+        if (FailedOcrPages.Count > 0)
+        {
+            MessageBoxResult accept = MessageBox.Show(
+                this,
+                $"WARNING: Offline OCR failed on scanned page(s) {string.Join(", ", FailedOcrPages)}.\n\nThose pages could NOT be scanned for PII and may still contain sensitive client data.\n\nDo you explicitly accept proceeding without automated PII detection on those page(s)?",
+                "Unscanned Pages Warning",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (accept != MessageBoxResult.Yes)
+                return;
+        }
+
+        StageOnPageRequested = stageOnPage;
+        SelectedRedactions.Clear();
+        SelectedTerms.Clear();
+        foreach (PiiCandidate c in _candidates)
+        {
+            if (!c.Selected) continue;
+            if (c.Category != "QR Code" && !string.IsNullOrWhiteSpace(c.MatchedText))
+                SelectedTerms.Add(c.MatchedText);
+            foreach (PdfRect r in c.Rects)
+                SelectedRedactions.Add(new RedactionRegion(c.PageIndex, r, c.Category));
+        }
+
+        if (SelectedRedactions.Count == 0)
+        {
+            MessageBox.Show(this, "Select at least one match to redact.", "Permanent Redaction", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        DialogResult = true;
+    }
+}
+
+// ===========================================================================
+// 2. Digital Signature (DSC / USB Token / PFX) Signing Dialog
+// ===========================================================================
+public sealed class SignPdfDialog : FluentWindow
+{
+    private readonly PdfEngine _engine;
+    private readonly int _totalPages;
+    private readonly int _currentPage;
+    private List<SignerCertItem> _storeCerts;
+    private X509Certificate2? _loadedPfxCert;
+
+    private readonly RadioButton _rbStore;
+    private readonly RadioButton _rbPfx;
+    private readonly StackPanel _storePanel;
+    private readonly StackPanel _pfxPanel;
+    private readonly ComboBox _certCombo;
+    private readonly TextBlock _certInfoText;
+    private readonly Button _inspectCertBtn;
+    private readonly TextBox _pfxPathBox;
+    private readonly PasswordBox _pfxPwdBox;
+
+    private readonly CheckBox _chkVisible;
+    private readonly StackPanel _placementGroup;
+    private readonly TextBox _pageBox;
+    private readonly ComboBox _posCombo;
+    private readonly ComboBox? _emptySigFieldCombo;
+    private readonly List<UnsignedSigFieldInfo> _unsignedFields;
+    private readonly TextBox _reasonBox;
+    private readonly TextBox _locationBox;
+
+    private readonly List<(Button Btn, string PresetValue, bool IsCustom)> _reasonChips = [];
+    private readonly List<(Button Btn, int PageNum)> _pageChips = [];
+    private bool _customReasonActive;
+    private bool _suppressReasonTextEvent;
+
+    private readonly CheckBox _chkShowDate;
+    private readonly CheckBox _chkShowIssuer;
+    private readonly CheckBox _chkLockAfterSigning;
+    private readonly CheckBox _chkLtvTimestamp;
+    private readonly Border _previewHost;
+    private readonly Button _placeBtn;
+
+    public SignatureOptions? ResultOptions { get; private set; }
+    public bool PlaceOnPageRequested { get; private set; }
+
+    public SignPdfDialog(PdfEngine engine, int currentPage)
+    {
+        _engine = engine;
+        Closed += (_, _) => DisposeUnselectedCertificates(DialogResult == true ? ResultOptions?.Certificate : null);
+        _totalPages = engine.PageCount;
+        _currentPage = Math.Clamp(currentPage, 1, Math.Max(1, _totalPages));
+        _storeCerts = PdfSignatureService.ListWindowsSigningCertificates();
+        _unsignedFields = PdfSignatureService.ListUnsignedSignatureFields(engine.RawBytes, engine.OpenedPassword);
+
+        Grid body = DialogChrome.CreateShell(this, "Sign PDF — Digital Signature Studio (DSC)", 820, 580, resizable: true);
+        MinWidth = 680;
+        MinHeight = 500;
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var mainCols = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.06, GridUnitType.Star), MinWidth = 320 });
+        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.94, GridUnitType.Star), MinWidth = 295 });
+
+        // ==================== LEFT COLUMN: Certificate, Optional Reason & Placement ====================
+        var leftScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        var leftStack = new StackPanel { Margin = new Thickness(0, 0, 4, 0) };
+
+        if (engine.SignatureCount > 0 && PdfSignatureService.HasStrictNoChangesLock(engine.RawBytes))
+        {
+            leftStack.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(9, 6, 9, 6),
+                Margin = new Thickness(0, 0, 0, 8),
+                Background = new SolidColorBrush(Color.FromArgb(32, 245, 158, 11)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(217, 119, 6)),
+                BorderThickness = new Thickness(1),
+                Child = new TextBlock
+                {
+                    Text = "Notice: This PDF has a locked certifying signature (/DocMDP P=1 — No Changes Permitted). Co-signing will invalidate the author's lock.",
+                    FontSize = 11.2,
+                    TextWrapping = TextWrapping.Wrap
+                }
+            });
+        }
+
+        leftStack.Children.Add(DialogChrome.SectionLabel("1. Signing Certificate (USB Token / PFX)"));
+        var srcRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        _rbStore = new RadioButton { Content = $"USB Token / Store ({_storeCerts.Count})", IsChecked = _storeCerts.Count > 0, Margin = new Thickness(0, 0, 14, 2), FontSize = 12.2 };
+        _rbPfx = new RadioButton { Content = "PFX / P12 File", IsChecked = _storeCerts.Count == 0, Margin = new Thickness(0, 0, 4, 2), FontSize = 12.2 };
+        srcRow.Children.Add(_rbStore);
+        srcRow.Children.Add(_rbPfx);
+        leftStack.Children.Add(srcRow);
+
+        // Windows Store / USB Token panel — Grid prevents long cert names from pushing the column wider
+        _storePanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var storeRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+        storeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        storeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        storeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        _certCombo = new ComboBox { ItemsSource = _storeCerts, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Stretch };
+        if (_storeCerts.Count > 0) _certCombo.SelectedIndex = 0;
+        _certCombo.SelectionChanged += (_, _) => UpdateCertInfoAndPreview();
+        Grid.SetColumn(_certCombo, 0);
+
+        var refreshBtn = new Button
+        {
+            Content = "Refresh",
+            Padding = new Thickness(9, 5, 9, 5),
+            FontSize = 11.8,
+            ToolTip = "Re-scan Windows Certificate Store for newly plugged-in USB DSC tokens"
+        };
+        refreshBtn.Click += (_, _) => RefreshStoreCertificates();
+        Grid.SetColumn(refreshBtn, 2);
+
+        storeRow.Children.Add(_certCombo);
+        storeRow.Children.Add(refreshBtn);
+        _storePanel.Children.Add(storeRow);
+
+        var certCard = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 6, 9, 6)
+        };
+        certCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
+        certCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        var certCardDock = new DockPanel();
+        _inspectCertBtn = new Button
+        {
+            Content = "Properties...",
+            Padding = new Thickness(8, 3, 8, 3),
+            FontSize = 11.2,
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Inspect certificate in native Windows Certificate Viewer"
+        };
+        _inspectCertBtn.Click += (_, _) => InspectSelectedCertificate();
+        DockPanel.SetDock(_inspectCertBtn, Dock.Right);
+        _certInfoText = new TextBlock { FontSize = 11.3, Opacity = 0.84, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+        certCardDock.Children.Add(_inspectCertBtn);
+        certCardDock.Children.Add(_certInfoText);
+        certCard.Child = certCardDock;
+        _storePanel.Children.Add(certCard);
+        leftStack.Children.Add(_storePanel);
+
+        // PFX / P12 panel
+        _pfxPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var pfxRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        _pfxPathBox = new TextBox { FontSize = 12 };
+        var browseBtn = new Button { Content = "Browse...", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(6, 0, 0, 0), FontSize = 12 };
+        browseBtn.Click += (_, _) =>
+        {
+            var dlg = new OpenFileDialog { Filter = "PKCS#12 Certificate (*.pfx;*.p12)|*.pfx;*.p12" };
+            if (dlg.ShowDialog(this) == true)
+            {
+                _pfxPathBox.Text = dlg.FileName;
+                _rbPfx.IsChecked = true;
+                DisposeLoadedPfx();
+                UpdateCertInfoAndPreview();
+            }
+        };
+        DockPanel.SetDock(browseBtn, Dock.Right);
+        pfxRow.Children.Add(browseBtn);
+        pfxRow.Children.Add(_pfxPathBox);
+        _pfxPanel.Children.Add(pfxRow);
+
+        var pfxPwdRow = new DockPanel();
+        var pwdLbl = new TextBlock { Text = "PFX Password:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0), FontSize = 12 };
+        DockPanel.SetDock(pwdLbl, Dock.Left);
+        _pfxPwdBox = new PasswordBox { FontSize = 12 };
+        _pfxPwdBox.PasswordChanged += (_, _) => DisposeLoadedPfx();
+        pfxPwdRow.Children.Add(pwdLbl);
+        pfxPwdRow.Children.Add(_pfxPwdBox);
+        _pfxPanel.Children.Add(pfxPwdRow);
+        leftStack.Children.Add(_pfxPanel);
+
+        // Section 2: Signing Reason (Optional) & Location with highlighted active chip + Custom chip
+        leftStack.Children.Add(DialogChrome.SectionLabel("2. Signing Reason (Optional) & Location"));
+        _reasonBox = new TextBox { Text = string.Empty, FontSize = 12 };
+
+        var chipRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        foreach (var (lbl, val, isCustom) in new[]
+        {
+            ("None", "", false),
+            ("Approved", "Verified and Approved", false),
+            ("Attested", "Attested True Copy", false),
+            ("Reviewed", "Reviewed & Verified", false),
+            ("Tax Filing", "Signed for Statutory Filing", false),
+            ("Custom", "", true)
+        })
+        {
+            string presetVal = val;
+            bool customFlag = isCustom;
+            var chip = new Button { Content = lbl, Padding = new Thickness(8, 3, 8, 3), FontSize = 11.2, Margin = new Thickness(0, 0, 5, 4) };
+            chip.Click += (_, _) =>
+            {
+                if (customFlag)
+                {
+                    _customReasonActive = true;
+                    UpdateReasonChipHighlights();
+                    _reasonBox.Focus();
+                    _reasonBox.SelectAll();
+                }
+                else
+                {
+                    _customReasonActive = false;
+                    _suppressReasonTextEvent = true;
+                    _reasonBox.Text = presetVal;
+                    _suppressReasonTextEvent = false;
+                    UpdateReasonChipHighlights();
+                    RefreshStampPreview();
+                }
+            };
+            _reasonChips.Add((chip, presetVal, customFlag));
+            chipRow.Children.Add(chip);
+        }
+        leftStack.Children.Add(chipRow);
+
+        var rlGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        rlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        rlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        rlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+        var rStack = new StackPanel();
+        rStack.Children.Add(new TextBlock { Text = "Reason (optional):", FontSize = 11.5, Opacity = 0.78, Margin = new Thickness(0, 0, 0, 3) });
+        _reasonBox.TextChanged += (_, _) =>
+        {
+            if (!_suppressReasonTextEvent)
+            {
+                string cur = _reasonBox.Text.Trim();
+                bool matchesPreset = _reasonChips.Any(c => !c.IsCustom && string.Equals(c.PresetValue, cur, StringComparison.OrdinalIgnoreCase));
+                _customReasonActive = !string.IsNullOrEmpty(cur) && !matchesPreset;
+                UpdateReasonChipHighlights();
+            }
+            RefreshStampPreview();
+        };
+        rStack.Children.Add(_reasonBox);
+        Grid.SetColumn(rStack, 0);
+
+        var lStack = new StackPanel();
+        lStack.Children.Add(new TextBlock { Text = "Location (optional):", FontSize = 11.5, Opacity = 0.78, Margin = new Thickness(0, 0, 0, 3) });
+        _locationBox = new TextBox { FontSize = 12 };
+        _locationBox.TextChanged += (_, _) => RefreshStampPreview();
+        lStack.Children.Add(_locationBox);
+        Grid.SetColumn(lStack, 2);
+
+        rlGrid.Children.Add(rStack);
+        rlGrid.Children.Add(lStack);
+        leftStack.Children.Add(rlGrid);
+
+        // Section 3: Placement & Target Page with highlighted active page chip
+        leftStack.Children.Add(DialogChrome.SectionLabel("3. Placement & Target Page"));
+        _chkVisible = new CheckBox { Content = "Place visible signature stamp on page", IsChecked = true, FontSize = 12.2, Margin = new Thickness(0, 0, 0, 6) };
+        leftStack.Children.Add(_chkVisible);
+
+        _placementGroup = new StackPanel();
+        _pageBox = new TextBox { Text = _currentPage.ToString(), Width = 50, FontSize = 12, Margin = new Thickness(0, 0, 6, 0) };
+        var pageRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        pageRow.Children.Add(new TextBlock { Text = $"Page (1-{_totalPages}):", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Margin = new Thickness(0, 0, 6, 0) });
+        pageRow.Children.Add(_pageBox);
+        foreach (var (lbl, targetPg) in new[] { ("Current", _currentPage), ("Last", _totalPages), ("Page 1", 1) })
+        {
+            int pNum = targetPg;
+            var pb = new Button { Content = lbl, Padding = new Thickness(8, 3, 8, 3), FontSize = 11.2, Margin = new Thickness(0, 0, 4, 2) };
+            pb.Click += (_, _) => { _pageBox.Text = pNum.ToString(); UpdatePageChipHighlights(); };
+            _pageChips.Add((pb, pNum));
+            pageRow.Children.Add(pb);
+        }
+        _pageBox.TextChanged += (_, _) => UpdatePageChipHighlights();
+        _placementGroup.Children.Add(pageRow);
+
+        var posRow = new DockPanel();
+        var posLbl = new TextBlock { Text = "Quick Position:", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Margin = new Thickness(0, 0, 8, 0) };
+        DockPanel.SetDock(posLbl, Dock.Left);
+        _posCombo = new ComboBox { FontSize = 12 };
+        _posCombo.Items.Add("Bottom Right (Standard)");
+        _posCombo.Items.Add("Bottom Left");
+        _posCombo.Items.Add("Top Right");
+        _posCombo.Items.Add("Top Left");
+        _posCombo.SelectedIndex = 0;
+        posRow.Children.Add(posLbl);
+        posRow.Children.Add(_posCombo);
+        _placementGroup.Children.Add(posRow);
+
+        if (_unsignedFields.Count > 0)
+        {
+            var ufRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var ufLbl = new TextBlock { Text = "Sign Into Box:", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.8, Margin = new Thickness(0, 0, 8, 0) };
+            DockPanel.SetDock(ufLbl, Dock.Left);
+            _emptySigFieldCombo = new ComboBox { FontSize = 11.8 };
+            _emptySigFieldCombo.Items.Add("Create New Signature Box");
+            foreach (UnsignedSigFieldInfo uf in _unsignedFields)
+                _emptySigFieldCombo.Items.Add($"{uf.FieldName} (Page {uf.PageIndex + 1})");
+            _emptySigFieldCombo.SelectedIndex = 1;
+            _emptySigFieldCombo.SelectionChanged += (_, _) =>
+            {
+                if (_emptySigFieldCombo.SelectedIndex > 0 && _emptySigFieldCombo.SelectedIndex <= _unsignedFields.Count)
+                {
+                    var sel = _unsignedFields[_emptySigFieldCombo.SelectedIndex - 1];
+                    _pageBox.Text = (sel.PageIndex + 1).ToString();
+                    UpdatePageChipHighlights();
+                }
+            };
+            _pageBox.Text = (_unsignedFields[0].PageIndex + 1).ToString();
+            ufRow.Children.Add(ufLbl);
+            ufRow.Children.Add(_emptySigFieldCombo);
+            _placementGroup.Children.Add(ufRow);
+        }
+        leftStack.Children.Add(_placementGroup);
+
+        leftScroll.Content = leftStack;
+        Grid.SetColumn(leftScroll, 0);
+        mainCols.Children.Add(leftScroll);
+
+        // ==================== RIGHT COLUMN: Standard Stamp Preview & Options ====================
+        var rightScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        var rightStack = new StackPanel { Margin = new Thickness(0, 0, 2, 0) };
+        rightStack.Children.Add(DialogChrome.SectionLabel("4. Signature Appearance Preview"));
+
+        var paperStage = new Border
+        {
+            Background = Brushes.White,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14, 22, 14, 22),
+            MinHeight = 148,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        _previewHost = new Border { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        paperStage.Child = _previewHost;
+        rightStack.Children.Add(paperStage);
+
+        rightStack.Children.Add(new TextBlock
+        {
+            Text = "Clean, ISO 32000-2 standard vector signature — displays consistently across all standard PDF viewers & print.",
+            FontSize = 11.2,
+            Opacity = 0.72,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(2, 0, 2, 12)
+        });
+
+        var togglesWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        _chkShowDate = new CheckBox { Content = "Show Date & Time", IsChecked = true, FontSize = 11.8, Margin = new Thickness(0, 0, 14, 4) };
+        _chkShowIssuer = new CheckBox { Content = "Show Issuer", IsChecked = true, FontSize = 11.8, Margin = new Thickness(0, 0, 8, 4), ToolTip = "Include the certificate issuer name on the visible signature stamp" };
+        _chkShowDate.Click += (_, _) => RefreshStampPreview();
+        _chkShowIssuer.Click += (_, _) => RefreshStampPreview();
+        togglesWrap.Children.Add(_chkShowDate);
+        togglesWrap.Children.Add(_chkShowIssuer);
+        rightStack.Children.Add(togglesWrap);
+
+        _chkLockAfterSigning = new CheckBox
+        {
+            Content = new TextBlock { Text = "Lock document after signing (no further edits or co-signatures)", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 },
+            IsChecked = false,
+            Margin = new Thickness(0, 4, 0, 2),
+            ToolTip = "Embeds an ISO 32000-2 DocMDP / FieldMDP lock. Leave unchecked if another person needs to co-sign later."
+        };
+        rightStack.Children.Add(_chkLockAfterSigning);
+
+        bool allowOnlineLtv = !PdfSignatureService.StrictOfflineRevocation;
+        _chkLtvTimestamp = new CheckBox
+        {
+            Content = new TextBlock { Text = "Add RFC 3161 timestamp & LTV validation (Long-Term Valid)", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 },
+            IsChecked = allowOnlineLtv,
+            IsEnabled = allowOnlineLtv,
+            Margin = new Thickness(0, 4, 0, 2),
+            ToolTip = allowOnlineLtv
+                ? "Requests a signed RFC 3161 timestamp (sends only a 32-byte hash, never your PDF) and embeds revocation proofs (CRL/OCSP) into /DSS for long-term offline verification. Falls back cleanly if offline."
+                : "Disabled while Strict Offline Mode is enabled in Settings."
+        };
+        rightStack.Children.Add(_chkLtvTimestamp);
+
+        rightScroll.Content = rightStack;
+        Grid.SetColumn(rightScroll, 2);
+        mainCols.Children.Add(rightScroll);
+        Grid.SetRow(mainCols, 0);
+        body.Children.Add(mainCols);
+
+        // ==================== FOOTER ====================
+        var footerDock = new DockPanel { LastChildFill = false };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 12, 0) };
+        DockPanel.SetDock(cancelBtn, Dock.Left);
+
+        var rightFooter = new StackPanel { Orientation = Orientation.Horizontal };
+        _placeBtn = new Button { Content = "Place & Resize on Page...", Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0), FontWeight = FontWeights.SemiBold };
+        _placeBtn.Click += (_, _) => Confirm(placeOnPage: true);
+        var signBtn = new Button { Content = "Sign & Save PDF...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
+        signBtn.Click += (_, _) => Confirm(placeOnPage: false);
+        rightFooter.Children.Add(_placeBtn);
+        rightFooter.Children.Add(signBtn);
+        DockPanel.SetDock(rightFooter, Dock.Right);
+
+        footerDock.Children.Add(cancelBtn);
+        footerDock.Children.Add(rightFooter);
+        Grid.SetRow(footerDock, 1);
+        body.Children.Add(footerDock);
+
+        _rbStore.Checked += (_, _) => SyncSourcePanels();
+        _rbPfx.Checked += (_, _) => SyncSourcePanels();
+        _chkVisible.Checked += (_, _) => SyncVisibleState();
+        _chkVisible.Unchecked += (_, _) => SyncVisibleState();
+
+        SyncSourcePanels();
+        UpdateReasonChipHighlights();
+        UpdatePageChipHighlights();
+        SyncVisibleState();
+    }
+
+    private static void ApplyAccentChipStyle(Button btn, bool active)
+    {
+        if (active)
+        {
+            btn.Background = new SolidColorBrush(Color.FromRgb(224, 82, 82));
+            btn.Foreground = Brushes.White;
+            btn.FontWeight = FontWeights.Bold;
+        }
+        else
+        {
+            btn.ClearValue(Button.BackgroundProperty);
+            btn.ClearValue(Button.ForegroundProperty);
+            btn.FontWeight = FontWeights.Normal;
+        }
+    }
+
+    private void UpdateReasonChipHighlights()
+    {
+        string cur = _reasonBox.Text.Trim();
+        foreach (var (btn, presetVal, isCustom) in _reasonChips)
+        {
+            bool active = isCustom
+                ? _customReasonActive
+                : !_customReasonActive && string.Equals(cur, presetVal, StringComparison.OrdinalIgnoreCase);
+            ApplyAccentChipStyle(btn, active);
+        }
+    }
+
+    private void UpdatePageChipHighlights()
+    {
+        int parsed = int.TryParse(_pageBox.Text.Trim(), out int p) ? p : -1;
+        bool highlightedOne = false;
+        foreach (var (btn, targetPg) in _pageChips)
+        {
+            bool active = !highlightedOne && parsed == targetPg;
+            if (active) highlightedOne = true;
+            ApplyAccentChipStyle(btn, active);
+        }
+    }
+
+    private void SyncSourcePanels()
+    {
+        bool useStore = _rbStore.IsChecked == true;
+        _storePanel.Visibility = useStore ? Visibility.Visible : Visibility.Collapsed;
+        _pfxPanel.Visibility = useStore ? Visibility.Collapsed : Visibility.Visible;
+        UpdateCertInfoAndPreview();
+    }
+
+    private void SyncVisibleState()
+    {
+        bool vis = _chkVisible.IsChecked == true;
+        _placementGroup.IsEnabled = vis;
+        _placeBtn.IsEnabled = vis;
+        _chkShowDate.IsEnabled = vis;
+        _chkShowIssuer.IsEnabled = vis;
+        RefreshStampPreview();
+    }
+
+    private void DisposeLoadedPfx()
+    {
+        if (_loadedPfxCert is not null)
+        {
+            try { _loadedPfxCert.Dispose(); } catch { }
+            _loadedPfxCert = null;
+        }
+    }
+
+    private void DisposeUnselectedCertificates(X509Certificate2? keepCert)
+    {
+        if (_storeCerts is not null)
+        {
+            foreach (SignerCertItem item in _storeCerts)
+            {
+                if (!ReferenceEquals(item.Certificate, keepCert))
+                    try { item.Certificate.Dispose(); } catch { }
+            }
+        }
+        if (_loadedPfxCert is not null && !ReferenceEquals(_loadedPfxCert, keepCert))
+        {
+            try { _loadedPfxCert.Dispose(); } catch { }
+            _loadedPfxCert = null;
+        }
+    }
+
+    private void RefreshStoreCertificates()
+    {
+        DisposeUnselectedCertificates(keepCert: null);
+        _storeCerts = PdfSignatureService.ListWindowsSigningCertificates();
+        _rbStore.Content = $"USB Token / Store ({_storeCerts.Count})";
+        _certCombo.ItemsSource = _storeCerts;
+        if (_storeCerts.Count > 0) _certCombo.SelectedIndex = 0;
+        UpdateCertInfoAndPreview();
+    }
+
+    private void InspectSelectedCertificate()
+    {
+        if (_certCombo.SelectedItem is not SignerCertItem item) return;
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            PdfSignatureService.ShowWindowsCertificateProperties(item.Certificate.RawData, hwnd, $"Certificate — {item.DisplayName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Could not open certificate properties: {ex.Message}", "Certificate Properties", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void UpdateCertInfoAndPreview()
+    {
+        if (_rbStore.IsChecked == true)
+        {
+            if (_certCombo.SelectedItem is SignerCertItem item)
+            {
+                _certInfoText.Text = $"Signer: {item.DisplayName}\nIssuer: {item.IssuerName}  •  Valid thru {WindowsDateTime.FormatDate(item.NotAfter)}";
+                _inspectCertBtn.IsEnabled = true;
+            }
+            else
+            {
+                _certInfoText.Text = "No USB DSC token or personal signing certificate detected. Plug in your token and click Refresh, or choose PFX.";
+                _inspectCertBtn.IsEnabled = false;
+            }
+        }
+        RefreshStampPreview();
+    }
+
+    private void RefreshStampPreview()
+    {
+        if (_chkVisible.IsChecked != true)
+        {
+            _previewHost.Child = new TextBlock
+            {
+                Text = "Invisible Cryptographic Signature\n\nCertifies document integrity without adding a visible stamp on the page.",
+                Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105)),
+                FontSize = 12,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 260
+            };
+            return;
+        }
+
+        string signerName = "Your Digital Signature";
+        string issuerName = "Certifying Authority";
+        if (_rbStore.IsChecked == true && _certCombo.SelectedItem is SignerCertItem item)
+        {
+            signerName = item.DisplayName;
+            issuerName = item.IssuerName;
+        }
+        else if (!string.IsNullOrWhiteSpace(_pfxPathBox.Text))
+        {
+            signerName = Path.GetFileNameWithoutExtension(_pfxPathBox.Text.Trim());
+        }
+
+        _previewHost.Child = BuildStampPreviewElement(
+            signerName: signerName,
+            issuerName: issuerName,
+            dateText: PdfSignatureService.FormatIsoStampDate(DateTimeOffset.Now),
+            reason: _reasonBox.Text.Trim(),
+            location: _locationBox.Text.Trim(),
+            showDate: _chkShowDate.IsChecked == true,
+            showIssuer: _chkShowIssuer.IsChecked == true,
+            widthDip: 274,
+            heightDip: 82);
+    }
+
+    /// <summary>Sober, ISO 32000-2 standard two-column signature preview matching BuildVisibleSigAppearanceStream 1:1.</summary>
+    public static UIElement BuildStampPreviewElement(
+        string signerName,
+        string issuerName,
+        string dateText,
+        string reason,
+        string location,
+        bool showDate,
+        bool showIssuer,
+        double widthDip,
+        double heightDip)
+    {
+        widthDip = Math.Max(64, widthDip);
+        heightDip = Math.Max(28, heightDip);
+        string safeSigner = string.IsNullOrWhiteSpace(signerName) ? "Digital Signer" : signerName.Trim();
+
+        var rightLines = new List<string> { $"Digitally signed by {safeSigner}" };
+        if (showDate && !string.IsNullOrWhiteSpace(dateText)) rightLines.Add($"Date: {dateText}");
+        if (!string.IsNullOrWhiteSpace(reason)) rightLines.Add($"Reason: {reason.Trim()}");
+        if (!string.IsNullOrWhiteSpace(location)) rightLines.Add($"Location: {location.Trim()}");
+        if (showIssuer && !string.IsNullOrWhiteSpace(issuerName)) rightLines.Add($"Issuer: {issuerName.Trim()}");
+
+        // Pick the highest-scale layout (Side-by-Side vs Stacked + adaptive wrap width) matching BuildVisibleSigAppearanceStream 1:1.
+        double padX = Math.Clamp(widthDip * 0.042, 5.0, 9.0);
+        double padY = Math.Clamp(heightDip * 0.055, 3.5, 7.0);
+        double availW = Math.Max(20.0, widthDip - padX * 2.0);
+        double availH = Math.Max(14.0, heightDip - padY * 2.0);
+
+        var boldTf = new Typeface(new FontFamily("Segoe UI, Arial"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+        var regTf = new Typeface(new FontFamily("Segoe UI, Arial"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+
+        bool bestStacked = false;
+        double bestScore = -1.0;
+        double bestLeftCap = 128.0, bestRightCap = 200.0;
+
+        double MinWordWidth(string text, Typeface tf, double size)
+        {
+            double maxW = 0.0;
+            foreach (string w in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var ft = new FormattedText(w, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, tf, size, Brushes.Black, 1.0);
+                if (ft.WidthIncludingTrailingWhitespace > maxW) maxW = ft.WidthIncludingTrailingWhitespace;
+            }
+            return maxW;
+        }
+        double minLeftWordW = MinWordWidth(safeSigner, boldTf, 14.0) + 6.0;
+        double minRightWordW = rightLines.Max(l => MinWordWidth(l, regTf, 9.0)) + 6.0;
+
+        void EvalPreview(bool stacked, double lwCap, double rwCap)
+        {
+            lwCap = Math.Max(lwCap, minLeftWordW);
+            rwCap = Math.Max(rwCap, minRightWordW);
+            var fl = new FormattedText(safeSigner, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, boldTf, 14.0, Brushes.Black, 1.0)
+            {
+                MaxTextWidth = lwCap,
+                Trimming = TextTrimming.None
+            };
+            double maxRw = 76.0, totalRh = 0.0;
+            foreach (string rl in rightLines)
+            {
+                var rf = new FormattedText(rl, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, regTf, 9.0, Brushes.Black, 1.0)
+                {
+                    MaxTextWidth = rwCap,
+                    Trimming = TextTrimming.None
+                };
+                if (rf.WidthIncludingTrailingWhitespace > maxRw) maxRw = rf.WidthIncludingTrailingWhitespace;
+                totalRh += rf.Height + 1.2;
+            }
+            double lw = Math.Max(46.0, fl.WidthIncludingTrailingWhitespace);
+            double nw = stacked ? Math.Max(lw, maxRw) : (lw + 16.0 + maxRw);
+            double nh = stacked ? (fl.Height + 9.0 + totalRh) : Math.Max(fl.Height, totalRh);
+            double sc = Math.Min(availW / Math.Max(1.0, nw), availH / Math.Max(1.0, nh));
+            double score = stacked ? sc : sc * 1.06;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestStacked = stacked;
+                bestLeftCap = lwCap;
+                bestRightCap = rwCap;
+            }
+        }
+
+        foreach (var (lc, rc) in new[] { (128.0, 200.0), (96.0, 156.0), (76.0, 122.0) })
+            EvalPreview(false, lc, rc);
+        foreach (double sCap in new[] { 205.0, 160.0, 126.0, 100.0 })
+            EvalPreview(true, sCap, sCap);
+
+        var leftName = new TextBlock
+        {
+            Text = safeSigner,
+            FontFamily = new FontFamily("Segoe UI, Arial"),
+            FontSize = 14.0,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromRgb(18, 22, 28)),
+            MaxWidth = bestLeftCap,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var rightStack = new StackPanel { MaxWidth = bestRightCap, VerticalAlignment = VerticalAlignment.Center };
+        foreach (string line in rightLines)
+        {
+            rightStack.Children.Add(new TextBlock
+            {
+                Text = line,
+                FontFamily = new FontFamily("Segoe UI, Arial"),
+                FontSize = 9.0,
+                Foreground = new SolidColorBrush(Color.FromRgb(42, 50, 62)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0.5, 0, 0.5)
+            });
+        }
+
+        UIElement contentLayout;
+        if (bestStacked)
+        {
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            stack.Children.Add(leftName);
+            stack.Children.Add(new Border
+            {
+                Height = 1,
+                Background = new SolidColorBrush(Color.FromRgb(203, 210, 218)),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Margin = new Thickness(0, 4, 0, 4)
+            });
+            stack.Children.Add(rightStack);
+            contentLayout = stack;
+        }
+        else
+        {
+            var cols = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(leftName, 0);
+            cols.Children.Add(leftName);
+
+            var divider = new Border
+            {
+                Width = 1,
+                Background = new SolidColorBrush(Color.FromRgb(203, 210, 218)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Margin = new Thickness(0, 2, 0, 2)
+            };
+            Grid.SetColumn(divider, 1);
+            cols.Children.Add(divider);
+
+            Grid.SetColumn(rightStack, 2);
+            cols.Children.Add(rightStack);
+            contentLayout = cols;
+        }
+
+        var fitBox = new Viewbox
+        {
+            Stretch = Stretch.Uniform,
+            StretchDirection = StretchDirection.Both,
+            Margin = new Thickness(padX, padY, padX, padY),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Child = contentLayout
+        };
+
+        return new Border
+        {
+            Width = widthDip,
+            Height = heightDip,
+            Background = Brushes.White,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(186, 194, 204)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(1.5),
+            ClipToBounds = true,
+            Child = fitBox
+        };
+    }
+
+    private void Confirm(bool placeOnPage)
+    {
+        PlaceOnPageRequested = placeOnPage;
+        try
+        {
+            X509Certificate2 cert;
+            if (_rbStore.IsChecked == true)
+            {
+                if (_certCombo.SelectedItem is not SignerCertItem item)
+                    throw new InvalidOperationException("No certificate selected from Windows Certificate Store. Plug in your DSC USB token and click Refresh, or choose a PFX file.");
+                cert = item.Certificate;
+            }
+            else
+            {
+                string path = _pfxPathBox.Text.Trim();
+                if (!File.Exists(path))
+                    throw new FileNotFoundException("Select a valid .pfx / .p12 certificate file.");
+                _loadedPfxCert ??= PdfSignatureService.LoadPfxCertificate(path, _pfxPwdBox.Password);
+                cert = _loadedPfxCert;
+            }
+
+            if (!int.TryParse(_pageBox.Text.Trim(), out int pageNum) || pageNum < 1 || pageNum > _totalPages)
+                throw new FormatException($"Enter a valid page number between 1 and {_totalPages}.");
+
+            int pageIdx = pageNum - 1;
+            string? targetEmptyField = null;
+            PdfRect? visibleRect = null;
+            if (_emptySigFieldCombo is not null && _emptySigFieldCombo.SelectedIndex > 0 && _emptySigFieldCombo.SelectedIndex <= _unsignedFields.Count)
+            {
+                UnsignedSigFieldInfo uf = _unsignedFields[_emptySigFieldCombo.SelectedIndex - 1];
+                pageIdx = uf.PageIndex;
+                targetEmptyField = uf.FieldName;
+                visibleRect = _chkVisible.IsChecked == true ? uf.Rect : null;
+            }
+            else if (_chkVisible.IsChecked == true)
+            {
+                PdfPageSize sz = _engine.PageSizes[pageIdx];
+                double boxW = Math.Min(228.0, Math.Max(40.0, sz.WidthPt - 16.0));
+                double boxH = Math.Min(68.0, Math.Max(20.0, sz.HeightPt - 16.0));
+                double marginX = Math.Min(36.0, Math.Max(4.0, (sz.WidthPt - boxW) * 0.5));
+                double marginY = Math.Min(36.0, Math.Max(4.0, (sz.HeightPt - boxH) * 0.5));
+                visibleRect = _posCombo.SelectedIndex switch
+                {
+                    1 => new PdfRect(marginX, marginY + boxH, marginX + boxW, marginY), // Bottom Left
+                    2 => new PdfRect(sz.WidthPt - marginX - boxW, sz.HeightPt - marginY, sz.WidthPt - marginX, sz.HeightPt - marginY - boxH), // Top Right
+                    3 => new PdfRect(marginX, sz.HeightPt - marginY, marginX + boxW, sz.HeightPt - marginY - boxH), // Top Left
+                    _ => new PdfRect(sz.WidthPt - marginX - boxW, marginY + boxH, sz.WidthPt - marginX, marginY) // Bottom Right
+                };
+            }
+
+            ResultOptions = new SignatureOptions(
+                Certificate: cert,
+                PageIndex: pageIdx,
+                VisibleRect: visibleRect,
+                Reason: _reasonBox.Text.Trim(),
+                Location: _locationBox.Text.Trim(),
+                SilentPin: false,
+                ShowDate: _chkShowDate.IsChecked == true,
+                ShowIssuer: _chkShowIssuer.IsChecked == true,
+                LockAfterSigning: _chkLockAfterSigning.IsChecked == true,
+                TargetEmptySigFieldName: targetEmptyField,
+                IncludeTimestamp: _chkLtvTimestamp.IsChecked == true && !PdfSignatureService.StrictOfflineRevocation,
+                EmbedLtvDss: _chkLtvTimestamp.IsChecked == true && !PdfSignatureService.StrictOfflineRevocation);
+            DialogResult = true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Sign PDF", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+}
+
+// ===========================================================================
+// 3. Digital Signature Verification Panel Dialog
+// ===========================================================================
+public sealed class VerifySignaturesDialog : FluentWindow
+{
+    public bool TrustStoreUpdated { get; private set; }
+    public SignatureVerificationResult? RequestedRevisionView { get; private set; }
+
+    public VerifySignaturesDialog(string fileName, List<SignatureVerificationResult> results, int highlightSignatureIndex = -1, bool allowViewRevision = false, byte[]? sourcePdfBytes = null, string? sourcePassword = null)
+    {
+        Grid body = DialogChrome.CreateShell(this, $"Digital Signatures — {fileName}", 680, 510, resizable: true);
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 12) };
+        var stack = new StackPanel();
+
+        if (results.Count == 0)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = "No digital signatures were found in this PDF.",
+                Opacity = 0.75,
+                Margin = new Thickness(4, 24, 4, 0),
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+        }
+        else
+        {
+            Border? focusCard = null;
+            foreach (SignatureVerificationResult r in results)
+            {
+                bool isHighlighted = highlightSignatureIndex > 0 && r.Index == highlightSignatureIndex;
+                Color badgeColor = r.Verdict == SignatureVerdict.Invalid ? Color.FromRgb(210, 50, 50)
+                                 : r.Verdict == SignatureVerdict.Valid ? Color.FromRgb(28, 155, 78)
+                                 : Color.FromRgb(218, 146, 20);
+
+                var cardStack = new StackPanel();
+                string locTag = r.PageIndex >= 0 ? $"  •  Page {r.PageIndex + 1}" : "";
+                string selTag = isHighlighted ? "  (Selected on Page)" : "";
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = $"Signature #{r.Index} — {r.SignerName}{locTag}{selTag}",
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 14
+                });
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = r.StatusSummary,
+                    Foreground = new SolidColorBrush(badgeColor),
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(0, 4, 0, 6),
+                    TextWrapping = TextWrapping.Wrap
+                });
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = $"Signed: {r.SigningTime}  •  Issuer: {r.IssuerName}" +
+                           (string.IsNullOrWhiteSpace(r.Reason) ? "" : $"\nReason: {r.Reason}"),
+                    FontSize = 12,
+                    Opacity = 0.85,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 6)
+                });
+                cardStack.Children.Add(new TextBox
+                {
+                    Text = r.Details,
+                    IsReadOnly = true,
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 11.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    BorderThickness = new Thickness(0),
+                    Background = Brushes.Transparent,
+                    Margin = new Thickness(0, 0, 0, 8)
+                });
+
+                var sigCopy = r;
+                var actionWrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+
+                var propBtn = new Button
+                {
+                    Content = "Certificate Properties...",
+                    Padding = new Thickness(11, 4, 11, 4),
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(0, 0, 6, 4),
+                    IsEnabled = sigCopy.CertificateBytes is { Length: > 0 },
+                    ToolTip = "Open native Windows Certificate Properties (General, Details & Certification Path)"
+                };
+                propBtn.Click += (_, _) =>
+                {
+                    try
+                    {
+                        if (sigCopy.CertificateBytes is null) return;
+                        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                        PdfSignatureService.ShowWindowsCertificateProperties(sigCopy.CertificateBytes, hwnd, $"Certificate — {sigCopy.SignerName}");
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(this, $"Could not open certificate properties: {ex.Message}", "Certificate Properties", MessageBoxButton.OK, MessageBoxImage.Error);
+                    }
+                };
+                actionWrap.Children.Add(propBtn);
+
+                var exportBtn = new Button
+                {
+                    Content = "Export Cert (.cer)...",
+                    Padding = new Thickness(10, 4, 10, 4),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 0, 6, 4),
+                    IsEnabled = sigCopy.CertificateBytes is { Length: > 0 }
+                };
+                exportBtn.Click += (_, _) =>
+                {
+                    if (sigCopy.CertificateBytes is null) return;
+                    string safe = string.Concat(sigCopy.SignerName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+                    var sfd = new SaveFileDialog { FileName = $"{safe}.cer", Filter = "X.509 Certificate (*.cer)|*.cer" };
+                    if (sfd.ShowDialog(this) == true)
+                    {
+                        try
+                        {
+                            PdfOperations.SaveAtomic(sfd.FileName, sigCopy.CertificateBytes);
+                            MessageBox.Show(this, $"Certificate exported to:\n{sfd.FileName}", "Export Certificate", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, $"Could not export certificate: {ex.Message}", "Export Certificate", MessageBoxButton.OK, MessageBoxImage.Error);
+                        }
+                    }
+                };
+                actionWrap.Children.Add(exportBtn);
+
+                var copyBtn = new Button
+                {
+                    Content = "Copy Details",
+                    Padding = new Thickness(10, 4, 10, 4),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 0, 6, 4)
+                };
+                copyBtn.Click += (_, _) =>
+                {
+                    if (PdfViewControl.TrySetClipboardText($"Signature #{sigCopy.Index} — {sigCopy.SignerName}\n{sigCopy.StatusSummary}\nSigned: {sigCopy.SigningTime}\nIssuer: {sigCopy.IssuerName}\n{sigCopy.Details}"))
+                        copyBtn.Content = "Copied ✓";
+                };
+                actionWrap.Children.Add(copyBtn);
+
+                if (sigCopy.Verdict == SignatureVerdict.Unknown && sigCopy.CertificateBytes is { Length: > 0 })
+                {
+                    var trustBtn = new Button
+                    {
+                        Content = "Trust Certificate...",
+                        Padding = new Thickness(10, 4, 10, 4),
+                        FontSize = 12,
+                        Margin = new Thickness(0, 0, 6, 4),
+                        ToolTip = "Add this signer's certificate to your Windows Trusted Root Store so this signature verifies as Valid"
+                    };
+                    trustBtn.Click += (_, _) =>
+                    {
+                        try
+                        {
+                            PdfSignatureService.InstallCertificateToWindowsTrustStore(sigCopy.CertificateBytes);
+                            TrustStoreUpdated = true;
+                            MessageBox.Show(this, "Certificate installed to your Windows Trusted Root store. Closing this dialog will refresh verification status.", "Certificate Trusted", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, $"Could not install certificate: {ex.Message}", "Trust Certificate", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
+                    };
+                    actionWrap.Children.Add(trustBtn);
+                }
+
+                if (allowViewRevision && !sigCopy.CoversFullDocument && sigCopy.SignedRevisionEndOffset > 32)
+                {
+                    var revBtn = new Button
+                    {
+                        Content = "View Signed Revision",
+                        Padding = new Thickness(10, 4, 10, 4),
+                        FontSize = 12,
+                        FontWeight = FontWeights.SemiBold,
+                        Margin = new Thickness(0, 0, 6, 4),
+                        ToolTip = "Open the exact original PDF snapshot as it existed when this signer signed it"
+                    };
+                    revBtn.Click += (_, _) =>
+                    {
+                        RequestedRevisionView = sigCopy;
+                        DialogResult = true;
+                    };
+                    actionWrap.Children.Add(revBtn);
+                }
+
+                if (sourcePdfBytes is { Length: > 64 } && !sigCopy.CoversFullDocument && sigCopy.SignedRevisionEndOffset > 32)
+                {
+                    var forensicBtn = new Button
+                    {
+                        Content = "Check Shadow Tamper",
+                        Padding = new Thickness(10, 4, 10, 4),
+                        FontSize = 12,
+                        Margin = new Thickness(0, 0, 6, 4),
+                        ToolTip = "Pixel-compare the original signed revision against the current PDF outside later signature stamps"
+                    };
+                    forensicBtn.Click += (_, _) =>
+                    {
+                        try
+                        {
+                            var laterSigs = results.Where(x => x.Index > sigCopy.Index).ToList();
+                            RevisionForensicReport rep = PdfDiffService.InspectSignedRevisionForShadowTamper(
+                                sourcePdfBytes, sourcePassword, sigCopy.SignedRevisionEndOffset, laterSigs);
+                            MessageBox.Show(this, rep.Summary, $"Forensic Revision Audit — Sig #{sigCopy.Index}",
+                                MessageBoxButton.OK, rep.ShadowTamperDetected ? MessageBoxImage.Error : MessageBoxImage.Information);
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, $"Forensic diff failed: {ex.Message}", "Forensic Revision Audit", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
+                    };
+                    actionWrap.Children.Add(forensicBtn);
+                }
+
+                cardStack.Children.Add(actionWrap);
+
+                var card = new Border
+                {
+                    Padding = new Thickness(14, 10, 14, 10),
+                    Margin = new Thickness(0, 0, 0, 10),
+                    CornerRadius = new CornerRadius(8),
+                    BorderThickness = new Thickness(isHighlighted ? 2.4 : 1.2),
+                    BorderBrush = new SolidColorBrush(badgeColor),
+                    Child = cardStack
+                };
+                stack.Children.Add(card);
+                if (isHighlighted) focusCard = card;
+            }
+            if (focusCard is not null)
+                Loaded += (_, _) => focusCard.BringIntoView();
+        }
+
+        scroll.Content = stack;
+        Grid.SetRow(scroll, 0);
+        body.Children.Add(scroll);
+
+        var footerDock = new DockPanel { LastChildFill = false };
+        var certMgrBtn = new Button
+        {
+            Content = "Windows Cert Store...",
+            Padding = new Thickness(12, 6, 12, 6),
+            ToolTip = "Open Windows Certificate Manager (certmgr.msc)"
+        };
+        certMgrBtn.Click += (_, _) =>
+        {
+            try { PdfSignatureService.OpenWindowsCertificateManager(); }
+            catch (Exception ex) { MessageBox.Show(this, $"Could not launch certmgr.msc: {ex.Message}", "Certificate Store", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        };
+        DockPanel.SetDock(certMgrBtn, Dock.Left);
+
+        var closeBtn = new Button { Content = "Close", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6), Margin = new Thickness(8, 0, 0, 0) };
+        DockPanel.SetDock(closeBtn, Dock.Right);
+
+        footerDock.Children.Add(certMgrBtn);
+        footerDock.Children.Add(closeBtn);
+        Grid.SetRow(footerDock, 1);
+        body.Children.Add(footerDock);
+    }
+}
+
+// ===========================================================================
+// 4. Offline Windows OCR Dialog
+// ===========================================================================
+public sealed class OcrDialog : FluentWindow
+{
+    private readonly RadioButton _rbSearchablePdf;
+    private readonly RadioButton _rbExtractText;
+    private readonly CheckBox _chkSkipTextPages;
+    private readonly TextBox _rangeBox;
+    private readonly ComboBox _langCombo;
+    private readonly int _totalPages;
+    private readonly List<(string Tag, string DisplayName)> _langs;
+
+    public bool MakeSearchablePdf => _rbSearchablePdf.IsChecked == true;
+    public bool SkipPagesWithText => _chkSkipTextPages.IsChecked == true;
+    public string? SelectedLanguageTag => _langCombo.SelectedIndex >= 0 && _langCombo.SelectedIndex < _langs.Count
+        ? _langs[_langCombo.SelectedIndex].Tag
+        : PdfOcrService.BilingualTag;
+    public List<int> SelectedPages { get; private set; } = [];
+
+    public OcrDialog(string fileName, int totalPages, int currentPage, PdfEngine? engine = null)
+    {
+        _totalPages = totalPages;
+        _langs = PdfOcrService.GetLanguageChoices();
+
+        Grid body = DialogChrome.CreateShell(this, "Offline Bilingual OCR (Hindi + English)", engine is not null ? 680 : 520);
+        var stack = new StackPanel();
+        stack.Children.Add(new TextBlock
+        {
+            Text = $"{fileName} — {totalPages} page(s)  •  100% offline Hindi + English OCR",
+            Opacity = 0.78,
+            Margin = new Thickness(0, 0, 0, 12),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+
+        _rbSearchablePdf = new RadioButton { Content = "Make Searchable PDF (embed invisible text layer)", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
+        _chkSkipTextPages = new CheckBox { Content = "Skip pages that already have selectable text", IsChecked = true, Margin = new Thickness(24, 0, 0, 10) };
+        _rbExtractText = new RadioButton { Content = "Extract recognized text to .txt file / clipboard", Margin = new Thickness(0, 0, 0, 12) };
+
+        stack.Children.Add(_rbSearchablePdf);
+        stack.Children.Add(_chkSkipTextPages);
+        stack.Children.Add(_rbExtractText);
+
+        stack.Children.Add(DialogChrome.SectionLabel("Pages (All or e.g. 1-5, 8):"));
+        _rangeBox = new TextBox { Text = totalPages <= 25 ? "All" : currentPage.ToString(), Margin = new Thickness(0, 0, 0, 10) };
+        stack.Children.Add(_rangeBox);
+
+        stack.Children.Add(DialogChrome.SectionLabel("OCR Language (saved as default for Redaction, Word & Excel):"));
+        _langCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 8) };
+        int defaultIdx = 0;
+        for (int i = 0; i < _langs.Count; i++)
+        {
+            _langCombo.Items.Add(_langs[i].DisplayName);
+            if (_langs[i].Tag.Equals(PdfOcrService.DefaultLanguageTag, StringComparison.OrdinalIgnoreCase))
+                defaultIdx = i;
+        }
+        if (_langs.Count > 0) _langCombo.SelectedIndex = defaultIdx;
+        stack.Children.Add(_langCombo);
+
+        bool hasHindi = PdfOcrService.IsHindiInstalled();
+        var langStatusRow = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
+        var statusTxt = new TextBlock
+        {
+            Text = hasHindi
+                ? "✓ Built-in Hindi (हिन्दी) + English offline OCR ready (zero cloud, zero extra installs)."
+                : "Hindi OCR requires Microsoft Visual C++ x64 Runtime — click Install or Skip when running OCR.",
+            FontSize = 11.5,
+            Opacity = 0.76,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (!hasHindi)
+        {
+            var installHiBtn = new Button
+            {
+                Content = "Install Dependencies...",
+                Padding = new Thickness(10, 4, 10, 4),
+                FontSize = 11.5,
+                Margin = new Thickness(8, 0, 0, 0),
+                ToolTip = "Install required runtime dependency for offline Hindi (हिन्दी) OCR"
+            };
+            installHiBtn.Click += (_, _) =>
+            {
+                PdfOcrService.EnsureHindiOcrReadyOrPrompt(this, PdfOcrService.BilingualTag, out _);
+                if (PdfOcrService.IsHindiInstalled())
+                {
+                    installHiBtn.Visibility = Visibility.Collapsed;
+                    statusTxt.Text = "✓ Built-in Hindi (हिन्दी) + English offline OCR ready (zero cloud, zero extra installs).";
+                }
+            };
+            DockPanel.SetDock(installHiBtn, Dock.Right);
+            langStatusRow.Children.Add(installHiBtn);
+        }
+        langStatusRow.Children.Add(statusTxt);
+        stack.Children.Add(langStatusRow);
+
+        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var runBtn = new Button { Content = "Run OCR", IsDefault = true, Padding = new Thickness(18, 6, 18, 6), FontWeight = FontWeights.SemiBold };
+        runBtn.Click += (_, _) =>
+        {
+            try
+            {
+                if (_langs.Count == 0)
+                    throw new InvalidOperationException("No Windows OCR language pack found. Install English or Hindi in Windows Language Settings.");
+                SelectedPages = PdfOperations.ParsePageRanges(_rangeBox.Text, _totalPages);
+                if (SelectedLanguageTag is not null)
+                    PdfOcrService.DefaultLanguageTag = SelectedLanguageTag;
+                DialogResult = true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "OCR Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        };
+        footer.Children.Add(cancelBtn);
+        footer.Children.Add(runBtn);
+        stack.Children.Add(footer);
+
+        if (engine is not null && engine.PageCount > 0)
+        {
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.75, GridUnitType.Star), MinWidth = 175 });
+
+            var prevCard = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(8), VerticalAlignment = VerticalAlignment.Top };
+            prevCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
+            prevCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+            var prevSp = new StackPanel();
+            var prevCap = new TextBlock { FontSize = 11.2, FontWeight = FontWeights.SemiBold, Opacity = 0.82, Margin = new Thickness(0, 0, 0, 6), TextWrapping = TextWrapping.Wrap };
+            var prevImg = new Image { Height = 210, Stretch = Stretch.Uniform };
+            RenderOptions.SetBitmapScalingMode(prevImg, BitmapScalingMode.HighQuality);
+            var prevDiag = new TextBlock { FontSize = 11.0, Opacity = 0.78, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
+            prevSp.Children.Add(prevCap);
+            prevSp.Children.Add(new Border { Background = new SolidColorBrush(Color.FromRgb(235, 237, 242)), CornerRadius = new CornerRadius(4), Padding = new Thickness(4), Child = prevImg });
+            prevSp.Children.Add(prevDiag);
+            prevCard.Child = prevSp;
+
+            void UpdateOcrPreview()
+            {
+                try
+                {
+                    List<int> sel = PdfOperations.ParsePageRanges(_rangeBox.Text, _totalPages);
+                    int pIdx = sel.Count > 0 ? Math.Clamp(sel[0], 0, engine.PageCount - 1) : 0;
+                    PdfPageSize sz = engine.PageSizes[pIdx];
+                    double scOcr = Math.Min(320.0 / Math.Max(1.0, sz.WidthPt), 420.0 / Math.Max(1.0, sz.HeightPt));
+                    int pxW = Math.Max(48, (int)Math.Round(sz.WidthPt * scOcr));
+                    int pxH = Math.Max(48, (int)Math.Round(sz.HeightPt * scOcr));
+                    prevImg.Source = engine.RenderPage(pIdx, pxW, pxH, rotationSteps: 0, dpi: 72, forPrint: false, lcdText: false);
+                    int scannedCnt = 0;
+                    foreach (int p in sel.Take(40))
+                        if (engine.GetPageText(p).Trim().Length < 25) scannedCnt++;
+                    prevCap.Text = $"Preview: Page {pIdx + 1} ({sel.Count} selected)";
+                    string sampleTag = sel.Count > 40 ? " (first 40 checked)" : "";
+                    prevDiag.Text = scannedCnt > 0
+                        ? $"Detected {scannedCnt} image-only scan page(s){sampleTag} — OCR will make them searchable."
+                        : $"Selected page(s) already contain digital text{sampleTag}.";
+                }
+                catch { prevDiag.Text = "Enter a valid page range (e.g. All or 1-5)."; }
+            }
+            _rangeBox.TextChanged += (_, _) => UpdateOcrPreview();
+            Loaded += (_, _) => UpdateOcrPreview();
+
+            Grid.SetColumn(stack, 0);
+            Grid.SetColumn(prevCard, 2);
+            split.Children.Add(stack);
+            split.Children.Add(prevCard);
+            body.Children.Add(split);
+        }
+        else
+        {
+            body.Children.Add(stack);
+        }
+    }
+}
+
+// ===========================================================================
+// 5. Export to Word (.docx) / Excel (.xlsx) Dialog
+// ===========================================================================
+public sealed class ExportOfficeDialog : FluentWindow
+{
+    private readonly TextBox _rangeBox;
+    private readonly CheckBox _chkOcrScanned;
+    private readonly RadioButton? _rbSingleSheet;
+    private readonly ComboBox? _tableStyleCombo;
+    private readonly int _totalPages;
+
+    public List<int> SelectedPages { get; private set; } = [];
+    public bool UseOcrForScanned => _chkOcrScanned.IsChecked == true;
+    public bool SingleCombinedSheet => _rbSingleSheet?.IsChecked == true;
+    public WordTableStyle TableStyle => _tableStyleCombo?.SelectedIndex switch
+    {
+        1 => WordTableStyle.PlainBlackGrid,
+        2 => WordTableStyle.SoberGray,
+        3 => WordTableStyle.CorporateNavy,
+        _ => WordTableStyle.MatchOriginalPdf
+    };
+
+    public ExportOfficeDialog(string fileName, int totalPages, bool isExcel, PdfEngine? engine = null)
+    {
+        _totalPages = totalPages;
+        string fmt = isExcel ? "Excel (.xlsx)" : "Word (.docx)";
+        Grid body = DialogChrome.CreateShell(this, $"Export PDF to {fmt}", engine is not null ? 700 : 540);
+        var stack = new StackPanel();
+        stack.Children.Add(new TextBlock
+        {
+            Text = $"{fileName} — {totalPages} page(s)",
+            Opacity = 0.78,
+            Margin = new Thickness(0, 0, 0, 12),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+
+        stack.Children.Add(DialogChrome.SectionLabel("Pages to export (All or e.g. 1-5, 8):"));
+        _rangeBox = new TextBox { Text = "All", Margin = new Thickness(0, 0, 0, 12) };
+        stack.Children.Add(_rangeBox);
+
+        if (isExcel)
+        {
+            _rbSingleSheet = new RadioButton { Content = "Single combined worksheet (best for statements & ledgers)", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
+            var rbMulti = new RadioButton { Content = "One worksheet per PDF page", Margin = new Thickness(0, 0, 0, 12) };
+            stack.Children.Add(_rbSingleSheet);
+            stack.Children.Add(rbMulti);
+        }
+        else
+        {
+            stack.Children.Add(DialogChrome.SectionLabel("Table style & color handling:"));
+            _tableStyleCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 12) };
+            _tableStyleCombo.Items.Add("Match Original PDF (Auto — exact borders & shading)");
+            _tableStyleCombo.Items.Add("Plain Black Grid (clean white cells, black lines)");
+            _tableStyleCombo.Items.Add("Sober Gray Header (subtle borders & light gray header)");
+            _tableStyleCombo.Items.Add("Corporate Navy Header (dark navy header & banded rows)");
+            _tableStyleCombo.SelectedIndex = 0;
+            stack.Children.Add(_tableStyleCombo);
+        }
+
+        _chkOcrScanned = new CheckBox
+        {
+            Content = new TextBlock
+            {
+                Text = "Auto-run offline Windows OCR on scanned (image-only) pages",
+                TextWrapping = TextWrapping.Wrap
+            },
+            IsChecked = true,
+            Margin = new Thickness(0, 0, 0, 16)
+        };
+        stack.Children.Add(_chkOcrScanned);
+
+        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var exportBtn = new Button { Content = $"Export to {fmt}...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
+        exportBtn.Click += (_, _) =>
+        {
+            try
+            {
+                SelectedPages = PdfOperations.ParsePageRanges(_rangeBox.Text, _totalPages);
+                DialogResult = true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, $"Export to {fmt}", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        };
+        footer.Children.Add(cancelBtn);
+        footer.Children.Add(exportBtn);
+        stack.Children.Add(footer);
+
+        if (engine is not null && engine.PageCount > 0)
+        {
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.22, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.78, GridUnitType.Star), MinWidth = 180 });
+
+            var prevCard = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(8), VerticalAlignment = VerticalAlignment.Top };
+            prevCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
+            prevCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+            var prevSp = new StackPanel();
+            var prevCap = new TextBlock { FontSize = 11.2, FontWeight = FontWeights.SemiBold, Opacity = 0.82, Margin = new Thickness(0, 0, 0, 6), TextWrapping = TextWrapping.Wrap };
+            var prevImg = new Image { Height = 200, Stretch = Stretch.Uniform };
+            RenderOptions.SetBitmapScalingMode(prevImg, BitmapScalingMode.HighQuality);
+            var prevInfo = new TextBlock { FontSize = 11.0, Opacity = 0.78, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
+            prevSp.Children.Add(prevCap);
+            prevSp.Children.Add(new Border { Background = new SolidColorBrush(Color.FromRgb(235, 237, 242)), CornerRadius = new CornerRadius(4), Padding = new Thickness(4), Child = prevImg });
+            prevSp.Children.Add(prevInfo);
+            prevCard.Child = prevSp;
+
+            void UpdateExportPreview()
+            {
+                try
+                {
+                    List<int> sel = PdfOperations.ParsePageRanges(_rangeBox.Text, _totalPages);
+                    int pIdx = sel.Count > 0 ? Math.Clamp(sel[0], 0, engine.PageCount - 1) : 0;
+                    PdfPageSize sz = engine.PageSizes[pIdx];
+                    double scExp = Math.Min(320.0 / Math.Max(1.0, sz.WidthPt), 420.0 / Math.Max(1.0, sz.HeightPt));
+                    int pxW = Math.Max(48, (int)Math.Round(sz.WidthPt * scExp));
+                    int pxH = Math.Max(48, (int)Math.Round(sz.HeightPt * scExp));
+                    prevImg.Source = engine.RenderPage(pIdx, pxW, pxH, rotationSteps: 0, dpi: 72, forPrint: false, lcdText: false);
+                    int chars = engine.GetPageText(pIdx).Trim().Length;
+                    prevCap.Text = $"First Export Page: #{pIdx + 1} ({sel.Count} total)";
+                    prevInfo.Text = chars >= 25
+                        ? $"Digital vector text detected ({chars:N0} chars on page {pIdx + 1}) — crisp structured {fmt} export."
+                        : $"Page {pIdx + 1} appears scanned — offline OCR will reconstruct text automatically.";
+                }
+                catch { prevInfo.Text = "Enter a valid page range (e.g. All or 1-5)."; }
+            }
+            _rangeBox.TextChanged += (_, _) => UpdateExportPreview();
+            Loaded += (_, _) => UpdateExportPreview();
+
+            Grid.SetColumn(stack, 0);
+            Grid.SetColumn(prevCard, 2);
+            split.Children.Add(stack);
+            split.Children.Add(prevCard);
+            body.Children.Add(split);
+        }
+        else
+        {
+            body.Children.Add(stack);
+        }
+    }
+}
+
+public enum HindiOcrPromptChoice { Cancelled, InstalledReady, SkipUseEnglish }
+
+public sealed class HindiOcrDependencyDialog : FluentWindow
+{
+    public HindiOcrPromptChoice UserChoice { get; private set; } = HindiOcrPromptChoice.Cancelled;
+
+    public HindiOcrDependencyDialog(HindiOcrDependencyStatus status, string requestedTag)
+    {
+        bool isUpdate = status.HasVcRuntime && status.VcRuntimeNeedsUpdate;
+        Grid body = DialogChrome.CreateShell(this, isUpdate ? "Hindi OCR Runtime Update Required" : "Hindi OCR Dependency Required", 500);
+        var stack = new StackPanel();
+
+        string verPart = string.IsNullOrWhiteSpace(status.InstalledVcVersion) ? "" : $" (found v{status.InstalledVcVersion}, need v14.40+)";
+        string missingList = (!status.HasVcRuntime, isUpdate, !status.HasHindiModel) switch
+        {
+            (true, _, true) => "• Microsoft Visual C++ 2015–2022+ Redistributable (x64)\n• Offline Hindi OCR model (tessdata\\hin.traineddata — reinstall KoraKagaz)",
+            (true, _, false) => "• Microsoft Visual C++ 2015–2022+ Redistributable (x64) — required by the built-in offline Hindi OCR engine.",
+            (false, true, true) => $"• Microsoft Visual C++ x64 Runtime is outdated{verPart} — update required for offline Hindi OCR.\n• Offline Hindi OCR model (tessdata\\hin.traineddata — reinstall KoraKagaz)",
+            (false, true, false) => $"• Microsoft Visual C++ x64 Runtime is outdated{verPart} — update required by the built-in offline Hindi OCR engine.",
+            _ => "• Offline Hindi OCR model (tessdata\\hin.traineddata) is missing from KoraKagaz's installation folder. Reinstall KoraKagaz to restore it."
+        };
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = isUpdate
+                ? "Offline Hindi (हिन्दी) OCR requires a newer Visual C++ x64 Runtime before it can run:"
+                : "Offline Hindi (हिन्दी) OCR needs a required dependency before it can run:",
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+
+        var infoCard = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 10, 12, 10),
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        infoCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
+        infoCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        infoCard.Child = new TextBlock
+        {
+            Text = missingList,
+            FontSize = 12,
+            Opacity = 0.88,
+            TextWrapping = TextWrapping.Wrap
+        };
+        stack.Children.Add(infoCard);
+
+        var statusText = new TextBlock
+        {
+            Text = isUpdate
+                ? "Choose 'Update' to update the Visual C++ runtime now, or 'Skip' to continue with English OCR."
+                : "Choose 'Install' to install the required runtime now, or 'Skip' to continue with English OCR.",
+            FontSize = 11.5,
+            Opacity = 0.76,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        stack.Children.Add(statusText);
+
+        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var skipBtn = new Button
+        {
+            Content = "Skip (Use English)",
+            Padding = new Thickness(14, 6, 14, 6),
+            Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = "Skip Hindi dependency installation and run OCR in English only"
+        };
+        var installBtn = new Button
+        {
+            Content = isUpdate ? "Update" : (status.HasVcRuntime ? "Re-check" : "Install"),
+            IsDefault = true,
+            Padding = new Thickness(18, 6, 18, 6),
+            FontWeight = FontWeights.SemiBold,
+            ToolTip = "Install Microsoft Visual C++ 2015–2022 x64 Runtime for offline Hindi OCR"
+        };
+
+        skipBtn.Click += (_, _) =>
+        {
+            UserChoice = HindiOcrPromptChoice.SkipUseEnglish;
+            DialogResult = true;
+        };
+
+        bool isClosed = false;
+        Closed += (_, _) => isClosed = true;
+
+        installBtn.Click += async (_, _) =>
+        {
+            installBtn.IsEnabled = false;
+            skipBtn.IsEnabled = false;
+            statusText.Text = "Checking / launching dependency installer...";
+            try
+            {
+                var (_, nowReady, msg) = await PdfOcrService.InstallHindiOcrDependenciesAsync();
+                if (isClosed) return;
+                if (nowReady || PdfOcrService.GetHindiDependencyStatus(requestedTag).IsReady)
+                {
+                    UserChoice = HindiOcrPromptChoice.InstalledReady;
+                    DialogResult = true;
+                    return;
+                }
+                statusText.Text = msg;
+                installBtn.Content = "Re-check";
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("OCR", "Hindi OCR dependency install check failed", ex.Message);
+                if (!isClosed) statusText.Text = $"Check failed: {ex.Message}";
+            }
+            finally
+            {
+                if (!isClosed)
+                {
+                    installBtn.IsEnabled = true;
+                    skipBtn.IsEnabled = true;
+                }
+            }
+        };
+
+        footer.Children.Add(skipBtn);
+        footer.Children.Add(installBtn);
+        stack.Children.Add(footer);
+        body.Children.Add(stack);
+    }
+}

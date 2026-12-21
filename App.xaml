@@ -1,0 +1,739 @@
+<Application x:Class="KoraKagaz.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+             Startup="OnStartup"
+             Exit="OnExit"
+             ShutdownMode="OnLastWindowClose">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ui:ThemesDictionary Theme="Dark" />
+                <ui:ControlsDictionary />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Lock WPF-UI default accent keys to Crimson Lacquer immediately at startup -->
+            <Color x:Key="SystemAccentColor">#FFDC2638</Color>
+            <Color x:Key="SystemAccentColorPrimary">#FFDC2638</Color>
+            <Color x:Key="SystemAccentColorSecondary">#FFEE384A</Color>
+            <Color x:Key="SystemAccentColorTertiary">#FFB91C2C</Color>
+            <SolidColorBrush x:Key="SystemAccentColorPrimaryBrush" Color="#FFDC2638" />
+            <SolidColorBrush x:Key="SystemAccentColorSecondaryBrush" Color="#FFEE384A" />
+            <SolidColorBrush x:Key="SystemAccentColorTertiaryBrush" Color="#FFB91C2C" />
+            <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#FFDC2638" />
+            <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#FFEE384A" />
+            <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#FFB91C2C" />
+            <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" Color="#55DC2638" />
+            <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#FFFF6B78" />
+            <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#FFFF8590" />
+            <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#FFDC2638" />
+            <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#FFDC2638" />
+            <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}" Color="#8CDC2638" />
+            <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#44DC2638" />
+            <Color x:Key="TextControlSelectionHighlightColor">#8CDC2638</Color>
+
+            <!-- KoraKagaz Swiss Folio Palette (Warm Obsidian Stationery Dark / Warm Cotton Rag Light) -->
+            <SolidColorBrush x:Key="KoraKagazAccentBrush" Color="#DC2638" />
+            <SolidColorBrush x:Key="KoraKagazAccentSoftBgBrush" Color="#24DC2638" />
+            <SolidColorBrush x:Key="KoraKagazAccentSoftHoverBrush" Color="#3DDC2638" />
+            <SolidColorBrush x:Key="KoraKagazAccentSoftBorderBrush" Color="#7EDC2638" />
+            <SolidColorBrush x:Key="KoraKagazBetaFgBrush" Color="#FF6B78" />
+            <SolidColorBrush x:Key="KoraKagazOnAccentTextBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="KoraKagazIconDuotoneFillBrush" Color="#24DC2638" />
+            <SolidColorBrush x:Key="KoraKagazFocusRingBrush" Color="#DC2638" />
+            <SolidColorBrush x:Key="KoraKagazSuccessBrush" Color="#34C796" />
+
+            <SolidColorBrush x:Key="KoraKagazDeskBrush" Color="#0C0B0C" />
+            <SolidColorBrush x:Key="KoraKagazChromeBrush" Color="#131214" />
+            <SolidColorBrush x:Key="KoraKagazSurfaceBrush" Color="#1A181B" />
+            <SolidColorBrush x:Key="KoraKagazSurfaceHoverBrush" Color="#232025" />
+            <SolidColorBrush x:Key="KoraKagazWellBrush" Color="#151417" />
+            <SolidColorBrush x:Key="KoraKagazFloatingHudBrush" Color="#FA18161A" />
+            <SolidColorBrush x:Key="KoraKagazBorderBrush" Color="#2B282F" />
+            <SolidColorBrush x:Key="KoraKagazDividerBrush" Color="#201E24" />
+            <SolidColorBrush x:Key="KoraKagazHoverBrush" Color="#252227" />
+            <SolidColorBrush x:Key="KoraKagazPressedBrush" Color="#2E2B31" />
+            <SolidColorBrush x:Key="KoraKagazHoverBorderBrush" Color="#3D3741" />
+            <SolidColorBrush x:Key="KoraKagazActiveTabBrush" Color="#1A181B" />
+            <SolidColorBrush x:Key="KoraKagazSubtleIconFillBrush" Color="#1CFFFFFF" />
+            <SolidColorBrush x:Key="KoraKagazScrollThumbBrush" Color="#38FFFFFF" />
+            <SolidColorBrush x:Key="KoraKagazScrollThumbHoverBrush" Color="#74DC2638" />
+
+            <!-- Semantic Home & Paper Icon Tokens -->
+            <SolidColorBrush x:Key="KoraKagazTextSecondaryBrush" Color="#ACA6A0" />
+            <SolidColorBrush x:Key="KoraKagazTextTertiaryBrush" Color="#918B85" />
+            <SolidColorBrush x:Key="KoraKagazHeroBrush" Color="#151317" />
+            <SolidColorBrush x:Key="KoraKagazHeroOutlineBrush" Color="#32282D" />
+            <RadialGradientBrush x:Key="KoraKagazHeroGlowBrush" Center="0.5,0.5" GradientOrigin="0.5,0.5" RadiusX="0.5" RadiusY="0.5">
+                <GradientStop Color="#44DC2638" Offset="0.0" />
+                <GradientStop Color="#1CDC2638" Offset="0.55" />
+                <GradientStop Color="#00DC2638" Offset="1.0" />
+            </RadialGradientBrush>
+            <SolidColorBrush x:Key="KoraKagazPageBrush" Color="#F6F2E9" />
+            <SolidColorBrush x:Key="KoraKagazPageBackBrush" Color="#D8D3C8" />
+            <SolidColorBrush x:Key="KoraKagazPageInkBrush" Color="#252629" />
+
+            <!-- Shared Swiss Folio Micro-Interaction Primitives -->
+            <TranslateTransform x:Key="KoraKagazPressDown1" Y="1" />
+            <CubicEase x:Key="KoraKagazHoverEase" EasingMode="EaseOut" />
+
+            <!-- Slim 7px Pill ScrollBar -->
+            <Style TargetType="{x:Type ScrollBar}">
+                <Setter Property="Width" Value="7" />
+                <Setter Property="MinWidth" Value="7" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="{x:Type ScrollBar}">
+                            <Grid Background="Transparent" SnapsToDevicePixels="True">
+                                <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                    <Track.Thumb>
+                                        <Thumb>
+                                            <Thumb.Template>
+                                                <ControlTemplate TargetType="{x:Type Thumb}">
+                                                    <Border x:Name="ThumbBd"
+                                                            Margin="1,2"
+                                                            CornerRadius="2.5"
+                                                            Background="{DynamicResource KoraKagazScrollThumbBrush}" />
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource KoraKagazScrollThumbHoverBrush}" />
+                                                        </Trigger>
+                                                        <Trigger Property="IsDragging" Value="True">
+                                                            <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Thumb.Template>
+                                        </Thumb>
+                                    </Track.Thumb>
+                                </Track>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+                <Style.Triggers>
+                    <Trigger Property="Orientation" Value="Horizontal">
+                        <Setter Property="Height" Value="7" />
+                        <Setter Property="MinHeight" Value="7" />
+                        <Setter Property="Width" Value="Auto" />
+                        <Setter Property="MinWidth" Value="0" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="{x:Type ScrollBar}">
+                                    <Grid Background="Transparent" SnapsToDevicePixels="True">
+                                        <Track x:Name="PART_Track" IsDirectionReversed="False">
+                                            <Track.Thumb>
+                                                <Thumb>
+                                                    <Thumb.Template>
+                                                        <ControlTemplate TargetType="{x:Type Thumb}">
+                                                            <Border x:Name="ThumbBd"
+                                                                    Margin="2,1"
+                                                                    CornerRadius="2.5"
+                                                                    Background="{DynamicResource KoraKagazScrollThumbBrush}" />
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource KoraKagazScrollThumbHoverBrush}" />
+                                                                </Trigger>
+                                                                <Trigger Property="IsDragging" Value="True">
+                                                                    <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Thumb.Template>
+                                                </Thumb>
+                                            </Track.Thumb>
+                                        </Track>
+                                    </Grid>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Trigger>
+                </Style.Triggers>
+            </Style>
+
+            <!-- Quiet Recessed Swiss Well for Grouped Command Bar Actions -->
+            <Style x:Key="ToolbarWell" TargetType="Border">
+                <Setter Property="Background" Value="{DynamicResource KoraKagazWellBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource KoraKagazDividerBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="6" />
+                <Setter Property="Padding" Value="2" />
+                <Setter Property="Margin" Value="0,0,5,0" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+            </Style>
+
+            <!-- Precision Concentric Button (Zero negative margins, zero uneven borders) -->
+            <Style x:Key="ToolbarIconButton" TargetType="Button">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="6,4" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="4" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.ExitActions>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Root" Property="Background" Value="{DynamicResource KoraKagazPressedBrush}" />
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource KoraKagazPressedBrush}" />
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.35" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Colored Solid CTA Button (Translucent sheen on hover so Crimson/Emerald/Teal never turns gray) -->
+            <Style x:Key="ToolbarActionCtaButton" TargetType="Button" BasedOn="{StaticResource ToolbarIconButton}">
+                <Setter Property="Foreground" Value="{DynamicResource KoraKagazOnAccentTextBrush}" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="#26FFFFFF"
+                                            CornerRadius="5" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.ExitActions>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="HoverOverlay" Property="Background" Value="#20000000" />
+                                    <Setter TargetName="HoverOverlay" Property="Opacity" Value="1" />
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.40" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Elevated Accent Primary Pill (KoraKagaz Open Paper Pill & Primary CTAs) -->
+            <Style x:Key="ToolbarPrimaryButton" TargetType="Button" BasedOn="{StaticResource ToolbarIconButton}">
+                <Setter Property="Background" Value="{DynamicResource KoraKagazAccentSoftBgBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource KoraKagazAccentSoftBorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="10,4" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazAccentSoftHoverBrush}"
+                                            CornerRadius="4" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.ExitActions>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Root" Property="Background" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource KoraKagazOnAccentTextBrush}" />
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.35" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="ToolbarToggleButton" TargetType="ToggleButton">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="6,4" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="4" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <MultiTrigger>
+                                    <MultiTrigger.Conditions>
+                                        <Condition Property="IsMouseOver" Value="True" />
+                                        <Condition Property="IsChecked" Value="False" />
+                                    </MultiTrigger.Conditions>
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <MultiTrigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.EnterActions>
+                                    <MultiTrigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.ExitActions>
+                                </MultiTrigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Root" Property="Background" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource KoraKagazOnAccentTextBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.35" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Recessed Segmented Switcher Button (Pages | Bookmarks) -->
+            <Style x:Key="SegmentedTabButton" TargetType="ToggleButton">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="6,5" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="4"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="3" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <MultiTrigger>
+                                    <MultiTrigger.Conditions>
+                                        <Condition Property="IsMouseOver" Value="True" />
+                                        <Condition Property="IsChecked" Value="False" />
+                                    </MultiTrigger.Conditions>
+                                    <MultiTrigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.EnterActions>
+                                    <MultiTrigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.ExitActions>
+                                </MultiTrigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Root" Property="Background" Value="{DynamicResource KoraKagazActiveTabBrush}" />
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource KoraKagazBetaFgBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Balanced 36x34 Left Rail Action Button (Concentric Hover, Zero Clipping) -->
+            <Style x:Key="RailActionButton" TargetType="Button">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="34" />
+                <Setter Property="Margin" Value="0,1" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="4" />
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.ExitActions>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Root" Property="Background" Value="{DynamicResource KoraKagazPressedBrush}" />
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource KoraKagazPressedBrush}" />
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.35" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Balanced 36x34 Left Rail Toggle Button (Paired with RailGlideRibbon) -->
+            <Style x:Key="RailToggleButton" TargetType="ToggleButton">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="34" />
+                <Setter Property="Margin" Value="0,1" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="4" />
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <MultiTrigger>
+                                    <MultiTrigger.Conditions>
+                                        <Condition Property="IsMouseOver" Value="True" />
+                                        <Condition Property="IsChecked" Value="False" />
+                                    </MultiTrigger.Conditions>
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <MultiTrigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.EnterActions>
+                                    <MultiTrigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.ExitActions>
+                                </MultiTrigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Root" Property="Background" Value="{DynamicResource KoraKagazAccentSoftBgBrush}" />
+                                    <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource KoraKagazAccentSoftBorderBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Root" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.35" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- All-Tools Sidebar Item Button Style (Concentric Hover) -->
+            <Style x:Key="ToolsSidebarItem" TargetType="Button">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="8,6" />
+                <Setter Property="Margin" Value="0,1" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bd"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="4" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.ExitActions>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource KoraKagazPressedBrush}" />
+                                    <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource KoraKagazPressedBrush}" />
+                                    <Setter TargetName="Bd" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.40" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Crisp Segmented / Card Toggle Style for Pro Print Studio & Dialogs -->
+            <Style x:Key="ProPrintCardToggle" TargetType="ToggleButton">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Background" Value="{DynamicResource KoraKagazSurfaceBrush}" />
+                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                <Setter Property="BorderBrush" Value="{DynamicResource KoraKagazBorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="8,5" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Bd"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="5"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Border x:Name="HoverOverlay"
+                                            IsHitTestVisible="False"
+                                            Opacity="0"
+                                            Background="{DynamicResource KoraKagazHoverBrush}"
+                                            CornerRadius="4" />
+                                    <Border Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <MultiTrigger>
+                                    <MultiTrigger.Conditions>
+                                        <Condition Property="IsMouseOver" Value="True" />
+                                        <Condition Property="IsChecked" Value="False" />
+                                    </MultiTrigger.Conditions>
+                                    <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource KoraKagazHoverBorderBrush}" />
+                                    <MultiTrigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.EnterActions>
+                                    <MultiTrigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.13" EasingFunction="{StaticResource KoraKagazHoverEase}" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </MultiTrigger.ExitActions>
+                                </MultiTrigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource KoraKagazAccentBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource KoraKagazOnAccentTextBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Bd" Property="RenderTransform" Value="{StaticResource KoraKagazPressDown1}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.35" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>
