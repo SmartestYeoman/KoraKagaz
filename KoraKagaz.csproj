@@ -12,9 +12,9 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>KoraKagaz.ico</ApplicationIcon>
-    <Version>2.0.5</Version>
-    <AssemblyVersion>2.0.5.0</AssemblyVersion>
-    <FileVersion>2.0.5.0</FileVersion>
+    <Version>2.1.0</Version>
+    <AssemblyVersion>2.1.0.0</AssemblyVersion>
+    <FileVersion>2.1.0.0</FileVersion>
     <Product>KoraKagaz</Product>
     <Authors>SmartestYeoman</Authors>
     <Company>SmartestYeoman</Company>
@@ -50,5 +50,13 @@
     <PackageReference Include="TesseractOCR.Languages.Hindi" Version="1.0.0" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <IncludeQaTools Condition="'$(IncludeQaTools)' == ''">false</IncludeQaTools>
+    <DefineConstants Condition="'$(IncludeQaTools)' == 'true'">$(DefineConstants);INCLUDE_QA_TOOLS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IncludeQaTools)' != 'true'">
+    <Compile Remove="QA\**\*.cs" />
+  </ItemGroup>
 
 </Project>

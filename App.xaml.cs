@@ -42,6 +42,7 @@ public partial class App : Application
         bool isSelfTest = e.Args.Contains("--self-test", StringComparer.OrdinalIgnoreCase);
         bool isTortureTest = e.Args.Contains("--torture-test", StringComparer.OrdinalIgnoreCase);
         bool isSmokeTest = e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase);
+        bool isMcpServer = e.Args.Contains("--mcp-server", StringComparer.OrdinalIgnoreCase);
         bool isCaptureUi = e.Args.Contains("--capture-ui", StringComparer.OrdinalIgnoreCase);
         bool forceNewWindow = e.Args.Contains("--new-window", StringComparer.OrdinalIgnoreCase);
 
@@ -168,12 +169,20 @@ public partial class App : Application
             PdfiumLifetime.Initialize();
             AppLogger.Info("PDFium", "PDFium native library initialized");
 
+            if (isMcpServer)
+            {
+                int mcpCode = KoraKagazMcpServer.RunStdioCli(e.Args);
+                PdfiumLifetime.Shutdown();
+                Shutdown(mcpCode);
+                return;
+            }
+
             if (isSmokeTest)
             {
                 var depRep = DependencyUpdaterService.InspectLocal();
                 bool ok = depRep.Items.Any(i => i.Id == "pdfium" && i.Status == DependencyStatusKind.Ready)
                        && depRep.Items.Any(i => i.Id == "tesseract_ocr" && i.Status == DependencyStatusKind.Ready);
-                Console.WriteLine(ok ? "PASS: KoraKagaz v2.0.5 smoke-test OK." : $"FAIL: {depRep.Summary}");
+                Console.WriteLine(ok ? "PASS: KoraKagaz v2.1.0 smoke-test OK." : $"FAIL: {depRep.Summary}");
                 PdfiumLifetime.Shutdown();
                 Shutdown(ok ? 0 : 1);
                 return;
