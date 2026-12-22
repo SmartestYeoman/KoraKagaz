@@ -1,0 +1,1464 @@
+<ui:FluentWindow x:Class="KoraKagaz.MainWindow"
+                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 xmlns:local="clr-namespace:KoraKagaz"
+                 Title="KoraKagaz"
+                 Icon="pack://application:,,,/KoraKagaz.ico"
+                 Width="1400" Height="870"
+                 MinWidth="960" MinHeight="620"
+                 WindowStartupLocation="CenterScreen"
+                 ExtendsContentIntoTitleBar="True"
+                 WindowBackdropType="Mica"
+                 WindowCornerPreference="Round"
+                 UseLayoutRounding="True"
+                 SnapsToDevicePixels="True"
+                 TextOptions.TextRenderingMode="ClearType"
+                 AllowDrop="True"
+                 DragOver="Window_DragOver"
+                 DragLeave="Window_DragLeave"
+                 Drop="Window_Drop"
+                 Closing="Window_Closing"
+                 PreviewKeyDown="Window_PreviewKeyDown">
+    <Grid x:Name="RootShellGrid" Background="{DynamicResource KoraKagazChromeBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="38" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="24" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Grid.Row="0"
+                     Title="KoraKagaz"
+                     ShowMaximize="True"
+                     ShowMinimize="True"
+                     ShowClose="True" />
+
+        <!-- Open Document Connected Folder Tabs Strip + Signature KoraKagaz Open Paper Pill -->
+        <Border Grid.Row="1"
+                Background="{DynamicResource KoraKagazChromeBrush}"
+                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                BorderThickness="0,1,0,1"
+                Padding="8,5,8,0">
+            <DockPanel LastChildFill="True">
+                <Button x:Name="OpenPaperBtn"
+                        DockPanel.Dock="Left"
+                        Style="{StaticResource ToolbarPrimaryButton}"
+                        Padding="8,4,11,4"
+                        Margin="0,0,8,5"
+                        ToolTip="Open PDF (Ctrl+O)"
+                        MouseEnter="OpenPaperBtn_MouseEnter"
+                        MouseLeave="OpenPaperBtn_MouseLeave"
+                        PreviewMouseLeftButtonDown="OpenPaperBtn_PreviewMouseLeftButtonDown"
+                        PreviewMouseLeftButtonUp="OpenPaperBtn_PreviewMouseLeftButtonUp"
+                        Click="Open_Click">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <!-- Crisp 1:1 20x20 vector folio (zero Viewbox fractional blur, smooth GPU anti-aliasing) -->
+                        <Canvas Width="20" Height="20"
+                                VerticalAlignment="Center"
+                                SnapsToDevicePixels="False"
+                                RenderOptions.EdgeMode="Unspecified"
+                                ClipToBounds="False">
+                            <Canvas Width="20" Height="20" RenderTransformOrigin="0.5,0.85">
+                                <Canvas.RenderTransform>
+                                    <TransformGroup>
+                                        <RotateTransform x:Name="OpenPaperBackRot" Angle="-3" />
+                                        <TranslateTransform x:Name="OpenPaperBackTx" X="0" Y="0" />
+                                    </TransformGroup>
+                                </Canvas.RenderTransform>
+                                <Path Data="M4.5,4.5 H13.5 V15.5 H4.5 Z"
+                                      Fill="{DynamicResource KoraKagazPageBackBrush}"
+                                      Stroke="{DynamicResource KoraKagazAccentSoftBorderBrush}"
+                                      StrokeThickness="1" StrokeLineJoin="Round" />
+                            </Canvas>
+                            <Canvas Width="20" Height="20" RenderTransformOrigin="0.5,0.85">
+                                <Canvas.RenderTransform>
+                                    <TransformGroup>
+                                        <RotateTransform x:Name="OpenPaperSheetRot" Angle="0" />
+                                        <TranslateTransform x:Name="OpenPaperSheetTx" Y="0" />
+                                    </TransformGroup>
+                                </Canvas.RenderTransform>
+                                <Path Data="M5,2.5 H11.5 L15.5,6.5 V16 H5 Z"
+                                      Fill="{DynamicResource KoraKagazPageBrush}"
+                                      Stroke="{DynamicResource KoraKagazAccentBrush}"
+                                      StrokeThickness="1.35" StrokeLineJoin="Round" />
+                                <Path Data="M11.5,2.5 V6.5 H15.5 Z"
+                                      Fill="{DynamicResource KoraKagazAccentBrush}" />
+                                <Path Data="M7.5,9.5 H13"
+                                      Stroke="{DynamicResource KoraKagazPageInkBrush}"
+                                      StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                <Path Data="M7.5,12 H11.5"
+                                      Stroke="{DynamicResource KoraKagazAccentBrush}"
+                                      StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                            </Canvas>
+                            <Path Data="M2.5,13.5 H17.5 V17 A1.5,1.5 0 0 1 16,18.5 H4 A1.5,1.5 0 0 1 2.5,17 Z"
+                                  Fill="{DynamicResource KoraKagazSurfaceBrush}"
+                                  Stroke="{DynamicResource KoraKagazAccentBrush}"
+                                  StrokeThickness="1.35" StrokeLineJoin="Round" />
+                        </Canvas>
+                        <TextBlock Text="Open Paper" Margin="7,0,1,0" FontSize="12" VerticalAlignment="Center" FontWeight="SemiBold" />
+                    </StackPanel>
+                </Button>
+
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="4,0,0,5">
+                    <Button x:Name="TabsScrollLeftBtn"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Content="‹"
+                            FontSize="15"
+                            FontWeight="Bold"
+                            Padding="7,2"
+                            Margin="0,0,2,0"
+                            Visibility="Collapsed"
+                            ToolTip="Scroll tabs left (or Ctrl+PgUp)"
+                            Click="TabsScrollLeft_Click" />
+                    <Button x:Name="TabsScrollRightBtn"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Content="›"
+                            FontSize="15"
+                            FontWeight="Bold"
+                            Padding="7,2"
+                            Margin="0,0,2,0"
+                            Visibility="Collapsed"
+                            ToolTip="Scroll tabs right (or Ctrl+PgDn)"
+                            Click="TabsScrollRight_Click" />
+                    <Button x:Name="AllTabsMenuBtn"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Content="▾ 0"
+                            FontSize="11.5"
+                            FontWeight="SemiBold"
+                            Padding="7,3"
+                            Visibility="Collapsed"
+                            ToolTip="List &amp; switch between all open PDF tabs (Ctrl+9 for last tab)"
+                            Click="AllTabsMenu_Click" />
+                </StackPanel>
+
+                <ScrollViewer x:Name="TabsScroller"
+                              HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollBarVisibility="Disabled"
+                              ScrollChanged="TabsScroller_ScrollChanged"
+                              SizeChanged="TabsScroller_SizeChanged"
+                              PreviewMouseWheel="TabsScroller_PreviewMouseWheel"
+                              PreviewMouseMove="TabsScroller_PreviewMouseMove"
+                              PreviewMouseLeftButtonUp="TabsScroller_PreviewMouseLeftButtonUp"
+                              LostMouseCapture="TabsScroller_LostMouseCapture">
+                    <StackPanel x:Name="TabsStrip" Orientation="Horizontal" VerticalAlignment="Bottom" />
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+
+        <!-- Precision Command Bar with Grouped Wells & Custom Vector Icons -->
+        <Border Grid.Row="2"
+                Background="{DynamicResource KoraKagazSurfaceBrush}"
+                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="8,4">
+            <DockPanel LastChildFill="True">
+                <!-- Left: Navigation Well + History & Save Well -->
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Style="{StaticResource ToolbarWell}">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ToggleButton x:Name="SidebarToggleBtn" Style="{StaticResource ToolbarToggleButton}" Padding="5,4" ToolTip="Toggle Thumbnails &amp; Bookmarks Sidebar (Ctrl+B)" Click="ToggleSidebar_Click">
+                                <Viewbox Width="16" Height="16">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M3,5 A2,2 0 0 1 5,3 H9 V21 H5 A2,2 0 0 1 3,19 Z"
+                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" Opacity="0.22" />
+                                        <Path Data="M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M9,3 V21"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </ToggleButton>
+                            <Border Width="1" Height="15" Background="{DynamicResource KoraKagazBorderBrush}" Margin="2,0" />
+                            <Button x:Name="PrevPageBtn" Style="{StaticResource ToolbarIconButton}" Padding="4,4" ToolTip="Previous Page" Click="PrevPage_Click">
+                                <Viewbox Width="14" Height="14">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M6,15 L12,9 L18,15"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                            <TextBox x:Name="PageBox"
+                                     Typography.NumeralAlignment="Tabular"
+                                     Width="36"
+                                     Text="0"
+                                     Padding="3,2"
+                                     FontSize="12"
+                                     FontWeight="SemiBold"
+                                     HorizontalContentAlignment="Center"
+                                     VerticalContentAlignment="Center"
+                                     GotKeyboardFocus="PageBox_GotKeyboardFocus"
+                                     KeyDown="PageBox_KeyDown" />
+                            <TextBlock x:Name="PageTotalText"
+                                       Typography.NumeralAlignment="Tabular"
+                                       Text="/ 0"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center"
+                                       Margin="4,0,2,0"
+                                       Opacity="0.72" />
+                            <Button x:Name="NextPageBtn" Style="{StaticResource ToolbarIconButton}" Padding="4,4" ToolTip="Next Page" Click="NextPage_Click">
+                                <Viewbox Width="14" Height="14">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M6,9 L12,15 L18,9"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource ToolbarWell}" Margin="0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="UndoBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" ToolTip="Undo (Ctrl+Z)" IsEnabled="False" Click="Undo_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M9,7 L4,11.5 L9,16 M4.5,11.5 H14.5 A5.5,5.5 0 0 1 14.5,21 H11"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.85" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                            <Button x:Name="RedoBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" ToolTip="Redo (Ctrl+Y)" IsEnabled="False" Click="Redo_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M15,7 L20,11.5 L15,16 M19.5,11.5 H9.5 A5.5,5.5 0 0 0 9.5,21 H13"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.85" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                            <Border Width="1" Height="15" Background="{DynamicResource KoraKagazBorderBrush}" Margin="2,0" />
+                            <Button x:Name="SaveBtn" Style="{StaticResource ToolbarIconButton}" Padding="7,4" ToolTip="Save (Ctrl+S) / Save As (Ctrl+Shift+S)" Click="Save_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <Viewbox Width="14" Height="14" Margin="0,0,5,0" VerticalAlignment="Center">
+                                        <Canvas Width="24" Height="24">
+                                            <Path Data="M5,3 H16 L20,7 V19 A2,2 0 0 1 18,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z"
+                                                  Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                            <Path Data="M7,3 V9 H15 V3 M8,21 V14 H16 V21"
+                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  StrokeThickness="1.65" StrokeLineJoin="Round" Fill="Transparent" />
+                                        </Canvas>
+                                    </Viewbox>
+                                    <TextBlock x:Name="SaveDot" Text="• " Foreground="{DynamicResource KoraKagazAccentBrush}" FontWeight="Bold" Visibility="Collapsed" VerticalAlignment="Center" />
+                                    <TextBlock Text="Save" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Right: Signature Badge + Studio Tools Well + Search & Print Well -->
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="SigBadgeBtn"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Visibility="Collapsed"
+                            Background="#1E10B981"
+                            BorderBrush="#6010B981"
+                            Padding="7,4"
+                            Margin="0,0,4,0"
+                            ToolTip="View &amp; Verify Digital Signatures"
+                            Click="VerifySignatures_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="14" Height="14" VerticalAlignment="Center">
+                                <Canvas Width="24" Height="24">
+                                    <Path x:Name="SigBadgeIconPath"
+                                          Data="M12,2 L20,5.5 V11.5 C20,16.5 16.5,20.5 12,22 C7.5,20.5 4,16.5 4,11.5 V5.5 Z"
+                                          Fill="#2A10B981"
+                                          Stroke="#22C55E"
+                                          StrokeThickness="1.8" StrokeLineJoin="Round" />
+                                    <Path Data="M8.5,12 L11,14.5 L16,9.5"
+                                          Stroke="#22C55E"
+                                          StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="SigBadgeText" Text="Signed" FontSize="11.5" FontWeight="SemiBold" Margin="5,0,0,0" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Border Style="{StaticResource ToolbarWell}">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ToggleButton x:Name="MarkupBarToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          Padding="7,4"
+                                          Margin="0,0,2,0"
+                                          ToolTip="Markup &amp; Drawing Tools (Ink, Rect, Line, Arrow, Text)"
+                                          Click="MarkupBar_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <Viewbox Width="13" Height="13" Margin="0,0,5,0" VerticalAlignment="Center">
+                                        <Canvas Width="24" Height="24">
+                                            <Path Data="M15.5,4.5 L19.5,8.5 L8.5,19.5 L4,20.5 L5,16 Z"
+                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                                  StrokeThickness="1.85" StrokeLineJoin="Round" Fill="Transparent" />
+                                        </Canvas>
+                                    </Viewbox>
+                                    <TextBlock Text="Markup" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ToggleButton>
+                            <ToggleButton x:Name="CommentsBarToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          Padding="5,4"
+                                          Margin="0,0,2,0"
+                                          ToolTip="Comments &amp; Markup Panel"
+                                          Click="CommentsSidebar_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M4,5 A2,2 0 0 1 6,3 H18 A2,2 0 0 1 20,5 V15 A2,2 0 0 1 18,17 H9 L4,21 Z"
+                                              Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                        <Path Data="M8,8.5 H16 M8,12 H13.5"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </ToggleButton>
+                            <ToggleButton x:Name="ToolsSidebarToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          BorderBrush="{DynamicResource KoraKagazAccentSoftBorderBrush}"
+                                          Padding="7,4"
+                                          ToolTip="Toggle All Tools Sidebar (F2)"
+                                          Click="ToolsSidebarToggle_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <Viewbox Width="13" Height="13" Margin="0,0,5,0" VerticalAlignment="Center">
+                                        <Canvas Width="24" Height="24">
+                                            <Rectangle Canvas.Left="3" Canvas.Top="3" Width="8" Height="8" RadiusX="2" RadiusY="2" Fill="{DynamicResource KoraKagazAccentBrush}" />
+                                            <Rectangle Canvas.Left="13" Canvas.Top="3" Width="8" Height="8" RadiusX="2" RadiusY="2" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.8" />
+                                            <Rectangle Canvas.Left="3" Canvas.Top="13" Width="8" Height="8" RadiusX="2" RadiusY="2" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.8" />
+                                            <Rectangle Canvas.Left="13" Canvas.Top="13" Width="8" Height="8" RadiusX="2" RadiusY="2" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.8" />
+                                        </Canvas>
+                                    </Viewbox>
+                                    <TextBlock Text="All Tools" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ToggleButton>
+                            <ToggleButton x:Name="AiSidebarToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          Padding="5,4"
+                                          Margin="2,0,0,0"
+                                          ToolTip="AI Assistant &amp; Privacy Firewall Sidebar (Ctrl+Shift+A)"
+                                          Click="AiSidebarToggle_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M12,3 L14.2,9.2 L20.5,11.5 L14.2,13.8 L12,20 L9.8,13.8 L3.5,11.5 L9.8,9.2 Z"
+                                              Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </ToggleButton>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource ToolbarWell}" Margin="0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="SearchBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" ToolTip="Find in PDF (Ctrl+F)" Click="Search_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Ellipse Canvas.Left="3.5" Canvas.Top="3.5" Width="13" Height="13"
+                                                 Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                                 Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                 StrokeThickness="1.85" />
+                                        <Path Data="M15,15 L20.5,20.5"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                            <Button x:Name="PrintBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" ToolTip="Print (Ctrl+P)" Click="Print_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M7,8 V3 H17 V8 M6,17 H4 A2,2 0 0 1 2,15 V10 A2,2 0 0 1 4,8 H20 A2,2 0 0 1 22,10 V15 A2,2 0 0 1 20,17 H18"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" Fill="Transparent" />
+                                        <Path Data="M7,14 H17 V21 H7 Z"
+                                              Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Center: Zoom Well + Reading Modes Well -->
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Border Style="{StaticResource ToolbarWell}">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="ZoomOutBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" ToolTip="Zoom Out (Ctrl+-)" Click="ZoomOut_Click">
+                                <Viewbox Width="14" Height="14">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M5,12 H19"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                            <TextBlock x:Name="ZoomText"
+                                       Typography.NumeralAlignment="Tabular"
+                                       Text="100%"
+                                       MinWidth="38"
+                                       FontSize="12"
+                                       TextAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       FontWeight="SemiBold" />
+                            <Button x:Name="ZoomInBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" ToolTip="Zoom In (Ctrl++)" Click="ZoomIn_Click">
+                                <Viewbox Width="14" Height="14">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M12,5 V19 M5,12 H19"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                            <Border Width="1" Height="15" Background="{DynamicResource KoraKagazBorderBrush}" Margin="2,0" />
+                            <Button x:Name="FitWidthBtn" Style="{StaticResource ToolbarIconButton}" Padding="6,4" Content="Fit Width" FontSize="11.5" FontWeight="SemiBold" ToolTip="Fit page to viewport width" Click="FitWidth_Click" />
+                            <Button x:Name="FitPageBtn" Style="{StaticResource ToolbarIconButton}" Padding="6,4" Content="Fit Page" FontSize="11.5" FontWeight="SemiBold" ToolTip="Fit full page in viewport" Click="FitPage_Click" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource ToolbarWell}" Margin="0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ToggleButton x:Name="SpreadModeToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          Padding="5,4"
+                                          ToolTip="Two-Page Book Spread"
+                                          Click="SpreadMode_Click">
+                                <Viewbox Width="16" Height="16">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M3,5.5 C6,4.5 9.5,5 12,6.5 C14.5,5 18,4.5 21,5.5 V18.5 C18,17.5 14.5,18 12,19.5 C9.5,18 6,17.5 3,18.5 Z"
+                                              Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.7" StrokeLineJoin="Round" />
+                                        <Path Data="M12,6.5 V19.5"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.6" />
+                                    </Canvas>
+                                </Viewbox>
+                            </ToggleButton>
+                            <ToggleButton x:Name="SplitViewToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          Padding="5,4"
+                                          Margin="2,0,0,0"
+                                          ToolTip="Side-by-Side Split View (compare two different PDFs)"
+                                          Click="SplitView_Click">
+                                <Viewbox Width="16" Height="16">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M3,5 A2,2 0 0 1 5,3 H11 V21 H5 A2,2 0 0 1 3,19 Z" Fill="{DynamicResource KoraKagazSubtleIconFillBrush}" />
+                                        <Path Data="M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M12,3 V21"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </ToggleButton>
+                            <ToggleButton x:Name="NightPagesToggle"
+                                          Style="{StaticResource ToolbarToggleButton}"
+                                          Padding="5,4"
+                                          Margin="2,0,0,0"
+                                          ToolTip="Night Reading Mode (Dark PDF Pages)"
+                                          Click="NightPages_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M18.5,14.5 A7.5,7.5 0 1 1 9.5,5.5 A6,6 0 0 0 18.5,14.5 Z"
+                                              Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                              StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </ToggleButton>
+                            <Button x:Name="RotateBtn" Style="{StaticResource ToolbarIconButton}" Padding="5,4" Margin="2,0,0,0" ToolTip="Rotate View 90° Clockwise (Ctrl+R)" Click="Rotate_Click">
+                                <Viewbox Width="15" Height="15" RenderTransformOrigin="0.5,0.5">
+                                    <Viewbox.RenderTransform>
+                                        <RotateTransform x:Name="RotateIconRot" Angle="0" />
+                                    </Viewbox.RenderTransform>
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M20,4 V10 H14 M19.5,10 A7.8,7.8 0 1 0 19.2,15.5"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.85" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Main Body: Sleek Left Tool Rail + Workspace / Organize Grid / Home Dashboard -->
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="50" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="ToolsSidebarCol" Width="0" />
+                <ColumnDefinition x:Name="AiSidebarCol" Width="0" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Precision Left Tool Rail with Custom 24x24 Duotone Vector Icons -->
+            <Border Grid.Column="0"
+                    Background="{DynamicResource KoraKagazChromeBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="0,0,1,0"
+                    Padding="5,5">
+                <DockPanel LastChildFill="False">
+                    <!-- Top Primary Mode & Tool Buttons + Native QuarticEase Gliding Crimson Ribbon -->
+                    <Grid x:Name="LeftRailTopGrid" DockPanel.Dock="Top" HorizontalAlignment="Center">
+                        <Border x:Name="RailGlideRibbon"
+                                Width="2.5"
+                                Height="18"
+                                CornerRadius="1.25"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Top"
+                                Margin="-4,6,0,0"
+                                IsHitTestVisible="False"
+                                Background="{DynamicResource KoraKagazAccentBrush}"
+                                Visibility="Collapsed">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="RailGlideRibbonTx" Y="0" />
+                            </Border.RenderTransform>
+                        </Border>
+                        <StackPanel x:Name="LeftRailTopStack" HorizontalAlignment="Center">
+                        <!-- Home -->
+                        <ToggleButton x:Name="HomeRailToggle" Style="{StaticResource RailToggleButton}" ToolTip="Home &amp; Recent Files" Click="HomeRail_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M4,10.5 L12,3.5 L20,10.5 V19.5 A1.5,1.5 0 0 1 18.5,21 H5.5 A1.5,1.5 0 0 1 4,19.5 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    <Path Data="M9.5,21 V14.5 H14.5 V21"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" Fill="Transparent" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <Border Height="1" Width="26" Background="{DynamicResource KoraKagazDividerBrush}" Margin="0,4" />
+
+                        <!-- Select Text (Pointer Arrow) -->
+                        <ToggleButton x:Name="SelectRailToggle" Style="{StaticResource RailToggleButton}" ToolTip="Select Text (V)" Click="SelectMode_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M5.5,3.5 L18.5,12.5 L12.5,13.8 L9.5,20 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <!-- Hand Pan Tool (Distinct Open Palm) -->
+                        <ToggleButton x:Name="HandRailToggle" Style="{StaticResource RailToggleButton}" ToolTip="Hand Pan Tool (H or hold Space)" Click="HandMode_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M8,13 V6.5 A1.3,1.3 0 0 1 10.6,6.5 V11 M10.6,11 V5 A1.3,1.3 0 0 1 13.2,5 V11 M13.2,11 V6 A1.3,1.3 0 0 1 15.8,6 V11.5 M15.8,11.5 V8.5 A1.3,1.3 0 0 1 18.4,8.5 V14.5 C18.4,18.2 15.8,21 12.2,21 H10.8 C8.2,21 6.4,19.4 5.2,17.2 L3.4,13.6 A1.3,1.3 0 0 1 5.6,12.2 L8,14.5"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.65" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <!-- Edit PDF Text In-Place (T + Pencil) -->
+                        <ToggleButton x:Name="EditTextRailToggle" Style="{StaticResource RailToggleButton}" ToolTip="Edit PDF Text In-Place (Ctrl+Shift+E)" Click="EditTextMode_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M4,5.5 H17 M10.5,5.5 V19 M7.5,19 H12.5"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <Path Data="M16.5,11.5 L20.5,15.5 L15.5,20.5 H11.5 V16.5 Z"
+                                          Fill="{DynamicResource KoraKagazIconDuotoneFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.65" StrokeLineJoin="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <Border Height="1" Width="26" Background="{DynamicResource KoraKagazDividerBrush}" Margin="0,4" />
+
+                        <!-- Highlight Text (Chisel Marker + Glowing Amber Bar) -->
+                        <Button x:Name="HighlightRailBtn" Style="{StaticResource RailActionButton}" ToolTip="Highlight Selected Text (Ctrl+H)" Click="Highlight_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M14.5,3.5 L20.5,9.5 L11.5,18.5 L6.5,18.5 L5.5,13.5 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    <Path Data="M4,21 H20"
+                                          Stroke="{DynamicResource KoraKagazAccentBrush}"
+                                          StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+
+                        <!-- Sticky Note (Folded Corner Note Card) -->
+                        <ToggleButton x:Name="NoteModeToggle" Style="{StaticResource RailToggleButton}" ToolTip="Add Sticky Note (N)" Click="NoteMode_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M4,5 A2,2 0 0 1 6,3 H18 A2,2 0 0 1 20,5 V15 L15,20 H6 A2,2 0 0 1 4,18 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    <Path Data="M15,20 V15 H20 M8,8.5 H16 M8,12.5 H13"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.65" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <!-- Rubber Stamp (Unmistakable Stamp Handle + Base + Ink Line!) -->
+                        <ToggleButton x:Name="StampModeToggle" Style="{StaticResource RailToggleButton}" ToolTip="Place Stamp (S)" Click="StampMode_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M9.5,12 C9.5,9.5 8.5,8 8.5,6 A3.5,3.5 0 0 1 15.5,6 C15.5,8 14.5,9.5 14.5,12"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" Fill="Transparent" />
+                                    <Path Data="M5,14 A2,2 0 0 1 7,12 H17 A2,2 0 0 1 19,14 V17 H5 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    <Path Data="M4,20.5 H20"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.85" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <!-- Insert & Edit Photo (Picture Frame + Sun + Peaks) -->
+                        <Button x:Name="InsertPhotoRailBtn" Style="{StaticResource RailActionButton}" ToolTip="Insert &amp; Edit Photo (Crop &amp; Background Removal)" Click="InsertImage_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M4,5.5 A2,2 0 0 1 6,3.5 H18 A2,2 0 0 1 20,5.5 V18.5 A2,2 0 0 1 18,20.5 H6 A2,2 0 0 1 4,18.5 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.75" StrokeLineJoin="Round" />
+                                    <Path Data="M6,17.5 L10.2,12.5 L13.4,15.8 L15.8,13.4 L18.5,17.5"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.65" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Fill="Transparent" />
+                                    <Ellipse Canvas.Left="7.8" Canvas.Top="7" Width="2.8" Height="2.8"
+                                             Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+
+                        <Border Height="1" Width="26" Background="{DynamicResource KoraKagazDividerBrush}" Margin="0,4" />
+
+                        <!-- Organize Pages Grid (2x2 Document Page Thumbnails) -->
+                        <ToggleButton x:Name="OrganizeRailToggle" Style="{StaticResource RailToggleButton}" ToolTip="Organize Pages Grid (Ctrl+Shift+O)" Click="OrganizeGrid_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Rectangle Canvas.Left="3.5" Canvas.Top="3.5" Width="7" Height="7.5" RadiusX="1.5" RadiusY="1.5"
+                                               Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.65" />
+                                    <Rectangle Canvas.Left="13.5" Canvas.Top="3.5" Width="7" Height="7.5" RadiusX="1.5" RadiusY="1.5"
+                                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.65" />
+                                    <Rectangle Canvas.Left="3.5" Canvas.Top="13.5" Width="7" Height="7.5" RadiusX="1.5" RadiusY="1.5"
+                                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.65" />
+                                    <Rectangle Canvas.Left="13.5" Canvas.Top="13.5" Width="7" Height="7.5" RadiusX="1.5" RadiusY="1.5"
+                                               Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.65" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <!-- Permanent PII Redaction (Document + Bold Redaction Bar!) -->
+                        <ToggleButton x:Name="RedactModeToggle" Style="{StaticResource RailToggleButton}" ToolTip="Draw Permanent Redaction Boxes" Click="RedactMode_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M6,3 H15 L19,7 V19 A2,2 0 0 1 17,21 H6 A2,2 0 0 1 4,19 V5 A2,2 0 0 1 6,3 Z"
+                                          Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.7" StrokeLineJoin="Round" />
+                                    <Path Data="M7.5,8.5 H13.5 M7.5,16.5 H15.5"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                          StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <Rectangle Canvas.Left="6.5" Canvas.Top="11" Width="11" Height="3.2" RadiusX="0.9" RadiusY="0.9" Fill="#EF4444" />
+                                </Canvas>
+                            </Viewbox>
+                        </ToggleButton>
+
+                        <!-- Digital Signature DSC (Official Seal Rosette + Green Check!) -->
+                        <Button x:Name="SignRailBtn" Style="{StaticResource RailActionButton}" ToolTip="Sign PDF (DSC / Certificate)" Click="SignPdf_Click">
+                            <Viewbox Width="18" Height="18">
+                                <Canvas Width="24" Height="24">
+                                    <Ellipse Canvas.Left="4.5" Canvas.Top="3" Width="15" Height="15"
+                                             Fill="#2210B981"
+                                             Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                             StrokeThickness="1.75" />
+                                    <Path Data="M8.5,16.5 L7.5,21.5 L12,19.5 L16.5,21.5 L15.5,16.5"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.65" StrokeLineJoin="Round" Fill="Transparent" />
+                                    <Path Data="M9,10.5 L11.2,12.7 L15.5,8.2"
+                                          Stroke="#10B981"
+                                          StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Bottom Utility Rail Buttons (Settings Gear + Theme Switch) -->
+                    <StackPanel DockPanel.Dock="Bottom" HorizontalAlignment="Center">
+                        <Button x:Name="SettingsRailBtn" Style="{StaticResource RailActionButton}" ToolTip="Settings &amp; Privacy (Ctrl+,)" Click="Settings_Click">
+                            <Viewbox Width="17" Height="17">
+                                <Canvas Width="24" Height="24">
+                                    <!-- Crisp 3-track horizontal sliders (distinct from Sun/Moon theme icon) -->
+                                    <Path Data="M3.5,6.5 H6.5 M12.5,6.5 H20.5 M3.5,12 H11.5 M17.5,12 H20.5 M3.5,17.5 H7.5 M13.5,17.5 H20.5"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.85" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <Ellipse Canvas.Left="6.5" Canvas.Top="3.5" Width="6" Height="6"
+                                             Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                             Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                             StrokeThickness="1.75" />
+                                    <Ellipse Canvas.Left="11.5" Canvas.Top="9" Width="6" Height="6"
+                                             Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                             Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                             StrokeThickness="1.75" />
+                                    <Ellipse Canvas.Left="7.5" Canvas.Top="14.5" Width="6" Height="6"
+                                             Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                             Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                             StrokeThickness="1.75" />
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+                        <Button x:Name="ThemeToggleBtn" Style="{StaticResource RailActionButton}" ToolTip="Switch Dark / Light Mode" Click="ToggleTheme_Click">
+                            <Grid>
+                                <Viewbox x:Name="ThemeSunIcon" Width="17" Height="17" Visibility="Visible">
+                                    <Canvas Width="24" Height="24">
+                                        <Ellipse Canvas.Left="7.5" Canvas.Top="7.5" Width="9" Height="9"
+                                                 Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                                 Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                 StrokeThickness="1.75" />
+                                        <Path Data="M12,2.5 V4.8 M12,19.2 V21.5 M2.5,12 H4.8 M19.2,12 H21.5 M5.2,5.2 L6.9,6.9 M17.1,17.1 L18.8,18.8 M18.8,5.2 L17.1,6.9 M6.9,17.1 L5.2,18.8"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.75" StrokeStartLineCap="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                                <Viewbox x:Name="ThemeMoonIcon" Width="16" Height="16" Visibility="Collapsed">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Data="M19,14.5 A7.5,7.5 0 1 1 9.5,5 A6,6 0 0 0 19,14.5 Z"
+                                              Fill="{DynamicResource KoraKagazSubtleIconFillBrush}"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.8" StrokeLineJoin="Round" />
+                                    </Canvas>
+                                </Viewbox>
+                            </Grid>
+                        </Button>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Content Area (Viewer + Split / Organize Grid / Home Dashboard) -->
+            <Grid Grid.Column="1">
+                <!-- 1. Viewer + Split Workspace -->
+                <Grid x:Name="WorkspaceGrid" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition x:Name="PrimaryCol" Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition x:Name="SplitCol" Width="0" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Phase B5 Contextual Action-First Smart Strip (auto-surfaces 1-click Split/Compare/Reconcile/Unlock) -->
+                    <Border x:Name="SmartContextStrip"
+                            Grid.Row="0"
+                            Grid.ColumnSpan="3"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,4">
+                        <DockPanel LastChildFill="False">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
+                                <TextBlock x:Name="SmartContextLabel" Text="2 tabs open:" FontSize="11.5" FontWeight="SemiBold" Opacity="0.80" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                <Button x:Name="SmartSplitBtn" Content="Split View" Padding="8,2" Margin="0,0,6,0" FontSize="11.2" Click="SmartSplit_Click" />
+                                <Button x:Name="SmartCompareBtn" Content="Compare Diff" Padding="8,2" Margin="0,0,6,0" FontSize="11.2" Click="SmartCompare_Click" />
+                                <Button x:Name="SmartReconcileBtn" Content="Reconcile Docs" Padding="8,2" Margin="0,0,6,0" FontSize="11.2" Click="SmartReconcile_Click" />
+                                <Button x:Name="SmartUnlockBtn" Content="Unlock / Permissions" Padding="8,2" Margin="0,0,6,0" FontSize="11.2" Visibility="Collapsed" Click="SmartUnlock_Click" />
+                            </StackPanel>
+                            <Button x:Name="SmartStripDismissBtn"
+                                    DockPanel.Dock="Right"
+                                    Style="{StaticResource ToolbarIconButton}"
+                                    Padding="6,1"
+                                    ToolTip="Dismiss smart suggestions for this session"
+                                    Click="SmartStripDismiss_Click">
+                                <TextBlock Text="✕" FontSize="11" VerticalAlignment="Center" />
+                            </Button>
+                        </DockPanel>
+                    </Border>
+
+                    <DockPanel x:Name="PrimaryPaneHost" Grid.Row="1" Grid.Column="0" PreviewMouseDown="PrimaryPaneHost_PreviewMouseDown">
+                        <Border x:Name="PrimaryFocusBar" DockPanel.Dock="Top" Height="3" Background="Transparent" />
+                        <Border x:Name="PrimaryPaneHeader"
+                                DockPanel.Dock="Top"
+                                Visibility="Collapsed"
+                                Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="0,0,0,1"
+                                Padding="10,4">
+                            <DockPanel>
+                                <TextBlock x:Name="PrimaryPaneStatusBadge"
+                                           DockPanel.Dock="Right"
+                                           Text="Active"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource AccentFillColorDefaultBrush}"
+                                           VerticalAlignment="Center"
+                                           Margin="8,0,2,0" />
+                                <TextBlock x:Name="PrimaryTitleText"
+                                           VerticalAlignment="Center"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Opacity="0.88"
+                                           TextTrimming="CharacterEllipsis" />
+                            </DockPanel>
+                        </Border>
+                        <local:PdfViewControl x:Name="PrimaryView" />
+                    </DockPanel>
+
+                    <GridSplitter x:Name="SplitSplitter"
+                                  Grid.Row="1"
+                                  Grid.Column="1"
+                                  Width="5"
+                                  ResizeDirection="Columns"
+                                  ResizeBehavior="PreviousAndNext"
+                                  ShowsPreview="False"
+                                  Visibility="Collapsed"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Stretch"
+                                  Background="{DynamicResource CardStrokeColorDefaultBrush}" />
+
+                    <DockPanel x:Name="SplitPaneHost" Grid.Row="1" Grid.Column="2" Visibility="Collapsed" PreviewMouseDown="SplitPaneHost_PreviewMouseDown">
+                        <Border x:Name="SplitFocusBar" DockPanel.Dock="Top" Height="3" Background="Transparent" />
+                        <Border DockPanel.Dock="Top"
+                                Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="0,0,0,1"
+                                Padding="10,4">
+                            <DockPanel>
+                                <Button x:Name="SplitCloseBtn"
+                                        DockPanel.Dock="Right"
+                                        Style="{StaticResource ToolbarIconButton}"
+                                        ToolTip="Close Split View"
+                                        Padding="6,2"
+                                        Click="SplitView_Click">
+                                    <ui:SymbolIcon Symbol="Dismiss24" FontSize="13" />
+                                </Button>
+                                <Button x:Name="SplitSwapBtn"
+                                        DockPanel.Dock="Right"
+                                        Style="{StaticResource ToolbarIconButton}"
+                                        Content="⇄ Swap"
+                                        FontSize="11.5"
+                                        ToolTip="Swap Left and Right PDFs"
+                                        Margin="0,0,4,0"
+                                        Click="SwapSplitPanes_Click" />
+                                <Button DockPanel.Dock="Right"
+                                        Style="{StaticResource ToolbarIconButton}"
+                                        Content="Open File..."
+                                        FontSize="11.5"
+                                        Margin="0,0,4,0"
+                                        Click="OpenSplitFile_Click" />
+                                <TextBlock x:Name="SplitPaneStatusBadge"
+                                           DockPanel.Dock="Right"
+                                           Text="Active"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource AccentFillColorDefaultBrush}"
+                                           VerticalAlignment="Center"
+                                           Visibility="Collapsed"
+                                           Margin="4,0,8,0" />
+                                <TextBlock x:Name="SplitTitleText"
+                                           VerticalAlignment="Center"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Opacity="0.88"
+                                           TextTrimming="CharacterEllipsis" />
+                            </DockPanel>
+                        </Border>
+                        <local:PdfViewControl x:Name="SplitView" />
+                    </DockPanel>
+
+                    <!-- Drag-Tab / File-to-Split Visual Drop Zone Overlay (Dynamic 50% Left or Right Half, strictly in Row 1 below SmartContextStrip) -->
+                    <Border x:Name="SplitDropOverlay"
+                            Grid.Row="1"
+                            Grid.Column="0"
+                            Grid.ColumnSpan="3"
+                            Panel.ZIndex="20"
+                            Visibility="Collapsed"
+                            IsHitTestVisible="False"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Stretch"
+                            Width="460"
+                            Margin="12"
+                            CornerRadius="12"
+                            Background="#D81E3A8A"
+                            BorderBrush="#60A5FA"
+                            BorderThickness="2">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16">
+                            <ui:SymbolIcon Symbol="SplitVertical24" FontSize="32" Foreground="White" HorizontalAlignment="Center" />
+                            <TextBlock x:Name="SplitDropTitleText"
+                                       Text="Drop here for Side-by-Side Split View"
+                                       Foreground="White"
+                                       FontSize="15"
+                                       FontWeight="SemiBold"
+                                       Margin="0,10,0,4"
+                                       TextWrapping="Wrap"
+                                       TextAlignment="Center"
+                                       HorizontalAlignment="Center" />
+                            <TextBlock x:Name="SplitDropSubText"
+                                       Text="Compares two different PDFs side-by-side"
+                                       Foreground="White"
+                                       Opacity="0.86"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       TextAlignment="Center"
+                                       HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- 2. Full-Screen Organize Pages Grid Overlay -->
+                <local:OrganizePagesControl x:Name="OrganizeGridView" Visibility="Collapsed" />
+
+                <!-- 3. Swiss Folio Home Studio ("Paper, with precision.") -->
+                <ScrollViewer x:Name="HomePanel"
+                              CanContentScroll="False"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled"
+                              PreviewMouseWheel="HomePanel_PreviewMouseWheel"
+                              Background="{DynamicResource KoraKagazDeskBrush}">
+                    <StackPanel MaxWidth="1040" Margin="36,20,36,34">
+                        <!-- Top Brand Row -->
+                        <DockPanel Margin="0,0,0,14" LastChildFill="True">
+                            <Border DockPanel.Dock="Right"
+                                    VerticalAlignment="Center"
+                                    CornerRadius="4"
+                                    Padding="10,4"
+                                    Background="{DynamicResource KoraKagazSurfaceBrush}"
+                                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                                    BorderThickness="1">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="6" Height="6" Fill="{DynamicResource KoraKagazSuccessBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="LOCAL BY DESIGN  •  NATIVE PDFIUM"
+                                               FontSize="10"
+                                               FontWeight="SemiBold"
+                                               Foreground="{DynamicResource KoraKagazTextSecondaryBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Border>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Width="42" Height="42"
+                                        CornerRadius="6"
+                                        Padding="3"
+                                        Background="{DynamicResource KoraKagazSurfaceBrush}"
+                                        BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                                        BorderThickness="1">
+                                    <Image Source="pack://application:,,,/KoraKagaz_Logo.png"
+                                           Width="34" Height="34"
+                                           Stretch="Uniform"
+                                           SnapsToDevicePixels="True"
+                                           RenderOptions.BitmapScalingMode="HighQuality" />
+                                </Border>
+                                <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="KoraKagaz" FontSize="22" FontWeight="SemiBold" />
+                                    <TextBlock Text="SWISS FOLIO  •  NATIVE WINDOWS PDF STUDIO"
+                                               FontSize="9.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
+                                               Margin="0,1,0,0" />
+                                </StackPanel>
+                            </StackPanel>
+                        </DockPanel>
+
+                        <!-- Signature Two-Sheet Paper Hero Stage -->
+                        <Border x:Name="HomeHeroBanner"
+                                CornerRadius="8"
+                                Background="{DynamicResource KoraKagazHeroBrush}"
+                                BorderBrush="{DynamicResource KoraKagazHeroOutlineBrush}"
+                                BorderThickness="1"
+                                Padding="24,16"
+                                Margin="0,0,0,16"
+                                ClipToBounds="True">
+                            <Grid MinHeight="156">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="236" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center" MaxWidth="560">
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                        <Ellipse Width="6" Height="6" Fill="{DynamicResource KoraKagazAccentBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                        <TextBlock Text="DOCUMENT STUDIO  /  READY WHEN YOU ARE"
+                                                   FontSize="9.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource KoraKagazBetaFgBrush}" />
+                                    </StackPanel>
+                                    <TextBlock Text="Paper, with precision." FontSize="29" FontWeight="SemiBold" />
+                                    <TextBlock Text="Open, organize, compare, sign, and redact every page in one calm offline studio."
+                                               FontSize="12.5"
+                                               Foreground="{DynamicResource KoraKagazTextSecondaryBrush}"
+                                               TextWrapping="Wrap"
+                                               MaxWidth="470"
+                                               Margin="0,4,0,15" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="HomeHeroPaletteBtn"
+                                                Style="{StaticResource ToolbarPrimaryButton}"
+                                                Padding="11,6,10,6"
+                                                ToolTip="Jump to any tool, tab, or action (Ctrl+K)"
+                                                Click="CommandPalette_Click">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Viewbox Width="14" Height="14" VerticalAlignment="Center">
+                                                    <Canvas Width="24" Height="24">
+                                                        <Path Data="M5,7 L10,12 L5,17 M12.5,17 H19"
+                                                              Stroke="{DynamicResource KoraKagazAccentBrush}"
+                                                              StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
+                                                    </Canvas>
+                                                </Viewbox>
+                                                <TextBlock Text="Command Palette" FontSize="12" FontWeight="SemiBold" Margin="7,0,7,0" VerticalAlignment="Center" />
+                                                <Border CornerRadius="3" Padding="5,1" Background="{DynamicResource KoraKagazSurfaceBrush}" BorderBrush="{DynamicResource KoraKagazBorderBrush}" BorderThickness="1">
+                                                    <TextBlock Text="Ctrl+K" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazTextSecondaryBrush}" />
+                                                </Border>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="HomeHeroAllToolsBtn"
+                                                Style="{StaticResource ToolbarIconButton}"
+                                                Background="{DynamicResource KoraKagazSurfaceBrush}"
+                                                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                                                Padding="10,6"
+                                                Margin="8,0,0,0"
+                                                ToolTip="Browse all 46 offline PDF tools (F2)"
+                                                Click="ToolsSidebarToggle_Click">
+                                            <TextBlock Text="Browse All Tools" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        </Button>
+                                        <TextBlock Text="Ctrl+O or drop PDF anywhere"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="12,0,0,0" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <!-- Interactive Studio Folio Drop & 1-Click Quick-Resume Deck -->
+                                <Border x:Name="HomeHeroDropStage"
+                                        Grid.Column="1"
+                                        Width="226"
+                                        Height="160"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        CornerRadius="7"
+                                        Background="Transparent"
+                                        BorderBrush="Transparent"
+                                        BorderThickness="1"
+                                        Padding="8,4,8,6"
+                                        Cursor="Hand"
+                                        Focusable="True"
+                                        AllowDrop="True"
+                                        UseLayoutRounding="False"
+                                        SnapsToDevicePixels="False"
+                                        RequestBringIntoView="HomeHeroDropStage_RequestBringIntoView"
+                                        MouseEnter="HomeHeroArt_MouseEnter"
+                                        MouseLeave="HomeHeroArt_MouseLeave"
+                                        PreviewMouseLeftButtonDown="HomeHeroArt_PreviewMouseLeftButtonDown"
+                                        MouseLeftButtonUp="HomeHeroArt_MouseLeftButtonUp"
+                                        KeyDown="HomeHeroArt_KeyDown"
+                                        GotKeyboardFocus="HomeHeroArt_GotKeyboardFocus"
+                                        LostKeyboardFocus="HomeHeroArt_LostKeyboardFocus"
+                                        DragOver="HomeHeroArt_DragOver"
+                                        DragLeave="HomeHeroArt_DragLeave"
+                                        Drop="HomeHeroArt_Drop"
+                                        ToolTip="Click to resume latest PDF or drop any PDF here (right-click for quick tools)">
+                                    <Border.ContextMenu>
+                                        <ContextMenu>
+                                            <MenuItem Header="Resume Latest / Open PDF..." Click="HomeHeroQuickResume_Click" />
+                                            <MenuItem Header="Browse &amp; Open PDF... (Ctrl+O)" Click="Open_Click" />
+                                            <Separator />
+                                            <MenuItem Header="Merge PDFs..." Click="MergePdfs_Click" />
+                                            <MenuItem Header="Bulk Auto-Redactor (ZIP &amp; Office)..." Click="BulkRedactZip_Click" />
+                                            <MenuItem Header="Create PDF from Images..." Click="CreatePdfFromImages_Click" />
+                                        </ContextMenu>
+                                    </Border.ContextMenu>
+                                    <Grid x:Name="HomeHeroArtGrid" Background="Transparent" UseLayoutRounding="False" SnapsToDevicePixels="False">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <!-- Feathered Radial Crimson Halo (zero hard-edge clipping) -->
+                                        <Ellipse x:Name="HomeHeroGlow"
+                                                 Grid.Row="0"
+                                                 Width="148" Height="120"
+                                                 Fill="{DynamicResource KoraKagazHeroGlowBrush}"
+                                                 Opacity="0.58"
+                                                 HorizontalAlignment="Center"
+                                                 VerticalAlignment="Center"
+                                                 IsHitTestVisible="False" />
+
+                                        <!-- 4x Supersampled Studio Cotton Folio Layers (silky smooth at every DPI) -->
+                                        <Image Source="pack://application:,,,/KoraKagaz_FolioBack.png"
+                                               Grid.Row="0"
+                                               Width="94" Height="113"
+                                               Stretch="Uniform"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               Margin="0,2,14,0"
+                                               RenderOptions.BitmapScalingMode="HighQuality"
+                                               UseLayoutRounding="False"
+                                               SnapsToDevicePixels="False"
+                                               RenderTransformOrigin="0.5,0.55"
+                                               IsHitTestVisible="False">
+                                            <Image.RenderTransform>
+                                                <TransformGroup>
+                                                    <RotateTransform x:Name="HomeFolioBackRot" Angle="-7.5" />
+                                                    <TranslateTransform x:Name="HomeFolioBackTx" X="-1.5" Y="2" />
+                                                </TransformGroup>
+                                            </Image.RenderTransform>
+                                        </Image>
+
+                                        <Image x:Name="HomeHeroPage"
+                                               Source="pack://application:,,,/KoraKagaz_FolioFront.png"
+                                               Grid.Row="0"
+                                               Width="94" Height="113"
+                                               Stretch="Uniform"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               Margin="14,0,0,2"
+                                               RenderOptions.BitmapScalingMode="HighQuality"
+                                               UseLayoutRounding="False"
+                                               SnapsToDevicePixels="False"
+                                               RenderTransformOrigin="0.5,0.55"
+                                               IsHitTestVisible="False">
+                                            <Image.RenderTransform>
+                                                <TransformGroup>
+                                                    <ScaleTransform x:Name="HomeFolioFrontScale" ScaleX="1" ScaleY="1" />
+                                                    <RotateTransform x:Name="HomeFolioFrontRot" Angle="3.5" />
+                                                    <TranslateTransform x:Name="HomeFolioFrontTx" X="1" Y="0" />
+                                                </TransformGroup>
+                                            </Image.RenderTransform>
+                                        </Image>
+
+                                        <!-- Live Contextual Action Pill (1-Click Resume Latest / Drop Target Feedback) -->
+                                        <Border x:Name="HomeHeroActionPill"
+                                                Grid.Row="1"
+                                                CornerRadius="4"
+                                                Padding="8,2.5"
+                                                Margin="0,2,0,0"
+                                                HorizontalAlignment="Center"
+                                                Background="{DynamicResource KoraKagazSurfaceBrush}"
+                                                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                                                BorderThickness="1"
+                                                UseLayoutRounding="True"
+                                                SnapsToDevicePixels="True"
+                                                IsHitTestVisible="False">
+                                            <TextBlock x:Name="HomeHeroActionLabel"
+                                                       Text="Drop PDF or click to open"
+                                                       FontSize="10.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource KoraKagazTextSecondaryBrush}"
+                                                       MaxWidth="182"
+                                                       TextTrimming="CharacterEllipsis" />
+                                        </Border>
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Border>
+
+                        <!-- Responsive Quick-Start & Most Frequently Used Tools (3 -> 2 -> 1 Columns) -->
+                        <DockPanel Margin="0,0,0,10">
+                            <Button x:Name="ResetQuickToolsBtn"
+                                    DockPanel.Dock="Right"
+                                    Style="{StaticResource ToolbarIconButton}"
+                                    Content="Reset Order"
+                                    FontSize="11"
+                                    Visibility="Collapsed"
+                                    ToolTip="Reset Quick-Start cards to default order"
+                                    Click="ResetQuickTools_Click" />
+                            <TextBlock x:Name="HomeQuickSectionTitle"
+                                       Text="Quick Start Tools"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                        </DockPanel>
+                        <UniformGrid x:Name="HomeQuickCardsGrid"
+                                     Rows="0"
+                                     Columns="3"
+                                     SizeChanged="HomeQuickCardsGrid_SizeChanged"
+                                     Margin="0,0,0,16" />
+
+                        <!-- Recent Documents Ledger with Instant Filter (Flush Right) -->
+                        <DockPanel Margin="0,0,0,10" LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Grid x:Name="RecentSearchHost" Width="196" Margin="0,0,8,0" Visibility="Collapsed">
+                                    <TextBox x:Name="RecentSearchBox"
+                                             FontSize="11.5"
+                                             Padding="8,4"
+                                             TextChanged="RecentSearchBox_TextChanged" />
+                                    <TextBlock x:Name="RecentSearchPlaceholder"
+                                               Text="Filter recent PDFs..."
+                                               FontSize="11"
+                                               Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
+                                               Margin="10,0,8,0"
+                                               VerticalAlignment="Center"
+                                               IsHitTestVisible="False" />
+                                </Grid>
+                                <Button x:Name="ClearRecentBtn"
+                                        Style="{StaticResource ToolbarIconButton}"
+                                        Content="Clear All"
+                                        FontSize="11.5"
+                                        Click="ClearRecent_Click" />
+                            </StackPanel>
+                            <TextBlock Text="Recent Documents" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </DockPanel>
+
+                        <Border CornerRadius="6"
+                                Background="{DynamicResource KoraKagazSurfaceBrush}"
+                                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                                BorderThickness="1"
+                                Padding="6">
+                            <Grid MinHeight="68">
+                                <StackPanel x:Name="RecentFilesPanel" />
+                                <StackPanel x:Name="NoRecentText" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="16,18">
+                                    <TextBlock Text="No recent PDFs yet" FontSize="12.5" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock Text="Open a document or drop a PDF anywhere to build your quick-access ledger."
+                                               FontSize="11"
+                                               Foreground="{DynamicResource KoraKagazTextSecondaryBrush}"
+                                               HorizontalAlignment="Center"
+                                               Margin="0,3,0,0" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="KoraKagaz v2.1.0  •  Built by SmartestYeoman  •  Contributor: Gemini"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
+                                   HorizontalAlignment="Center"
+                                   Margin="0,18,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- Proper Collapsible All-Tools Sidebar (Replaces Tools Dropdown — Custom Vector Logos) -->
+            <Border x:Name="ToolsSidebarBorder"
+                    Grid.Column="2"
+                    Visibility="Collapsed"
+                    Background="{DynamicResource KoraKagazChromeBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="1,0,0,0">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top"
+                            Padding="12,9,8,8"
+                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="0,0,0,1">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <Button DockPanel.Dock="Right"
+                                        Style="{StaticResource ToolbarIconButton}"
+                                        Padding="6,2"
+                                        ToolTip="Close All Tools Sidebar (F2)"
+                                        Click="ToolsSidebarClose_Click">
+                                    <TextBlock Text="✕" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </Button>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border Width="22" Height="22" CornerRadius="6" Background="{DynamicResource KoraKagazAccentBrush}" Margin="0,0,8,0">
+                                        <Viewbox Width="13" Height="13">
+                                            <Canvas Width="24" Height="24">
+                                                <Path Data="M3,3 H10 V10 H3 Z M14,3 H21 V10 H14 Z M3,14 H10 V21 H3 Z M14,14 H21 V21 H14 Z" Fill="White" />
+                                            </Canvas>
+                                        </Viewbox>
+                                    </Border>
+                                    <TextBlock Text="All Tools" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </DockPanel>
+                            <Grid>
+                                <TextBox x:Name="ToolsSearchBox"
+                                         FontSize="12"
+                                         Padding="8,5"
+                                         TextChanged="ToolsSearchBox_TextChanged" />
+                                <TextBlock x:Name="ToolsSearchPlaceholder"
+                                           Text="Search tools (photo, crop, word...)"
+                                           FontSize="11.5"
+                                           Opacity="0.58"
+                                           Margin="10,0,8,0"
+                                           VerticalAlignment="Center"
+                                           IsHitTestVisible="False" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <ScrollViewer x:Name="ToolsSidebarScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="8,6,8,10" PreviewMouseWheel="ToolsSidebarScroll_PreviewMouseWheel">
+                        <StackPanel x:Name="ToolsSidebarPanel" />
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+
+            <!-- Collapsible Opt-In AI Assistant & Dual-View Privacy Firewall Sidebar -->
+            <Border x:Name="AiSidebarBorder"
+                    Grid.Column="3"
+                    Visibility="Collapsed"
+                    Background="{DynamicResource KoraKagazChromeBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="1,0,0,0">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top"
+                            Padding="10,9,8,8"
+                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="0,0,0,1">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <Button DockPanel.Dock="Right"
+                                        Style="{StaticResource ToolbarIconButton}"
+                                        Padding="6,2"
+                                        ToolTip="Close AI Sidebar (Esc)"
+                                        Click="AiSidebarClose_Click">
+                                    <TextBlock Text="✕" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </Button>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse x:Name="AiConnDot" Width="8" Height="8" Fill="#94A3B8" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="AI Assistant" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </DockPanel>
+                            <TextBlock x:Name="AiConnStatusText" Text="Offline (AI Disabled)" FontSize="11.2" Opacity="0.76" TextTrimming="CharacterEllipsis" Margin="0,0,0,6" />
+                            <WrapPanel Margin="0,0,0,6">
+                                <Button x:Name="AiPrivacyToggleBtn" Content="🔒 Firewall: Redacted" Padding="8,3" Margin="0,0,6,4" FontSize="11.2" Click="AiPrivacyToggle_Click" />
+                                <Button x:Name="AiConfigureBtn" Content="Configure AI &amp; MCP..." Padding="8,3" Margin="0,0,0,4" FontSize="11.2" Click="AiConfigure_Click" />
+                            </WrapPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <TextBlock DockPanel.Dock="Left" Text="Scope:" FontSize="11.2" Opacity="0.78" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <ComboBox x:Name="AiScopeCombo" FontSize="11.2" SelectedIndex="0" SelectionChanged="AiScopeCombo_SelectionChanged">
+                                    <ComboBoxItem Content="All Pages" />
+                                    <ComboBoxItem Content="Current Page Only" />
+                                    <ComboBoxItem Content="Custom Range..." />
+                                </ComboBox>
+                            </DockPanel>
+                            <TextBox x:Name="AiCustomPagesBox" FontSize="11.2" Text="1-3" Visibility="Collapsed" Margin="0,0,0,6" ToolTip="Allowed pages for AI (e.g. 1-3, 5)" />
+                            <WrapPanel>
+                                <Button x:Name="AiTranslateBtn" Content="Translate" Padding="7,3" Margin="0,0,5,4" FontSize="11" Click="AiTranslate_Click" />
+                                <Button x:Name="AiAuditFlagsBtn" Content="Red-Flag Audit" Padding="7,3" Margin="0,0,5,4" FontSize="11" Click="AiAuditFlags_Click" />
+                                <Button x:Name="AiExtractExcelBtn" Content="Extract → Excel" Padding="7,3" Margin="0,0,5,4" FontSize="11" Click="AiExtractExcel_Click" />
+                                <Button x:Name="AiRedactSuggestBtn" Content="AI Redact Review" Padding="7,3" Margin="0,0,0,4" FontSize="11" Click="AiRedactSuggest_Click" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border DockPanel.Dock="Bottom"
+                            Padding="8,8,8,8"
+                            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="0,1,0,0">
+                        <StackPanel>
+                            <TextBox x:Name="AiPromptBox"
+                                     FontSize="12"
+                                     Height="52"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     VerticalScrollBarVisibility="Auto"
+                                     Margin="0,0,0,6"
+                                     ToolTip="Ask a question about the active PDF (Enter to send, Shift+Enter for newline)"
+                                     KeyDown="AiPromptBox_KeyDown" />
+                            <DockPanel LastChildFill="False">
+                                <Button x:Name="AiClearChatBtn" DockPanel.Dock="Left" Content="Clear" Padding="9,4" FontSize="11.5" Click="AiClearChat_Click" />
+                                <Button x:Name="AiSendBtn" DockPanel.Dock="Right" Content="Ask AI" Padding="14,4" FontSize="11.5" FontWeight="SemiBold" Click="AiSend_Click" />
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <ScrollViewer x:Name="AiChatScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="8,8,8,8">
+                        <StackPanel x:Name="AiChatMessagesPanel">
+                            <Border CornerRadius="7" BorderThickness="1" Padding="9,7" Margin="0,0,0,8"
+                                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                                <TextBlock FontSize="11.5" TextWrapping="Wrap" Opacity="0.82"
+                                           Text="AI &amp; MCP stay 100% offline until you click 'Configure AI &amp; MCP...'. When connected, the Dual-View Privacy Firewall keeps your PDF unredacted on screen while redacting client PII before sending context to the model." />
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+        </Grid>
+
+        <!-- Compact Bottom Status Bar (Page Dimensions, File Size & Active OCR Language) -->
+        <Border Grid.Row="4"
+                Background="{DynamicResource KoraKagazChromeBrush}"
+                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="12,0">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="StatusOcrLangBtn"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Padding="6,1"
+                            Height="20"
+                            ToolTip="Active Offline OCR Language (Hindi + English) — Click to configure"
+                            Click="StatusOcrLang_Click">
+                        <TextBlock x:Name="StatusOcrLangText" Text="OCR: EN+HI" FontSize="11" FontWeight="SemiBold" Opacity="0.88" />
+                    </Button>
+                    <TextBlock Text="•" Margin="6,0" FontSize="11" Opacity="0.45" VerticalAlignment="Center" />
+                    <Button x:Name="StatusUpdateBadgeBtn"
+                            Style="{StaticResource ToolbarPrimaryButton}"
+                            Padding="7,1"
+                            Height="20"
+                            Margin="0,0,6,0"
+                            Visibility="Collapsed"
+                            ToolTip="A new KoraKagaz update is available — click to view changelog &amp; update"
+                            Click="CheckForAppUpdates_Click">
+                        <TextBlock x:Name="StatusUpdateBadgeText" Text="Update Available" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazBetaFgBrush}" VerticalAlignment="Center" />
+                    </Button>
+                    <Button x:Name="StatusEnginesBtn"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Padding="6,1"
+                            Height="20"
+                            ToolTip="Engines &amp; Dependency Updater (KoraKagaz v2.1.0) — Click to check versions &amp; updates"
+                            Click="EnginesAndDependencies_Click">
+                        <TextBlock Text="v2.1.0" Typography.NumeralAlignment="Tabular" FontSize="11" Opacity="0.82" VerticalAlignment="Center" />
+                    </Button>
+                </StackPanel>
+                <StackPanel x:Name="StatusProgressPanel"
+                            DockPanel.Dock="Right"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Center"
+                            Margin="0,0,10,0"
+                            Visibility="Collapsed">
+                    <TextBlock x:Name="StatusProgressText"
+                               Text="Working..."
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Opacity="0.88"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0"
+                               MaxWidth="260"
+                               TextTrimming="CharacterEllipsis" />
+                    <ProgressBar x:Name="StatusProgressBar"
+                                 Width="118"
+                                 Height="6"
+                                 Minimum="0"
+                                 Maximum="100"
+                                 IsIndeterminate="True"
+                                 VerticalAlignment="Center" />
+                    <Button x:Name="StatusCancelTaskBtn"
+                            Style="{StaticResource ToolbarPrimaryButton}"
+                            Padding="7,1"
+                            Height="20"
+                            Margin="8,0,0,0"
+                            Visibility="Collapsed"
+                            ToolTip="Cancel the ongoing background task"
+                            Click="CancelActiveTask_Click">
+                        <TextBlock Text="✕ Cancel" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazBetaFgBrush}" VerticalAlignment="Center" />
+                    </Button>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="6" Height="6" Fill="#10B981" Margin="0,0,7,0" VerticalAlignment="Center" IsHitTestVisible="False" />
+                    <TextBlock x:Name="StatusDocInfoText"
+                               Typography.NumeralAlignment="Tabular"
+                               Text="Ready — Drop PDF, Word, Excel, PPTX, MD, HTML, images, or ZIP"
+                           FontSize="11"
+                           Opacity="0.78"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+    </Grid>
+</ui:FluentWindow>

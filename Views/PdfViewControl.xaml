@@ -1,0 +1,800 @@
+<UserControl x:Class="KoraKagaz.PdfViewControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True"
+             TextOptions.TextRenderingMode="ClearType"
+             Focusable="True">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="SidebarCol" Width="226" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition x:Name="CommentsCol" Width="0" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Clean Opaque Left Sidebar (Pages / Bookmarks Segmented Switch) -->
+        <Border x:Name="SidebarBorder"
+                Grid.Column="0"
+                Background="{DynamicResource KoraKagazChromeBrush}"
+                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                BorderThickness="0,0,1,0">
+            <DockPanel>
+                <!-- Recessed Segmented Switcher (Pages | Bookmarks) -->
+                <Border DockPanel.Dock="Top"
+                        BorderBrush="{DynamicResource KoraKagazDividerBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="8,7">
+                    <Border Background="{DynamicResource KoraKagazWellBrush}"
+                            BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="5"
+                            Padding="2.5">
+                        <Grid x:Name="SidebarTabSwitcherGrid">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="3" />
+                            </Grid.RowDefinitions>
+                            <UniformGrid Grid.Row="0" Rows="1" Columns="2">
+                                <ToggleButton x:Name="PagesTabBtn"
+                                              Style="{StaticResource SegmentedTabButton}"
+                                              IsChecked="True"
+                                              Content="Pages"
+                                              FontSize="12"
+                                              FontWeight="SemiBold"
+                                              Margin="0,0,2,0"
+                                              Click="PagesTab_Click" />
+                                <ToggleButton x:Name="BookmarksTabBtn"
+                                              Style="{StaticResource SegmentedTabButton}"
+                                              IsChecked="False"
+                                              Content="Bookmarks"
+                                              FontSize="12"
+                                              FontWeight="SemiBold"
+                                              Margin="2,0,0,0"
+                                              Click="BookmarksTab_Click" />
+                            </UniformGrid>
+                            <Border x:Name="SidebarTabGlideRibbon"
+                                    Grid.Row="1"
+                                    Height="2.5"
+                                    Width="88"
+                                    CornerRadius="1.25"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Bottom"
+                                    Margin="3,1,0,0"
+                                    IsHitTestVisible="False"
+                                    Background="{DynamicResource KoraKagazAccentBrush}">
+                                <Border.RenderTransform>
+                                    <TranslateTransform x:Name="SidebarTabGlideTx" X="0" />
+                                </Border.RenderTransform>
+                            </Border>
+                        </Grid>
+                    </Border>
+                </Border>
+
+                <!-- Pages Pane -->
+                <DockPanel x:Name="PagesSidebarPane" Visibility="Visible">
+                    <Border x:Name="SidebarOrganizeBar"
+                            DockPanel.Dock="Bottom"
+                            Background="{DynamicResource KoraKagazSurfaceBrush}"
+                            BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                            BorderThickness="0,1,0,0"
+                            Padding="6,6">
+                        <UniformGrid Rows="1" Columns="4">
+                            <Button Style="{StaticResource ToolbarIconButton}"
+                                    Padding="4,5"
+                                    ToolTip="Rotate current page +90° (permanent)"
+                                    Click="SidebarRotatePage_Click">
+                                <ui:SymbolIcon Symbol="ArrowRotateClockwise24" FontSize="15" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButton}"
+                                    Padding="4,5"
+                                    ToolTip="Insert PDF pages after current page"
+                                    Click="SidebarInsertPages_Click">
+                                <ui:SymbolIcon Symbol="DocumentAdd24" FontSize="15" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButton}"
+                                    Padding="4,5"
+                                    ToolTip="Extract pages to new PDF"
+                                    Click="SidebarExtractPages_Click">
+                                <ui:SymbolIcon Symbol="Copy24" FontSize="15" />
+                            </Button>
+                            <Button Style="{StaticResource ToolbarIconButton}"
+                                    Padding="4,5"
+                                    ToolTip="Delete current page"
+                                    Click="SidebarDeletePage_Click">
+                                <ui:SymbolIcon Symbol="Delete24" FontSize="15" />
+                            </Button>
+                        </UniformGrid>
+                    </Border>
+
+                    <ScrollViewer x:Name="ThumbScroller"
+                                  VerticalScrollBarVisibility="Auto"
+                                  ScrollChanged="ThumbScroller_ScrollChanged"
+                                  SizeChanged="ThumbScroller_SizeChanged"
+                                  Padding="6">
+                        <Grid>
+                            <StackPanel x:Name="ThumbPanel" Background="Transparent" />
+                            <Canvas x:Name="ThumbDropOverlay" IsHitTestVisible="False">
+                                <Border x:Name="ThumbDropIndicator"
+                                        Height="3"
+                                        CornerRadius="1.5"
+                                        Background="{DynamicResource AccentFillColorDefaultBrush}"
+                                        Visibility="Collapsed" />
+                            </Canvas>
+                        </Grid>
+                    </ScrollViewer>
+                </DockPanel>
+
+                <!-- Bookmarks Pane -->
+                <DockPanel x:Name="BookmarksSidebarPane" Visibility="Collapsed" Margin="4">
+                    <Button x:Name="EditBookmarksBtn"
+                            DockPanel.Dock="Bottom"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Content="Edit Bookmarks..."
+                            FontSize="11.5"
+                            Padding="8,5"
+                            Margin="2,4,2,2"
+                            HorizontalAlignment="Stretch"
+                            ToolTip="Add, rename, reorder or delete PDF table of contents bookmarks"
+                            Click="EditBookmarks_Click" />
+                    <Grid>
+                    <TreeView x:Name="BookmarkTree"
+                              Background="Transparent"
+                              BorderThickness="0"
+                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                              SelectedItemChanged="BookmarkTree_SelectedItemChanged">
+                        <TreeView.ItemTemplate>
+                            <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                                <TextBlock Text="{Binding Title}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Padding="2,3"
+                                           ToolTip="{Binding Title}" />
+                            </HierarchicalDataTemplate>
+                        </TreeView.ItemTemplate>
+                    </TreeView>
+                    <TextBlock x:Name="NoBookmarksText"
+                               Text="No bookmarks in this PDF"
+                               Opacity="0.6"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Visibility="Collapsed" />
+                    </Grid>
+                </DockPanel>
+            </DockPanel>
+        </Border>
+
+        <GridSplitter x:Name="SidebarSplitter"
+                      Grid.Column="1"
+                      Width="3"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Stretch"
+                      Background="Transparent" />
+
+        <DockPanel Grid.Column="2" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+            <!-- Docked Top Search Strip (Ctrl+F) — Zero Overlap With Page Title Banner -->
+            <Border x:Name="SearchBar"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBox x:Name="SearchInput"
+                                 Width="230"
+                                 VerticalContentAlignment="Center"
+                                 TextChanged="SearchInput_TextChanged"
+                                 KeyDown="SearchInput_KeyDown" />
+                        <ToggleButton x:Name="MatchCaseToggle"
+                                      Style="{StaticResource ToolbarToggleButton}"
+                                      Content="Aa"
+                                      FontWeight="SemiBold"
+                                      FontSize="12"
+                                      Margin="5,0,0,0"
+                                      ToolTip="Match Case"
+                                      Click="MatchCase_Click" />
+                        <TextBlock x:Name="SearchCountText"
+                                   Typography.NumeralAlignment="Tabular"
+                                   Text="0 / 0"
+                                   VerticalAlignment="Center"
+                                   Margin="10,0"
+                                   MinWidth="54"
+                                   TextAlignment="Center"
+                                   Opacity="0.78" />
+                        <Button Style="{StaticResource ToolbarIconButton}"
+                                ToolTip="Previous match (Shift+Enter / Shift+F3)"
+                                Click="SearchPrev_Click">
+                            <ui:SymbolIcon Symbol="ChevronUp24" FontSize="15" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButton}"
+                                ToolTip="Next match (Enter / F3)"
+                                Click="SearchNext_Click">
+                            <ui:SymbolIcon Symbol="ChevronDown24" FontSize="15" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButton}"
+                                ToolTip="Close search (Esc)"
+                                Click="SearchClose_Click">
+                            <ui:SymbolIcon Symbol="Dismiss24" FontSize="14" />
+                        </Button>
+                    </StackPanel>
+                    <TextBlock Text="Find in Document"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Opacity="0.72"
+                               VerticalAlignment="Center" />
+                </DockPanel>
+            </Border>
+
+            <!-- Docked Pending Redactions Apply Banner (never overlaps PDF page header!) -->
+            <Border x:Name="RedactBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="#D93838"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="False">
+                    <TextBlock x:Name="RedactCountText"
+                               DockPanel.Dock="Left"
+                               Text="0 redaction box(es) marked"
+                               VerticalAlignment="Center"
+                               FontWeight="SemiBold"
+                               Margin="0,0,12,0" />
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="RedactApplyBtn"
+                                Style="{StaticResource ToolbarActionCtaButton}"
+                                Padding="12,4"
+                                Content="Apply Permanently"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Background="#C62828"
+                                Foreground="White"
+                                Margin="0,0,6,0"
+                                Click="ApplyRedactions_Click" />
+                        <Button x:Name="RedactEditMatchesBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="9,4"
+                                Content="Edit Matches / Add Words..."
+                                FontSize="12"
+                                Margin="0,0,6,0"
+                                ToolTip="Return to Auto-Redactor to unselect matches or add more custom words"
+                                Click="EditStagedRedactions_Click" />
+                        <Button x:Name="RedactRemoveSelectedBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Remove Box"
+                                FontSize="12"
+                                Visibility="Collapsed"
+                                Margin="0,0,4,0"
+                                Click="RemoveSelectedRedaction_Click" />
+                        <Button x:Name="RedactUndoBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Undo Last"
+                                FontSize="12"
+                                Margin="0,0,4,0"
+                                Click="UndoLastRedaction_Click" />
+                        <Button x:Name="RedactClearBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Clear"
+                                FontSize="12"
+                                Click="ClearRedactions_Click" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+
+            <!-- Docked Interactive DSC Signature Placement Banner -->
+            <Border x:Name="SignatureBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="#157A3F"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="False">
+                    <TextBlock x:Name="SignaturePlacementText"
+                               DockPanel.Dock="Left"
+                               Text="Drag or resize the signature box on the page, then click 'Sign &amp; Save PDF...'"
+                               VerticalAlignment="Center"
+                               FontWeight="SemiBold"
+                               Margin="0,0,12,0"
+                               TextTrimming="CharacterEllipsis" />
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Style="{StaticResource ToolbarActionCtaButton}"
+                                Padding="12,4"
+                                Content="Sign &amp; Save PDF..."
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Background="#157A3F"
+                                Foreground="White"
+                                Margin="0,0,6,0"
+                                Click="ConfirmSignaturePlacement_Click" />
+                        <Button x:Name="SignatureBackOptionsBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="9,4"
+                                Content="Back to Sign Options..."
+                                FontSize="12"
+                                Margin="0,0,6,0"
+                                ToolTip="Return to Digital Signature Studio to edit certificate, reason, location, or LTV options"
+                                Click="EditSignatureOptions_Click" />
+                        <Button Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Cancel"
+                                FontSize="12"
+                                ToolTip="Remove / cancel signature placement (Del or Esc)"
+                                Click="CancelSignaturePlacement_Click" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+
+            <!-- Docked Interactive Custom Image Placement Banner (Logo / Signature / Stamp) -->
+            <Border x:Name="ImageBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource KoraKagazAccentBrush}"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Style="{StaticResource ToolbarIconButton}"
+                                Padding="9,4"
+                                Content="Edit Photo / Bg..."
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Margin="0,0,6,0"
+                                ToolTip="Open Photo Studio (Crop, Rotate, Tough Background Removal, Object Brush)"
+                                Click="EditPendingImage_Click" />
+                        <Button x:Name="SavePendingImageBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Save to Library"
+                                FontSize="11.5"
+                                Margin="0,0,6,0"
+                                ToolTip="Save this image to your reusable Stamps &amp; Logos Library"
+                                Click="SavePendingImageToLibrary_Click" />
+                        <CheckBox x:Name="ImageRemoveWhiteCheck"
+                                  Content="Quick White Knockout"
+                                  FontSize="11.5"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,6,0"
+                                  Click="ImageOptionsChanged_Click" />
+                        <ToggleButton x:Name="ImageOp100Toggle" Style="{StaticResource ToolbarToggleButton}" Padding="6,3" Margin="0,0,2,0" Content="100%" FontSize="11.5" IsChecked="True" ToolTip="Full opacity" Click="ImageOpacity100_Click" />
+                        <ToggleButton x:Name="ImageOp75Toggle" Style="{StaticResource ToolbarToggleButton}" Padding="6,3" Margin="0,0,2,0" Content="75%" FontSize="11.5" ToolTip="75% opacity" Click="ImageOpacity75_Click" />
+                        <ToggleButton x:Name="ImageOp50Toggle" Style="{StaticResource ToolbarToggleButton}" Padding="6,3" Margin="0,0,6,0" Content="50%" FontSize="11.5" ToolTip="50% watermark opacity" Click="ImageOpacity50_Click" />
+                        <Button Style="{StaticResource ToolbarActionCtaButton}"
+                                Padding="11,4"
+                                Content="Apply Image"
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Background="{DynamicResource KoraKagazAccentBrush}"
+                                Foreground="White"
+                                Margin="0,0,5,0"
+                                Click="ConfirmImagePlacement_Click" />
+                        <Button Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Cancel"
+                                FontSize="11.5"
+                                ToolTip="Remove / cancel image placement (Del or Esc)"
+                                Click="CancelImagePlacement_Click" />
+                    </StackPanel>
+                    <TextBlock x:Name="ImagePlacementText"
+                               Text="Image on Page 1 — drag/resize (Shift = stretch)"
+                               VerticalAlignment="Center"
+                               FontWeight="SemiBold"
+                               Margin="0,0,10,0"
+                               TextTrimming="CharacterEllipsis" />
+                </DockPanel>
+            </Border>
+
+            <!-- Docked Interactive AcroForm Banner (Auto-appears on fillable PDF forms) -->
+            <Border x:Name="FormBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource KoraKagazAccentBrush}"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="False">
+                    <TextBlock x:Name="FormBannerText"
+                               DockPanel.Dock="Left"
+                               Text="Interactive Form — click any highlighted field to fill (Tab = next field)"
+                               VerticalAlignment="Center"
+                               FontWeight="SemiBold"
+                               Margin="0,0,12,0"
+                               TextTrimming="CharacterEllipsis" />
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ToggleButton x:Name="FormHighlightToggle"
+                                      Style="{StaticResource ToolbarToggleButton}"
+                                      Padding="8,3"
+                                      Margin="0,0,6,0"
+                                      Content="Highlight Fields"
+                                      FontSize="11.5"
+                                      IsChecked="True"
+                                      ToolTip="Highlight fillable form fields on pages"
+                                      Click="FormHighlightToggle_Click" />
+                        <Button x:Name="FormClearBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="8,4"
+                                Content="Clear Fields"
+                                FontSize="11.5"
+                                Margin="0,0,6,0"
+                                ToolTip="Clear all editable form field entries"
+                                Click="FormClearAll_Click" />
+                        <Button x:Name="FormFlattenBtn"
+                                Style="{StaticResource ToolbarActionCtaButton}"
+                                Padding="11,4"
+                                Content="Flatten &amp; Lock Form"
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Background="{DynamicResource KoraKagazAccentBrush}"
+                                Foreground="White"
+                                ToolTip="Permanently bake filled form values into static PDF pages"
+                                Click="FormFlatten_Click" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Contextual Scanned-PDF Smart Banner (appears automatically on image-only scans) -->
+            <Border x:Name="ScannedBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="#0D9488"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="ScannedOcrBtn"
+                                Style="{StaticResource ToolbarActionCtaButton}"
+                                Padding="10,4"
+                                Content="Make Searchable (OCR)..."
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Background="#0D9488"
+                                Foreground="White"
+                                Margin="0,0,6,0"
+                                Click="ScannedBannerOcr_Click" />
+                        <Button x:Name="ScannedRedactBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="9,4"
+                                Content="Auto-Redact PII..."
+                                FontSize="11.5"
+                                Margin="0,0,6,0"
+                                Click="ScannedBannerRedact_Click" />
+                        <Button x:Name="ScannedDismissBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="7,4"
+                                Content="✕"
+                                FontSize="11"
+                                ToolTip="Dismiss banner"
+                                Click="ScannedBannerDismiss_Click" />
+                    </StackPanel>
+                    <TextBlock x:Name="ScannedBannerText"
+                               Text="Scanned PDF — run OCR or auto-redact"
+                               VerticalAlignment="Center"
+                               FontWeight="SemiBold"
+                               Margin="0,0,10,0"
+                               TextTrimming="CharacterEllipsis" />
+                </DockPanel>
+            </Border>
+
+            <!-- Docked Dynamic XFA Form Banner (Statutory / Government XFA Forms) -->
+            <Border x:Name="XfaBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="#7C3AED"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="XfaEditBtn"
+                                Style="{StaticResource ToolbarActionCtaButton}"
+                                Padding="11,4"
+                                Content="Fill XFA Form..."
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                Background="#7C3AED"
+                                Foreground="White"
+                                Margin="0,0,6,0"
+                                ToolTip="Open native Dynamic XFA Form Editor to fill all XML fields"
+                                Click="XfaFill_Click" />
+                        <Button x:Name="XfaConvertBtn"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="10,4"
+                                Content="Convert to Standard PDF"
+                                FontSize="11.5"
+                                ToolTip="Convert XFA form to a crisp standard editable AcroForm PDF (replaces 'Please wait...' page)"
+                                Click="XfaConvertStandard_Click" />
+                    </StackPanel>
+                    <DockPanel LastChildFill="True" Margin="0,0,10,0">
+                        <Border DockPanel.Dock="Left"
+                                CornerRadius="4"
+                                BorderThickness="1"
+                                Padding="5,1"
+                                Margin="0,0,8,0"
+                                VerticalAlignment="Center"
+                                Background="{DynamicResource KoraKagazAccentSoftBgBrush}"
+                                BorderBrush="{DynamicResource KoraKagazAccentSoftBorderBrush}">
+                            <TextBlock Text="BETA" FontSize="8.6" FontWeight="Bold" Foreground="{DynamicResource KoraKagazBetaFgBrush}" />
+                        </Border>
+                        <TextBlock x:Name="XfaBannerText"
+                                   Text="Dynamic XFA Form detected — edit XML fields natively or convert to standard PDF"
+                                   VerticalAlignment="Center"
+                                   FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- In-Place PDF Text Editor Banner -->
+            <Border x:Name="EditTextBanner"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    Background="{DynamicResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{DynamicResource KoraKagazAccentBrush}"
+                    BorderThickness="0,0,0,1.2">
+                <DockPanel LastChildFill="True">
+                    <Button x:Name="EditTextDoneBtn"
+                            DockPanel.Dock="Right"
+                            Style="{StaticResource ToolbarIconButton}"
+                            Padding="10,4"
+                            Content="Done"
+                            FontSize="11.5"
+                            FontWeight="SemiBold"
+                            Click="ExitEditTextMode_Click" />
+                    <TextBlock Text="Edit Text Mode — click any text on the page to edit, resize, recolor or delete (Esc to exit)"
+                               VerticalAlignment="Center"
+                               FontWeight="SemiBold"
+                               Margin="0,0,10,0"
+                               TextTrimming="CharacterEllipsis" />
+                </DockPanel>
+            </Border>
+
+            <!-- Docked Markup & Drawing Toolbar -->
+            <Border x:Name="MarkupBar"
+                    DockPanel.Dock="Top"
+                    Visibility="Collapsed"
+                    Padding="10,5"
+                    Background="{DynamicResource KoraKagazSurfaceBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="0,0,0,1">
+                <DockPanel LastChildFill="False">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ToggleButton x:Name="MarkupInkToggle" Style="{StaticResource ToolbarToggleButton}" Padding="8,4" Margin="0,0,3,0" Content="Ink" FontSize="12" FontWeight="SemiBold" ToolTip="Freehand Ink Pen" Click="MarkupInk_Click" />
+                        <ToggleButton x:Name="MarkupRectToggle" Style="{StaticResource ToolbarToggleButton}" Padding="8,4" Margin="0,0,3,0" Content="Rect" FontSize="12" FontWeight="SemiBold" ToolTip="Draw Rectangle Box" Click="MarkupRect_Click" />
+                        <ToggleButton x:Name="MarkupLineToggle" Style="{StaticResource ToolbarToggleButton}" Padding="8,4" Margin="0,0,3,0" Content="Line" FontSize="12" FontWeight="SemiBold" ToolTip="Draw Straight Line" Click="MarkupLine_Click" />
+                        <ToggleButton x:Name="MarkupArrowToggle" Style="{StaticResource ToolbarToggleButton}" Padding="8,4" Margin="0,0,3,0" Content="Arrow" FontSize="12" FontWeight="SemiBold" ToolTip="Draw Arrow Callout" Click="MarkupArrow_Click" />
+                        <ToggleButton x:Name="MarkupTextToggle" Style="{StaticResource ToolbarToggleButton}" Padding="8,4" Margin="0,0,3,0" Content="Text" FontSize="12" FontWeight="SemiBold" ToolTip="Typewriter Text Box (drag or click)" Click="MarkupText_Click" />
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="8,4" Margin="0,0,3,0" Content="Image..." FontSize="12" FontWeight="SemiBold" ToolTip="Import &amp; place custom image (Logo / Signature / Stamp)" Click="MarkupImage_Click" />
+
+                        <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="6,0" />
+
+                        <Button x:Name="SwatchRedBtn" Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Red" Click="MarkupColorRed_Click">
+                            <Ellipse Width="14" Height="14" Fill="#E53935" Stroke="#99888888" StrokeThickness="1" />
+                        </Button>
+                        <Button x:Name="SwatchBlueBtn" Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Blue" Click="MarkupColorBlue_Click">
+                            <Ellipse Width="14" Height="14" Fill="#1E88E5" Stroke="#99888888" StrokeThickness="1" />
+                        </Button>
+                        <Button x:Name="SwatchGreenBtn" Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Green" Click="MarkupColorGreen_Click">
+                            <Ellipse Width="14" Height="14" Fill="#1E8E4E" Stroke="#99888888" StrokeThickness="1" />
+                        </Button>
+                        <Button x:Name="SwatchOrangeBtn" Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Amber" Click="MarkupColorOrange_Click">
+                            <Ellipse Width="14" Height="14" Fill="#E67E22" Stroke="#99888888" StrokeThickness="1" />
+                        </Button>
+                        <Button x:Name="SwatchBlackBtn" Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Black" Click="MarkupColorBlack_Click">
+                            <Ellipse Width="14" Height="14" Fill="#1A1A1A" Stroke="#99AAAAAA" StrokeThickness="1" />
+                        </Button>
+
+                        <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="6,0" />
+
+                        <ToggleButton x:Name="WidthThinToggle" Style="{StaticResource ToolbarToggleButton}" Padding="6,3" Margin="0,0,2,0" Content="1.5" FontSize="11.5" ToolTip="Thin Stroke (1.5pt)" Click="MarkupWidthThin_Click" />
+                        <ToggleButton x:Name="WidthMedToggle" Style="{StaticResource ToolbarToggleButton}" Padding="6,3" Margin="0,0,2,0" Content="2.5" FontSize="11.5" IsChecked="True" ToolTip="Medium Stroke (2.5pt)" Click="MarkupWidthMed_Click" />
+                        <ToggleButton x:Name="WidthBoldToggle" Style="{StaticResource ToolbarToggleButton}" Padding="6,3" Content="4.0" FontSize="11.5" ToolTip="Thick Stroke (4pt)" Click="MarkupWidthBold_Click" />
+                    </StackPanel>
+
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="MarkupHintText" Text="Click any markup on page to move, resize or delete" FontSize="11.5" Opacity="0.72" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="7,4" Content="Done" FontSize="12" FontWeight="SemiBold" Click="CloseMarkupBar_Click" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <Grid x:Name="ViewportHost" Background="{DynamicResource KoraKagazDeskBrush}">
+                <ScrollViewer x:Name="PageScroller"
+                              Focusable="True"
+                              HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Auto"
+                              PanningMode="Both"
+                              ScrollChanged="PageScroller_ScrollChanged"
+                              SizeChanged="PageScroller_SizeChanged"
+                              PreviewMouseWheel="PageScroller_PreviewMouseWheel">
+                    <StackPanel x:Name="PagesPanel"
+                                HorizontalAlignment="Center"
+                                Margin="24,20,24,40"
+                                Background="Transparent" />
+                </ScrollViewer>
+
+            <!-- Floating Fluent Selection Quick-Copy & Highlight Bar -->
+            <Border x:Name="SelectionActionBar"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    Padding="6,4"
+                    CornerRadius="10"
+                    Background="{DynamicResource KoraKagazFloatingHudBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Style="{StaticResource ToolbarIconButton}"
+                            Padding="9,4"
+                            ToolTip="Copy selected text (Ctrl+C)"
+                            Click="QuickCopy_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <ui:SymbolIcon Symbol="Copy24" FontSize="14" />
+                            <TextBlock Text="Copy" FontSize="12" FontWeight="SemiBold" Margin="5,0,0,0" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="4,0" />
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Highlight Yellow (Ctrl+H)" Click="QuickHighlightYellow_Click">
+                        <Ellipse Width="14" Height="14" Fill="#FFE63B" Stroke="#80000000" StrokeThickness="0.8" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Highlight Green" Click="QuickHighlightGreen_Click">
+                        <Ellipse Width="14" Height="14" Fill="#67E87A" Stroke="#80000000" StrokeThickness="0.8" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Highlight Blue" Click="QuickHighlightBlue_Click">
+                        <Ellipse Width="14" Height="14" Fill="#64C4FF" Stroke="#80000000" StrokeThickness="0.8" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="4" ToolTip="Highlight Pink" Click="QuickHighlightPink_Click">
+                        <Ellipse Width="14" Height="14" Fill="#FF8AC2" Stroke="#80000000" StrokeThickness="0.8" />
+                    </Button>
+                    <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="4,0" />
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="7,3" ToolTip="Underline selected text" Click="QuickUnderline_Click">
+                        <TextBlock Text="U" FontSize="12.5" FontWeight="Bold" TextDecorations="Underline" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="7,3" ToolTip="Strikethrough selected text" Click="QuickStrikeout_Click">
+                        <TextBlock Text="S" FontSize="12.5" FontWeight="Bold" TextDecorations="Strikethrough" />
+                    </Button>
+                    <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="4,0" />
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="8,4" ToolTip="Edit actual selected PDF text" Click="QuickEditText_Click">
+                        <TextBlock Text="Edit" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="6,4" ToolTip="Delete selected PDF text" Click="QuickDeleteText_Click">
+                        <ui:SymbolIcon Symbol="Delete24" FontSize="14" />
+                    </Button>
+                    <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="4,0" />
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="7,4" ToolTip="Add clickable hyperlink on selected text" Click="QuickAddLink_Click">
+                        <TextBlock Text="Link..." FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="7,4" ToolTip="Attach sticky note to selected text" Click="QuickNoteSelection_Click">
+                        <TextBlock Text="Note..." FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </Button>
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="7,4" ToolTip="Stage selected text for permanent redaction" Click="QuickRedactSelection_Click">
+                        <TextBlock Text="Redact" FontSize="12" FontWeight="SemiBold" Foreground="#EF4444" VerticalAlignment="Center" />
+                    </Button>
+                </StackPanel>
+            </Border>
+
+
+
+            <!-- Floating DSC Signature Hover Card (smooth cursor tracking inside viewport; zero Win32 ToolTip artifacts) -->
+            <Border x:Name="DscHoverCard"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    Padding="10,7"
+                    CornerRadius="10"
+                    MaxWidth="340"
+                    Background="{DynamicResource KoraKagazFloatingHudBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="1">
+                <TextBlock x:Name="DscHoverText"
+                           FontSize="12"
+                           TextWrapping="Wrap"
+                           LineHeight="17" />
+            </Border>
+
+            <!-- Floating Selected Annotation Quick-Edit / Recolor / Delete Bar -->
+            <Border x:Name="AnnotActionBar"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    Padding="6,4"
+                    CornerRadius="10"
+                    Background="{DynamicResource KoraKagazFloatingHudBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="AnnotSelectedBadge" Text="Markup" FontSize="11.5" FontWeight="SemiBold" Opacity="0.82" VerticalAlignment="Center" Margin="4,0,6,0" />
+                    <Button x:Name="AnnotEditBtn" Style="{StaticResource ToolbarIconButton}" Padding="7,3" Content="Edit" FontSize="12" FontWeight="SemiBold" Margin="0,0,2,0" ToolTip="Edit selected item" Click="EditSelectedAnnot_Click" />
+                    <StackPanel x:Name="AnnotColorPanel" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="3,0" />
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="3" ToolTip="Yellow" Click="RecolorAnnotYellow_Click">
+                            <Ellipse Width="13" Height="13" Fill="#FFE63B" Stroke="#80000000" StrokeThickness="0.8" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="3" ToolTip="Red" Click="RecolorAnnotRed_Click">
+                            <Ellipse Width="13" Height="13" Fill="#E53935" Stroke="#80000000" StrokeThickness="0.8" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="3" ToolTip="Blue" Click="RecolorAnnotBlue_Click">
+                            <Ellipse Width="13" Height="13" Fill="#1E88E5" Stroke="#80000000" StrokeThickness="0.8" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="3" ToolTip="Green" Click="RecolorAnnotGreen_Click">
+                            <Ellipse Width="13" Height="13" Fill="#1E8E4E" Stroke="#80000000" StrokeThickness="0.8" />
+                        </Button>
+                        <Button Style="{StaticResource ToolbarIconButton}" Padding="3" ToolTip="Black" Click="RecolorAnnotBlack_Click">
+                            <Ellipse Width="13" Height="13" Fill="#1A1A1A" Stroke="#99AAAAAA" StrokeThickness="0.8" />
+                        </Button>
+                    </StackPanel>
+                    <Border Width="1" Height="16" Background="{DynamicResource CardStrokeColorDefaultBrush}" Margin="3,0" />
+                    <Button Style="{StaticResource ToolbarIconButton}" Padding="7,2" ToolTip="Delete selected markup (Del)" Click="DeleteSelectedAnnot_Click">
+                        <TextBlock Text="✕" FontSize="12.5" FontWeight="SemiBold" Foreground="#EF5350" VerticalAlignment="Center" />
+                    </Button>
+                </StackPanel>
+            </Border>
+
+            <!-- Status toast -->
+            <Border x:Name="SelectionToast"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,0,16"
+                    Padding="14,7"
+                    CornerRadius="18"
+                    Background="{DynamicResource KoraKagazFloatingHudBrush}"
+                    BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                    BorderThickness="1"
+                    IsHitTestVisible="False">
+                <TextBlock x:Name="SelectionToastText" FontSize="12" FontWeight="SemiBold" />
+            </Border>
+            </Grid>
+        </DockPanel>
+        <!-- Collapsible Right-Hand Comments & Markup Sidebar -->
+        <Border x:Name="CommentsSidebarBorder"
+                Grid.Column="3"
+                Visibility="Collapsed"
+                Background="{DynamicResource KoraKagazChromeBrush}"
+                BorderBrush="{DynamicResource KoraKagazBorderBrush}"
+                BorderThickness="1,0,0,0">
+            <DockPanel>
+                <Border DockPanel.Dock="Top"
+                        BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="12,8">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right"
+                                Style="{StaticResource ToolbarIconButton}"
+                                Padding="5,3"
+                                ToolTip="Close Comments &amp; Markup Panel"
+                                Click="CloseCommentsSidebar_Click">
+                            <ui:SymbolIcon Symbol="Dismiss24" FontSize="13" />
+                        </Button>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="Comments &amp; Markup" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <TextBlock x:Name="CommentsCountText" Text="(0)" FontSize="12" Opacity="0.72" Margin="6,0,0,0" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Grid>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="8">
+                        <StackPanel x:Name="CommentsListPanel" />
+                    </ScrollViewer>
+                    <TextBlock x:Name="NoCommentsText"
+                               Text="No comments or markup yet"
+                               Opacity="0.65"
+                               FontSize="12"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Visibility="Collapsed" />
+                </Grid>
+            </DockPanel>
+        </Border>
+    </Grid>
+</UserControl>

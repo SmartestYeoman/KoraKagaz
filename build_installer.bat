@@ -37,12 +37,12 @@ echo.
 echo ============================================================================
 echo  Digitally signing Windows Installer (SmartestYeoman / Contributor: Gemini)...
 echo ============================================================================
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%~dp0dist\installer\KoraKagaz_Setup_2.0.5_x64.exe" -ExportCerPath "%~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%~dp0dist\installer\KoraKagaz_Setup_2.1.0_x64.exe" -ExportCerPath "%~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer"
 set "RC=%errorlevel%"
 echo.
 if "%RC%"=="0" (
     echo [SUCCESS] Signed Installer ready:
-    echo           %~dp0dist\installer\KoraKagaz_Setup_2.0.5_x64.exe
+    echo           %~dp0dist\installer\KoraKagaz_Setup_2.1.0_x64.exe
     echo [INFO]    Public cert exported to:
     echo           %~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer
 ) else (

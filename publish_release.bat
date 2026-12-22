@@ -17,14 +17,26 @@ if errorlevel 1 (
 set "OUT_DIR=%~dp0dist\KoraKagaz_win-x64"
 
 echo ============================================================================
-echo  KoraKagaz v2.0.5 - Production Release Publish (win-x64 Self-Contained)
+echo  KoraKagaz v2.1.0 - Production Release Publish (win-x64 Self-Contained)
 echo ============================================================================
 echo.
-echo [1/4] Cleaning previous publish output...
+if exist "%~dp0QA\SelfTest.cs" (
+    echo [1/5] Running automated self-test ^& torture gate...
+    "%DOTNET%" run -c Release -p:IncludeQaTools=true --project "%~dp0KoraKagaz.csproj" -- --self-test
+    if errorlevel 1 (
+        echo [ERROR] Self-test failed. Aborting release publish.
+        exit /b 1
+    )
+) else (
+    echo [1/5] Public release source detected ^(QA suite excluded^) - proceeding to Release publish ^& smoke test...
+)
+
+echo.
+echo [2/5] Cleaning previous publish output...
 if exist "%OUT_DIR%" rmdir /s /q "%OUT_DIR%"
 
 echo.
-echo [2/4] Publishing standalone Release binary (ReadyToRun, zero PDBs)...
+echo [3/5] Publishing standalone Release binary (ReadyToRun, zero PDBs)...
 "%DOTNET%" publish "%~dp0KoraKagaz.csproj" ^
     -c Release ^
     -r win-x64 ^
@@ -33,6 +45,7 @@ echo [2/4] Publishing standalone Release binary (ReadyToRun, zero PDBs)...
     -p:PublishReadyToRun=true ^
     -p:DebugType=none ^
     -p:DebugSymbols=false ^
+    -p:IncludeQaTools=false ^
     -o "%OUT_DIR%"
 if errorlevel 1 (
     echo [ERROR] dotnet publish failed.
@@ -73,7 +86,7 @@ if not exist "%OUT_DIR%\pdfium.dll" (
 )
 
 echo.
-echo [3/4] Digitally signing KoraKagaz.exe ^& KoraKagaz.dll (SmartestYeoman / Contributor: Gemini)...
+echo [4/5] Digitally signing KoraKagaz.exe ^& KoraKagaz.dll (SmartestYeoman / Contributor: Gemini)...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" ^
     -TargetFiles "%OUT_DIR%\KoraKagaz.exe;%OUT_DIR%\KoraKagaz.dll" ^
     -ExportCerPath "%~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer"
@@ -83,7 +96,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [4/4] Smoke-testing signed standalone KoraKagaz.exe...
+echo [5/5] Smoke-testing signed standalone KoraKagaz.exe...
 "%OUT_DIR%\KoraKagaz.exe" --smoke-test
 if errorlevel 1 (
     echo [ERROR] Published KoraKagaz.exe failed standalone self-test!
