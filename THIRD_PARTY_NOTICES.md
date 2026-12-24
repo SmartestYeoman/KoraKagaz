@@ -1,17 +1,18 @@
 # Third-Party Notices
 
-KoraKagaz bundles or depends on third-party open-source components. Their respective copyrights and licenses apply to those components independently of KoraKagaz's MIT `LICENSE`.
+KoraKagaz bundles or depends on third-party open-source components. Their respective copyrights and licenses apply independently of KoraKagaz's MIT `LICENSE` (see `LICENSE` in the repository root).
 
 ## 1. QPDF (`QPdf.RuntimeLibraries` / `qpdf29.dll`)
 - **Version:** 11.9.1
-- **License:** Apache-2.0
+- **License:** Apache-2.0 (full text included at `LICENSES/APACHE-2.0.txt`)
 - **Authors / Copyright:** Jay Berkenbilt and Stephen (Sven) Vernyi (NuGet wrapper `QPdf.RuntimeLibraries`)
 - **Project URL:** https://github.com/qpdf/qpdf
-- **Notes:** Redistributed as native runtime binaries (`qpdf29.dll`). Include the Apache-2.0 license text (https://www.apache.org/licenses/LICENSE-2.0.txt) and preserve upstream notices when redistributing.
+- **Notes:** Redistributed as native runtime binaries (`qpdf29.dll`). No modifications were made to QPDF source code; this notice and `LICENSES/APACHE-2.0.txt` accompany redistributed builds.
 
-## 2. MinGW Runtime Libraries
+## 2. MinGW-w64 / GCC Runtime Libraries
 - **Components:** `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, `libwinpthread-1.dll`
-- **Notes:** Bundled alongside the native QPDF runtime for Windows x64 execution. Subject to their respective GCC / MinGW-w64 runtime licensing terms and exceptions.
+- **License / Terms:** GNU General Public License (GPL) with GCC Runtime Library Exception (GCC RLE) / MinGW-w64 permissive headers/runtime terms depending on component.
+- **Notes:** Bundled alongside `qpdf29.dll` for Windows x64 execution. Source availability and exception terms are documented in `LICENSES/MINGW-RUNTIME-NOTES.txt`.
 
 ## 3. PDFium (`bblanchon.PDFium.Win32`)
 - **Version:** 161.0.8206

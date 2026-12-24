@@ -1,0 +1,20 @@
+MinGW-w64 / GCC Runtime DLLs Included in KoraKagaz Builds
+------------------------------------------------------------
+Files:
+- libgcc_s_seh-1.dll
+- libstdc++-6.dll
+- libwinpthread-1.dll
+
+These DLLs are shipped alongside qpdf29.dll (from QPdf.RuntimeLibraries 11.9.1)
+so native Windows x64 QPDF execution works without requiring a separate toolchain
+install.
+
+Licensing notes:
+- GCC runtime libraries (libgcc, libstdc++) are covered by the GNU General
+  Public License with the GCC Runtime Library Exception (GPL + GCC RLE), which
+  permits distribution of eligible binaries compiled with GCC/MinGW-w64.
+- winpthreads / MinGW-w64 runtime components carry their respective permissive
+  runtime terms.
+- Upstream references:
+  - https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html
+  - https://www.mingw-w64.org/
