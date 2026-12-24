@@ -36,8 +36,7 @@ public static class AppLogger
 
     public static event Action<AuditLogEntry>? EntryAdded;
 
-    public static string LogDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoraKagaz", "logs");
+    public static string LogDirectory => AppDataPaths.GetPath("logs");
 
     public static string CurrentLogFile
     {

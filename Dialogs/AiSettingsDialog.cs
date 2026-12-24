@@ -45,39 +45,23 @@ public sealed class AiSettingsDialog : FluentWindow
         ResultSettings = current;
         _mcpToken = mcpBearerToken;
 
-        Grid body = DialogChrome.CreateShell(this, "AI Assistant, Privacy Firewall & MCP Server", 680, 630, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, "AI Assistant, Privacy Firewall & MCP Server", 700, 650, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 6, 0) };
         var stack = new StackPanel();
 
-        var banner = new Border
-        {
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 8, 10, 8),
-            Margin = new Thickness(0, 0, 0, 12),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(22, 163, 74))
-        };
-        banner.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        banner.Child = new TextBlock
-        {
-            Text = "Privacy-First Opt-In Architecture: Zero AI code or network traffic runs unless you connect a provider or start the local MCP server. API keys are encrypted locally using Windows DPAPI.",
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap
-        };
-        stack.Children.Add(banner);
-
-        stack.Children.Add(DialogChrome.SectionLabel("1. AI Provider Connection (Opt-In):"));
-        _providerCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 8) };
+        // Card 1: AI Provider Connection
+        var provStack = new StackPanel();
+        _providerCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 10) };
         _providerCombo.Items.Add("Disabled — 100% Offline Only (Default)");
         _providerCombo.Items.Add("Local Ollama (127.0.0.1 — 100% Private Local AI)");
         _providerCombo.Items.Add("OpenAI-Compatible API (OpenAI / Groq / OpenRouter / LM Studio)");
         _providerCombo.Items.Add("Google Gemini API (generativelanguage.googleapis.com)");
         _providerCombo.Items.Add("MCP Server Only (Drive KoraKagaz from External AI Client)");
         _providerCombo.SelectedIndex = Math.Clamp((int)current.Provider, 0, 4);
-        stack.Children.Add(_providerCombo);
+        provStack.Children.Add(_providerCombo);
 
         var epGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
         epGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.6, GridUnitType.Star) });
@@ -97,11 +81,11 @@ public sealed class AiSettingsDialog : FluentWindow
         mdlStack.Children.Add(_modelBox);
         Grid.SetColumn(mdlStack, 2);
         epGrid.Children.Add(mdlStack);
-        stack.Children.Add(epGrid);
+        provStack.Children.Add(epGrid);
 
-        stack.Children.Add(new TextBlock { Text = "API Key (encrypted locally via Windows DPAPI — optional for Local Ollama):", FontSize = 11.5, Opacity = 0.8, Margin = new Thickness(0, 0, 0, 3) });
-        _apiKeyBox = new PasswordBox { Password = current.ApiKeyPlain ?? string.Empty, FontSize = 12, Margin = new Thickness(0, 0, 0, 12) };
-        stack.Children.Add(_apiKeyBox);
+        provStack.Children.Add(new TextBlock { Text = "API Key (encrypted locally via Windows DPAPI — optional for Local Ollama):", FontSize = 11.5, Opacity = 0.8, Margin = new Thickness(0, 0, 0, 3) });
+        _apiKeyBox = new PasswordBox { Password = current.ApiKeyPlain ?? string.Empty, FontSize = 12 };
+        provStack.Children.Add(_apiKeyBox);
 
         _providerCombo.SelectionChanged += (_, _) =>
         {
@@ -124,7 +108,14 @@ public sealed class AiSettingsDialog : FluentWindow
             }
         };
 
-        stack.Children.Add(DialogChrome.SectionLabel("2. Dual-View Privacy Firewall & Granular Permissions:"));
+        stack.Children.Add(DialogChrome.SectionCard(
+            "1. AI Provider Connection (Opt-In)",
+            "Zero AI network traffic runs unless you connect a provider. API keys are encrypted locally with Windows DPAPI.",
+            provStack,
+            headerRight: DialogChrome.CreateInfoPill("DPAPI Protected")));
+
+        // Card 2: Dual-View Privacy Firewall & Permissions
+        var fwStack = new StackPanel();
         _chkAlwaysRedact = new CheckBox
         {
             Content = new TextBlock
@@ -133,11 +124,11 @@ public sealed class AiSettingsDialog : FluentWindow
                 TextWrapping = TextWrapping.Wrap
             },
             IsChecked = current.AlwaysRedactDefault,
-            Margin = new Thickness(0, 0, 0, 8)
+            Margin = new Thickness(0, 0, 0, 10)
         };
-        stack.Children.Add(_chkAlwaysRedact);
+        fwStack.Children.Add(_chkAlwaysRedact);
 
-        var scopeGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        var scopeGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
         scopeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
         scopeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
         scopeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.6, GridUnitType.Star) });
@@ -155,9 +146,9 @@ public sealed class AiSettingsDialog : FluentWindow
         kwStack.Children.Add(_extraKeywordsBox);
         Grid.SetColumn(kwStack, 2);
         scopeGrid.Children.Add(kwStack);
-        stack.Children.Add(scopeGrid);
+        fwStack.Children.Add(scopeGrid);
 
-        var permsPanel = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var permsPanel = new WrapPanel();
         _chkRead = new CheckBox { Content = "Read Pages", IsChecked = (current.DefaultAllowedTools & AiToolPermission.ReadPages) != 0, Margin = new Thickness(0, 0, 14, 4) };
         _chkSearch = new CheckBox { Content = "Search PDF", IsChecked = (current.DefaultAllowedTools & AiToolPermission.Search) != 0, Margin = new Thickness(0, 0, 14, 4) };
         _chkTables = new CheckBox { Content = "Extract Tables", IsChecked = (current.DefaultAllowedTools & AiToolPermission.ExtractTables) != 0, Margin = new Thickness(0, 0, 14, 4) };
@@ -168,10 +159,16 @@ public sealed class AiSettingsDialog : FluentWindow
         permsPanel.Children.Add(_chkTables);
         permsPanel.Children.Add(_chkReconcile);
         permsPanel.Children.Add(_chkStageRedact);
-        stack.Children.Add(permsPanel);
+        fwStack.Children.Add(permsPanel);
 
-        stack.Children.Add(DialogChrome.SectionLabel("3. Local Loopback MCP Server (127.0.0.1 Only — JSON-RPC 2.0):"));
-        var mcpRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6), LastChildFill = false };
+        stack.Children.Add(DialogChrome.SectionCard(
+            "2. Dual-View Privacy Firewall & Tool Permissions",
+            "Control what pages and tools AI or MCP clients are allowed to access",
+            fwStack));
+
+        // Card 3: Local Loopback MCP Server
+        var mcpStack = new StackPanel();
+        var mcpRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8), LastChildFill = false };
         _chkMcpHttp = new CheckBox { Content = "Enable Local HTTP MCP Server on 127.0.0.1 Port:", IsChecked = current.McpHttpEnabled, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
         _mcpPortBox = new TextBox { Text = current.McpHttpPort.ToString(CultureInfo.InvariantCulture), Width = 68, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         var copyMcpBtn = new Button { Content = "Copy MCP Client JSON", Padding = new Thickness(10, 4, 10, 4), FontSize = 11.5 };
@@ -182,7 +179,7 @@ public sealed class AiSettingsDialog : FluentWindow
         mcpRow.Children.Add(_chkMcpHttp);
         mcpRow.Children.Add(_mcpPortBox);
         mcpRow.Children.Add(copyMcpBtn);
-        stack.Children.Add(mcpRow);
+        mcpStack.Children.Add(mcpRow);
 
         _mcpStatusText = new TextBlock
         {
@@ -190,18 +187,23 @@ public sealed class AiSettingsDialog : FluentWindow
                 ? $"Status: Listening locally on http://127.0.0.1:{current.McpHttpPort}/mcp/ (Bearer token active) • CLI stdio also supported via: KoraKagaz.exe --mcp-server --pdf <file>"
                 : "Status: Stopped (zero open ports) • Headless stdio clients can also launch: KoraKagaz.exe --mcp-server --pdf <file>",
             FontSize = 11.2,
-            Opacity = 0.78,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 10)
+            TextWrapping = TextWrapping.Wrap
         };
-        stack.Children.Add(_mcpStatusText);
+        _mcpStatusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        mcpStack.Children.Add(_mcpStatusText);
+
+        stack.Children.Add(DialogChrome.SectionCard(
+            "3. Local Loopback MCP Server (JSON-RPC 2.0)",
+            "Binds strictly to 127.0.0.1 — never exposed to the LAN or internet",
+            mcpStack,
+            margin: new Thickness(0, 0, 0, 2),
+            headerRight: DialogChrome.CreateInfoPill(mcpCurrentlyRunning ? "Running" : "Stopped", accent: mcpCurrentlyRunning)));
 
         scroll.Content = stack;
         Grid.SetRow(scroll, 0);
         body.Children.Add(scroll);
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var saveBtn = new Button { Content = "Save AI & MCP Settings", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         saveBtn.Click += (_, _) =>
         {
@@ -226,10 +228,9 @@ public sealed class AiSettingsDialog : FluentWindow
                 ExtraSensitiveKeywordsCsv: _extraKeywordsBox.Text.Trim());
             DialogResult = true;
         };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(saveBtn);
-        Grid.SetRow(footer, 1);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar(null, [cancelBtn, saveBtn]);
+        Grid.SetRow(actionBar, 1);
+        body.Children.Add(actionBar);
     }
 
     private void CopyMcpConfigJson()

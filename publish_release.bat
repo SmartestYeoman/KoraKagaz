@@ -17,7 +17,7 @@ if errorlevel 1 (
 set "OUT_DIR=%~dp0dist\KoraKagaz_win-x64"
 
 echo ============================================================================
-echo  KoraKagaz v2.1.0 - Production Release Publish (win-x64 Self-Contained)
+echo  KoraKagaz v2.2.0 - Production Release Publish (win-x64 Self-Contained)
 echo ============================================================================
 echo.
 if exist "%~dp0QA\SelfTest.cs" (
@@ -83,6 +83,21 @@ if not exist "%OUT_DIR%\pdfium.dll" (
 if not exist "%OUT_DIR%\pdfium.dll" (
     echo [ERROR] pdfium.dll was not found in "%OUT_DIR%"!
     exit /b 1
+)
+
+REM Guarantee QPDF 11.9 native library + MinGW runtime DLLs are right beside KoraKagaz.exe
+for %%D in (qpdf29.dll libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll) do (
+    if not exist "%OUT_DIR%\%%D" (
+        if exist "%OUT_DIR%\runtimes\win-x64\native\%%D" (
+            copy /y "%OUT_DIR%\runtimes\win-x64\native\%%D" "%OUT_DIR%\%%D" >nul
+        ) else if exist "%OUT_DIR%\x64\%%D" (
+            copy /y "%OUT_DIR%\x64\%%D" "%OUT_DIR%\%%D" >nul
+        )
+    )
+    if not exist "%OUT_DIR%\%%D" (
+        echo [ERROR] Native QPDF runtime %%D was not found in "%OUT_DIR%"!
+        exit /b 1
+    )
 )
 
 echo.

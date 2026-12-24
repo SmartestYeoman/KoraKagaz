@@ -612,6 +612,20 @@ public partial class PdfViewControl
                     return;
                 }
             }
+            if (_unsignedSigFields.Count > 0)
+            {
+                UnsignedSigFieldInfo? hitUnsigned = FindUnsignedSignatureAt(slot.PageIndex, pdfPt);
+                if (hitUnsigned is not null)
+                {
+                    e.Handled = true;
+                    ClearSelection();
+                    ClearSelectedAnnotation();
+                    CloseActiveFormEditor(commit: true);
+                    HideDscHoverTip();
+                    UnsignedSignatureClicked?.Invoke(hitUnsigned);
+                    return;
+                }
+            }
             if (_formFields.Count > 0)
             {
                 PdfFormFieldInfo? hitField = FindFormFieldAt(slot.PageIndex, pdfPt);
@@ -687,7 +701,7 @@ public partial class PdfViewControl
                 SelectPendingRedaction(-1);
         }
 
-        if (_toolMode == PdfToolMode.Redact || _toolMode == PdfToolMode.CopyTable || altDown)
+        if (_toolMode == PdfToolMode.Redact || _toolMode == PdfToolMode.CopyTable || _toolMode == PdfToolMode.QuickSum || altDown)
         {
             ClearSelection();
             _isDraggingSelection = true;
@@ -1044,20 +1058,25 @@ public partial class PdfViewControl
             var rect = new Rect(_boxStartPt, endPt);
             if (rect.Width < 4 || rect.Height < 4) { ClearSelection(); return; }
 
-            if (_toolMode == PdfToolMode.CopyTable)
+            if (_toolMode == PdfToolMode.CopyTable || _toolMode == PdfToolMode.QuickSum)
             {
                 bs.SelectionBox.Visibility = Visibility.Collapsed;
                 PageCoordMap map = GetOrBuildCoordMap(bs);
                 if (map.IsValid)
                 {
                     Point p1 = map.DipToPdf(rect.TopLeft);
-                    Point p2 = map.DipToPdf(rect.BottomRight);
+                    Point p2 = map.DipToPdf(rect.TopRight);
+                    Point p3 = map.DipToPdf(rect.BottomLeft);
+                    Point p4 = map.DipToPdf(rect.BottomRight);
                     var pdfRect = new PdfRect(
-                        Math.Min(p1.X, p2.X),
-                        Math.Max(p1.Y, p2.Y),
-                        Math.Max(p1.X, p2.X),
-                        Math.Min(p1.Y, p2.Y));
-                    _ = CopyRegionTableToClipboardAsync(bs.PageIndex, pdfRect);
+                        Math.Min(Math.Min(p1.X, p2.X), Math.Min(p3.X, p4.X)),
+                        Math.Max(Math.Max(p1.Y, p2.Y), Math.Max(p3.Y, p4.Y)),
+                        Math.Max(Math.Max(p1.X, p2.X), Math.Max(p3.X, p4.X)),
+                        Math.Min(Math.Min(p1.Y, p2.Y), Math.Min(p3.Y, p4.Y)));
+                    if (_toolMode == PdfToolMode.QuickSum)
+                        _ = RunQuickSumRegionAsync(bs.PageIndex, pdfRect);
+                    else
+                        _ = CopyRegionTableToClipboardAsync(bs.PageIndex, pdfRect);
                 }
                 return;
             }
@@ -1150,13 +1169,20 @@ public partial class PdfViewControl
                 }
                 ClearHoveredLink();
 
-                if (_verifiedSignatures.Count > 0 || _formFields.Count > 0)
+                if (_verifiedSignatures.Count > 0 || _unsignedSigFields.Count > 0 || _formFields.Count > 0)
                 {
                     SignatureVerificationResult? hoverSig = FindVerifiedSignatureAt(slot.PageIndex, hPdf);
                     if (hoverSig is not null)
                     {
                         PagesPanel.Cursor = Cursors.Hand;
                         ScheduleDscHoverTip(hoverSig, slot);
+                        return;
+                    }
+                    UnsignedSigFieldInfo? hoverUnsigned = FindUnsignedSignatureAt(slot.PageIndex, hPdf);
+                    if (hoverUnsigned is not null)
+                    {
+                        PagesPanel.Cursor = Cursors.Hand;
+                        ScheduleUnsignedDscHoverTip(hoverUnsigned, slot);
                         return;
                     }
                     HideDscHoverTip();
@@ -1659,13 +1685,27 @@ public partial class PdfViewControl
         {
             ref readonly TextCharBox c = ref layout.Chars[i];
             if (!c.HasBox) continue;
+            bool extendsBand = false;
+            if (has && c.LineId == activeLine)
+            {
+                if (layout.IsVerticalLines)
+                {
+                    double advTol = Math.Max((c.Right - c.Left) * 4.5, 48.0);
+                    extendsBand = c.Bottom <= maxT + advTol && c.Top >= minB - advTol;
+                }
+                else
+                {
+                    double advTol = Math.Max(c.Height * 4.5, 48.0);
+                    extendsBand = c.Left <= maxR + advTol && c.Right >= minL - advTol;
+                }
+            }
             if (!has)
             {
                 activeLine = c.LineId;
                 minL = c.Left; maxR = c.Right; minB = c.Bottom; maxT = c.Top;
                 has = true;
             }
-            else if (c.LineId == activeLine && c.Left <= maxR + Math.Max(c.Height * 4.5, 48.0))
+            else if (extendsBand)
             {
                 minL = Math.Min(minL, c.Left); maxR = Math.Max(maxR, c.Right);
                 minB = Math.Min(minB, c.Bottom); maxT = Math.Max(maxT, c.Top);

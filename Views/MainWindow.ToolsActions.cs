@@ -43,7 +43,7 @@ public partial class MainWindow
                 string? addPwd = addEng.OpenedPassword;
                 byte[] updated = await RunBusyTaskAsync("Inserting pages...", () =>
                     PdfOperations.InsertPages(targetEng.RawBytes, targetPwd, addEng.RawBytes, addPwd, insertAtZeroBasedIndex));
-                ApplyEditToView(view, updated, expectedEngine: targetEng);
+                ApplyEditToView(view, updated, expectedEngine: targetEng, actionLabel: "Insert Pages");
             }
             catch (Exception ex)
             {
@@ -63,7 +63,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_extracted.pdf",
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
         string outPath = saveDlg.FileName;
         bool conflictOpen = _tabs.Any(t => string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
             || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
@@ -104,7 +106,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_extracted.pdf",
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         string? pwd = eng.OpenedPassword;
@@ -142,7 +146,9 @@ public partial class MainWindow
             FileName = "Merged.pdf",
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         var sources = dlg.ResultSources;
         var pagePlan = dlg.ResultPagePlan;
@@ -188,10 +194,11 @@ public partial class MainWindow
 
         var folderDlg = new OpenFolderDialog
         {
-            Title = "Choose Output Folder for Split PDFs",
-            InitialDirectory = initDir
+            Title = "Choose Output Folder for Split PDFs"
         };
+        DialogPathMemory.ApplyOutputFolder(folderDlg, initDir);
         if (folderDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberOutputFolder(folderDlg.FolderName);
 
         string outDir = folderDlg.FolderName;
         string baseName = Path.GetFileNameWithoutExtension(eng.FileName);
@@ -244,6 +251,19 @@ public partial class MainWindow
         PdfEngine? eng = _activeView.Engine;
         if (eng is null) return;
 
+        bool wasSigned = eng.SignatureCount > 0;
+        if (wasSigned)
+        {
+            MessageBoxResult sigWarn = MessageBox.Show(
+                this,
+                $"Warning: \"{eng.FileName}\" contains {eng.SignatureCount} digital signature(s).\n\nCompressing a digitally signed PDF rewrites its internal structure and cryptographically invalidates all existing digital signatures.\n\nDo you want to continue and save a separate compressed copy?",
+                "Compressing Digitally Signed PDF",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (sigWarn != MessageBoxResult.Yes) return;
+        }
+
         var dlg = new CompressDialog(eng.FileName, eng.FileLength, eng, _activeView.CurrentPage - 1) { Owner = this };
         if (dlg.ShowDialog() != true) return;
 
@@ -253,9 +273,23 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_compressed.pdf",
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
+        if (wasSigned && string.Equals(outPath, eng.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBoxResult owSigned = MessageBox.Show(
+                this,
+                $"You selected the original signed file \"{eng.FileName}\".\n\nOverwriting it will permanently destroy the valid digital signature(s) on the original file.\n\nOverwrite the signed original anyway?",
+                "Overwrite Signed Original?",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (owSigned != MessageBoxResult.Yes) return;
+        }
+
         TabDoc? activeTab = FindTabForEngine(eng);
         bool conflictOther = _tabs.Any(t => !ReferenceEquals(t, activeTab) && string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
             || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
@@ -266,24 +300,59 @@ public partial class MainWindow
         }
 
         string? pwd = eng.OpenedPassword;
+        bool wasEncrypted = eng.IsEncrypted;
+        uint origPerms = eng.DocumentPermissions;
         CompressPreset preset = dlg.SelectedPreset;
+        double targetMb = dlg.TargetSizeMb;
 
         try
         {
             byte[] srcBytes = (eng.IsFileBackedStreaming && string.Equals(outPath, eng.FilePath, StringComparison.OrdinalIgnoreCase))
                 ? eng.DetachFileStreamForOverwrite()
                 : eng.RawBytes;
+
+            var prog = new Progress<string>(msg => { if (!_isClosed) UpdateTaskProgress(msg); });
+            string extraNote = string.Empty;
             CompressResult res = await RunBusyTaskAsync("Compressing PDF...", ct =>
             {
-                CompressResult r = preset switch
+                CompressResult r;
+                if (preset == CompressPreset.TargetSizeMb)
                 {
-                    CompressPreset.Lossless => PdfOperations.CompressLossless(srcBytes, pwd),
-                    CompressPreset.Balanced150Dpi => PdfOperations.CompressSmart(srcBytes, pwd, targetDpi: 150, jpegQuality: 78, ct),
-                    CompressPreset.Smallest110Dpi => PdfOperations.CompressSmart(srcBytes, pwd, targetDpi: 110, jpegQuality: 65, ct),
-                    _ => PdfOperations.CompressLossless(srcBytes, pwd)
-                };
+                    long capBytes = (long)Math.Round(targetMb * 1024.0 * 1024.0);
+                    TargetCompressResult tr = PdfOperations.CompressToTargetSize(srcBytes, pwd, capBytes, minReadableDpi: 96, allowRasterFallback: true, progress: prog, ct: ct);
+                    extraNote = tr.MetTarget
+                        ? $"\nTarget met (<= {targetMb:0.##} MB) via {tr.Strategy}"
+                        : $"\nClosest readable single-PDF fit ({tr.Strategy}) — reached legibility floor before {targetMb:0.##} MB.";
+                    r = new CompressResult(tr.Bytes, tr.OriginalBytes, tr.CompressedBytes);
+                }
+                else
+                {
+                    r = preset switch
+                    {
+                        CompressPreset.Lossless => PdfOperations.CompressLossless(srcBytes, pwd),
+                        CompressPreset.Balanced150Dpi => PdfOperations.CompressSmart(srcBytes, pwd, targetDpi: 150, jpegQuality: 72, ct),
+                        CompressPreset.Smallest110Dpi => PdfOperations.CompressSmart(srcBytes, pwd, targetDpi: 110, jpegQuality: 60, ct),
+                        _ => PdfOperations.CompressLossless(srcBytes, pwd)
+                    };
+                }
                 ct.ThrowIfCancellationRequested();
-                PdfOperations.SaveAtomic(outPath, r.Bytes);
+
+                // Belt-and-suspenders encryption guard: never silently write an unencrypted copy of a password-protected PDF
+                byte[] finalOut = r.Bytes;
+                if (wasEncrypted)
+                {
+                    var (outStillEnc, _) = PdfOperations.InspectPdfSecurity(finalOut, pwd);
+                    if (!outStillEnc && !string.IsNullOrEmpty(pwd))
+                    {
+                        bool allowPrint = (origPerms & 0x0004u) != 0;
+                        bool allowCopy = (origPerms & 0x0010u) != 0;
+                        bool allowModify = (origPerms & 0x0008u) != 0;
+                        finalOut = PdfOperations.Protect(finalOut, null, pwd, pwd, allowPrint, allowCopy, allowModify);
+                        r = new CompressResult(finalOut, r.OriginalBytes, finalOut.LongLength);
+                    }
+                }
+
+                PdfOperations.SaveAtomic(outPath, finalOut);
                 return r;
             });
 
@@ -292,10 +361,10 @@ public partial class MainWindow
             double pct = res.OriginalBytes > 0 ? Math.Max(0.0, (1.0 - (double)res.CompressedBytes / res.OriginalBytes) * 100.0) : 0.0;
             string changeNote = res.CompressedBytes >= res.OriginalBytes
                 ? "Already well-optimized — kept original file to prevent size inflation."
-                : $"Saved: {pct:0.1}% ({(res.OriginalBytes - res.CompressedBytes) / 1024.0:0.1} KB smaller)";
+                : $"Saved: {pct:0.0}% ({(res.OriginalBytes - res.CompressedBytes) / 1024.0:0.0} KB smaller)";
             MessageBox.Show(
                 this,
-                $"Original: {origKb:0.1} KB\nOutput: {compKb:0.1} KB\n{changeNote}",
+                $"Original: {PdfOperations.FormatSizeShort(res.OriginalBytes)} ({origKb:0.0} KB)\nOutput: {PdfOperations.FormatSizeShort(res.CompressedBytes)} ({compKb:0.0} KB)\n{changeNote}{extraNote}",
                 "Compression Complete",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
@@ -329,7 +398,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + suffix,
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         TabDoc? activeTab = FindTabForEngine(eng);
@@ -392,7 +463,7 @@ public partial class MainWindow
         try
         {
             byte[] updated = await RunBusyTaskAsync("Applying headers / footers...", () => PdfOperations.AddHeadersFootersOrBates(eng.RawBytes, pwd, opts));
-            if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: "Headers & Footers"))
                 _activeView.ShowToast($"Applied headers/footers to {opts.PageIndices.Count} page(s) — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -414,7 +485,7 @@ public partial class MainWindow
         try
         {
             byte[] updated = await RunBusyTaskAsync("Applying watermark...", () => PdfOperations.AddWatermark(eng.RawBytes, pwd, opts));
-            if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: "Add Watermark"))
                 _activeView.ShowToast($"Applied \"{opts.Text}\" watermark to {opts.PageIndices.Count} page(s) — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -438,7 +509,7 @@ public partial class MainWindow
         try
         {
             byte[] updated = await RunBusyTaskAsync(reset ? "Resetting crop..." : "Cropping pages...", () => PdfOperations.CropPages(eng.RawBytes, pwd, targets, tl, tt, tr, tb, reset));
-            if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: reset ? "Reset Crop" : "Crop Pages"))
                 _activeView.ShowToast($"{(reset ? "Reset crop on" : "Cropped")} {targets.Count} page(s) — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -471,7 +542,7 @@ public partial class MainWindow
         try
         {
             byte[] flattened = await RunBusyTaskAsync("Flattening annotations...", () => PdfOperations.FlattenAnnotations(eng.RawBytes, pwd));
-            if (ApplyEditToView(_activeView, flattened, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, flattened, expectedEngine: eng, actionLabel: "Flatten Annotations"))
                 _activeView.ShowToast($"Flattened {annotCount} annotation(s) — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -500,7 +571,7 @@ public partial class MainWindow
         try
         {
             byte[] updated = await RunBusyTaskAsync("Saving bookmarks...", () => PdfOperations.SaveBookmarks(eng.RawBytes, pwd, bms));
-            if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: "Edit Bookmarks"))
                 _activeView.ShowToast($"Saved {bms.Count} bookmark(s) — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -526,7 +597,7 @@ public partial class MainWindow
         try
         {
             byte[] updated = await RunBusyTaskAsync("Cleaning & normalizing pages...", ct => PdfOperations.NormalizeAndDeskewPdf(eng.RawBytes, pwd, doA4, doDeskew, pages, doContrast, ct));
-            if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: "Normalize & Deskew"))
                 _activeView.ShowToast("Pages cleaned & normalized — Ctrl+S to save");
         }
         catch (OperationCanceledException)
@@ -550,7 +621,7 @@ public partial class MainWindow
             : Math.Clamp(_activeView.CurrentPage - 1, 0, Math.Max(0, eng.PageCount - 1));
         var dlg = new ManageLinksDialog(eng, curPgIdx, selBox?.Rect, selBox?.SelectedText) { Owner = this };
         dlg.ShowDialog();
-        if (dlg.UpdatedPdfBytes is not null && ApplyEditToView(_activeView, dlg.UpdatedPdfBytes, curPgIdx, expectedEngine: eng))
+        if (dlg.UpdatedPdfBytes is not null && ApplyEditToView(_activeView, dlg.UpdatedPdfBytes, curPgIdx, expectedEngine: eng, actionLabel: "Edit Hyperlinks"))
         {
             _activeView.ShowToast("Hyperlinks updated — hold Ctrl+Hover/Click on links to follow, Ctrl+S to save");
         }
@@ -569,7 +640,7 @@ public partial class MainWindow
         try
         {
             byte[] updated = await RunBusyTaskAsync("Embedding form fields...", () => PdfFormService.AddFormFieldsToPdf(eng.RawBytes, pwd, fields));
-            if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: "Add Form Fields"))
                 _activeView.ShowToast($"Embedded {fields.Count} interactive form / DSC field(s) — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -599,13 +670,14 @@ public partial class MainWindow
 
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new SettingsDialog(_defaultSaveAsCopy, OpenEachPdfInNewWindow, ConfirmSafeShutdownForUpdate) { Owner = this };
+        var dlg = new SettingsDialog(_defaultSaveAsCopy, OpenEachPdfInNewWindow, ConfirmSafeShutdownForUpdate, _backupBeforeOverwrite) { Owner = this };
         if (dlg.ShowDialog() != true) return;
 
         PdfOcrService.DefaultLanguageTag = dlg.SelectedOcrLanguageTag;
         PdfViewControl.PageCacheBudget = dlg.SelectedPageCacheBudget;
         SessionRecoveryStore.Enabled = dlg.SelectedCrashRecovery;
         _defaultSaveAsCopy = dlg.SelectedDefaultSaveAsCopy;
+        _backupBeforeOverwrite = dlg.SelectedBackupBeforeOverwrite;
         OpenEachPdfInNewWindow = dlg.SelectedOpenEachPdfInNewWindow;
         PdfViewControl.ShowSidebarByDefault = dlg.SelectedShowSidebarByDefault;
         MotionEffects.ReducedMotion = dlg.SelectedReducedMotion;
@@ -671,7 +743,12 @@ public partial class MainWindow
             AutoCheckAppUpdates: AppUpdaterService.AutoCheckEnabled,
             IncludePreReleaseUpdates: AppUpdaterService.IncludePreReleases,
             SkippedAppVersion: AppUpdaterService.SkippedVersion,
-            LastAppUpdateCheckUtc: AppUpdaterService.LastCheckedUtc));
+            LastAppUpdateCheckUtc: AppUpdaterService.LastCheckedUtc,
+            CachedUpdateFeedUrl: AppUpdaterService.GetPersistedFeedCacheState().Url,
+            CachedUpdateFeedETag: AppUpdaterService.GetPersistedFeedCacheState().ETag,
+            LastOpenDirectory: DialogPathMemory.LastOpenDirectory,
+            LastSaveDirectory: DialogPathMemory.LastSaveDirectory,
+            LastOutputDirectory: DialogPathMemory.LastOutputDirectory));
     }
 
     private void UpdateStatusUpdateBadge(AppUpdateCheckResult? res)
@@ -720,6 +797,9 @@ public partial class MainWindow
         _ = RunBackgroundAppUpdateCheckAsync(isInitialStartup: true);
     }
 
+    private bool IsWindowActivelyFocusedForModalPrompt()
+        => !_isClosed && IsLoaded && IsVisible && IsActive && WindowState != WindowState.Minimized;
+
     private async Task RunBackgroundAppUpdateCheckAsync(bool isInitialStartup)
     {
         try
@@ -737,6 +817,7 @@ public partial class MainWindow
             }
 
             AppUpdateCheckResult res = await AppUpdaterService.CheckForUpdatesAsync();
+            PersistAppPreferencesNow();
             if (!res.IsUpdateAvailable || res.LatestRelease is null)
                 return;
 
@@ -744,7 +825,9 @@ public partial class MainWindow
             if (_isClosed || !IsLoaded) return;
 
             UpdateStatusUpdateBadge(res);
-            if (!_appUpdatePromptShown && !AppUpdaterService.IsVersionSkipped(res.LatestRelease.Version))
+            // Zero-blink hygiene: never open a modal dialog when KoraKagaz is inactive/minimized in the background
+            // (Windows flashes the taskbar button whenever an inactive window spawns a modal dialog).
+            if (!_appUpdatePromptShown && !AppUpdaterService.IsVersionSkipped(res.LatestRelease.Version) && IsWindowActivelyFocusedForModalPrompt())
             {
                 _appUpdatePromptShown = true;
                 var dlg = new AppUpdateDialog(
@@ -790,7 +873,7 @@ public partial class MainWindow
 
             // 1. Instant local check on every startup (always offline)
             DependencyCheckReport local = await Task.Run(() => DependencyUpdaterService.InspectLocal());
-            if (local.HasRequiredIssue && !_depCheckPromptShown && !_isClosed && IsLoaded)
+            if (local.HasRequiredIssue && !_depCheckPromptShown && IsWindowActivelyFocusedForModalPrompt())
             {
                 _depCheckPromptShown = true;
                 MessageBoxResult res = MessageBox.Show(
@@ -819,7 +902,7 @@ public partial class MainWindow
             }
 
             DependencyCheckReport online = await DependencyUpdaterService.CheckForUpdatesAsync(allowOnlineCatalog: true);
-            if (online.HasAnyUpdate && !_depCheckPromptShown && !_isClosed && IsLoaded)
+            if (online.HasAnyUpdate && !_depCheckPromptShown && IsWindowActivelyFocusedForModalPrompt())
             {
                 _depCheckPromptShown = true;
                 MessageBoxResult res = MessageBox.Show(
@@ -942,7 +1025,7 @@ public partial class MainWindow
         try
         {
             byte[] cleaned = await RunBusyTaskAsync("Sanitizing PDF metadata...", () => PdfOperations.SanitizeDocument(eng.RawBytes, pwd, stripMeta, remBm, flat));
-            if (ApplyEditToView(_activeView, cleaned, expectedEngine: eng))
+            if (ApplyEditToView(_activeView, cleaned, expectedEngine: eng, actionLabel: "Sanitize Metadata"))
                 _activeView.ShowToast("Sanitized PDF metadata — Ctrl+S to save");
         }
         catch (Exception ex)
@@ -1034,7 +1117,7 @@ public partial class MainWindow
                 return (s, leaks, locs);
             });
 
-            if (!ApplyEditToView(_activeView, scrubbed, expectedEngine: eng)) return;
+            if (!ApplyEditToView(_activeView, scrubbed, expectedEngine: eng, actionLabel: "Permanent Redaction")) return;
             if (remainingLeaks.Count > 0)
             {
                 string whereText = leakLocations.Count > 0
@@ -1074,13 +1157,15 @@ public partial class MainWindow
         OpenSignPdfDialog(_activeView, initialOptions: null);
     }
 
-    private void OpenSignPdfDialog(PdfViewControl targetView, SignatureOptions? initialOptions)
+    private void OpenSignPdfDialog(PdfViewControl targetView, SignatureOptions? initialOptions, UnsignedSigFieldInfo? preselectedUnsignedField = null)
     {
         PdfEngine? eng = targetView.Engine;
         if (eng is null) return;
 
-        int startPage = initialOptions is not null ? initialOptions.PageIndex + 1 : targetView.CurrentPage;
-        var dlg = new SignPdfDialog(eng, startPage, initialOptions) { Owner = this };
+        int startPage = preselectedUnsignedField is not null
+            ? preselectedUnsignedField.PageIndex + 1
+            : (initialOptions is not null ? initialOptions.PageIndex + 1 : targetView.CurrentPage);
+        var dlg = new SignPdfDialog(eng, startPage, initialOptions, preselectedUnsignedField) { Owner = this };
         if (dlg.ShowDialog() != true || dlg.ResultOptions is null) return;
 
         if (dlg.PlaceOnPageRequested)
@@ -1109,11 +1194,13 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_signed.pdf",
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true)
         {
             if (disposeCertOnFinish) { try { opts.Certificate.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ } }
             return;
         }
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         TabDoc? activeTab = FindTabForEngine(eng);
@@ -1240,7 +1327,7 @@ public partial class MainWindow
                     return;
                 }
 
-                if (ApplyEditToView(_activeView, updated, expectedEngine: eng))
+                if (ApplyEditToView(_activeView, updated, expectedEngine: eng, actionLabel: "Offline OCR"))
                     MessageBox.Show(this, $"Embedded invisible searchable OCR text on {count} page(s) (including embedded scanned images on hybrid pages). You can now select, copy, and Ctrl+F search.\n\nPress Ctrl+S to save.", "OCR Complete", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else
@@ -1258,8 +1345,10 @@ public partial class MainWindow
                     FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_ocr.txt",
                     DefaultExt = ".txt"
                 };
+                DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
                 if (saveDlg.ShowDialog(this) == true)
                 {
+                    DialogPathMemory.RememberSavePath(saveDlg.FileName);
                     if (text.Length > 0)
                         PdfOperations.SaveAtomic(saveDlg.FileName, System.Text.Encoding.UTF8.GetBytes(text));
                     else
@@ -1302,7 +1391,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + ".docx",
             DefaultExt = ".docx"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         string? pwd = eng.OpenedPassword;
@@ -1356,7 +1447,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + ".xlsx",
             DefaultExt = ".xlsx"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         string? pwd = eng.OpenedPassword;
@@ -1419,7 +1512,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + ext,
             DefaultExt = ext
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         string? pwd = eng.OpenedPassword;
@@ -1482,7 +1577,9 @@ public partial class MainWindow
             FileName = Path.GetFileNameWithoutExtension(eng.FileName) + suffix,
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
         if (saveDlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         TabDoc? activeTab = FindTabForEngine(eng);

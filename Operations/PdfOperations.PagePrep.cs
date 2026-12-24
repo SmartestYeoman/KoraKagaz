@@ -566,7 +566,7 @@ public static partial class PdfOperations
         using var outDoc = CreateCompactSharpDocument();
         outDoc.Info.Title = inDoc.Info.Title;
         outDoc.Info.Author = inDoc.Info.Author;
-        outDoc.Info.Creator = "KoraKagaz v2.1.0";
+        outDoc.Info.Creator = $"KoraKagaz v{AppUpdaterService.CurrentVersion}";
 
         for (int p = 0; p < inDoc.PageCount; p++)
             outDoc.AddPage(inDoc.Pages[p]);
@@ -622,7 +622,7 @@ public static partial class PdfOperations
         using var _disposeFormMs = formMs;
         using var _disposeXpForm = xpForm;
         using var outDoc = CreateCompactSharpDocument();
-        outDoc.Info.Creator = "KoraKagaz v2.1.0";
+        outDoc.Info.Creator = $"KoraKagaz v{AppUpdaterService.CurrentVersion}";
 
         int deskewedCount = 0;
         const double A4Short = 595.28;

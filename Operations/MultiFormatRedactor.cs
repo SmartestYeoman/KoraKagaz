@@ -44,6 +44,7 @@ public sealed class BulkRedactionMatch
     public required string MatchedText { get; init; }
     public int PageIndex { get; init; }
     public List<PdfRect> PdfRects { get; init; } = [];
+    public string FileAndLoc => $"{RelativePath} • {LocationLabel}";
     public string DisplayLine => $"{RelativePath}  ({LocationLabel})  •  [{Category}]  {MatchedText}";
     public override string ToString() => DisplayLine;
 }
@@ -1945,25 +1946,21 @@ public sealed class MultiFormatRedactDialog : FluentWindow
 
     public MultiFormatRedactDialog(IReadOnlyList<string>? initialPaths = null)
     {
-        Grid body = DialogChrome.CreateShell(this, "Bulk Auto-Redactor (ZIP & Office)", 780, 600, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, "Bulk Auto-Redactor (ZIP & Office)", 820, 650, resizable: true);
         Closed += (_, _) => { _isClosed = true; _dlgCts.Cancel(); _dlgCts.Dispose(); };
         var tabs = new TabControl();
 
         // --- TAB 1: Scan & Redact ZIP / PDF / Word / Excel / Images ---
         var tab1 = new TabItem { Header = "1. Scan & Redact ZIP / Office / PDF" };
-        var g1 = new Grid { Margin = new Thickness(0, 10, 0, 0) };
-        g1.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        g1.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var g1 = new Grid();
         g1.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         g1.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         g1.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         g1.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // Row 0: Input file/ZIP/folder pickers
+        // Card 1: Sources & Detection Rules
+        var rulesStack = new StackPanel();
         var inputBar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-        Border bulkBeta = DialogChrome.CreateBetaBadge(compact: true, margin: new Thickness(8, 0, 0, 0));
-        DockPanel.SetDock(bulkBeta, Dock.Right);
-        inputBar.Children.Add(bulkBeta);
         var addFilesBtn = new Button { Content = "+ Add ZIP / Files...", Padding = new Thickness(12, 5, 12, 5), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 6, 0) };
         var addFolderBtn = new Button { Content = "+ Add Folder...", Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 6, 0) };
         var clearBtn = new Button { Content = "Clear", Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 0, 10, 0) };
@@ -1972,17 +1969,16 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         DockPanel.SetDock(addFilesBtn, Dock.Left);
         DockPanel.SetDock(addFolderBtn, Dock.Left);
         DockPanel.SetDock(clearBtn, Dock.Left);
-        _inputsSummary = new TextBlock { Text = "Drop or add a .zip, folder, or mixed PDF / Word (.docx) / Excel (.xlsx) / Image files", Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _inputsSummary = new TextBlock { Text = "Drop or add a .zip, folder, or mixed PDF / Word (.docx) / Excel (.xlsx) / Image files", VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _inputsSummary.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
         inputBar.Children.Add(addFilesBtn);
         inputBar.Children.Add(addFolderBtn);
         inputBar.Children.Add(clearBtn);
         inputBar.Children.Add(_inputsSummary);
-        Grid.SetRow(inputBar, 0);
-        g1.Children.Add(inputBar);
+        rulesStack.Children.Add(inputBar);
 
-        // Row 1: PII Checkboxes
-        var checksWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        CheckBox Mk(string label, bool on) => new() { Content = label, IsChecked = on, Margin = new Thickness(0, 0, 14, 4), FontSize = 12 };
+        var checksWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        CheckBox Mk(string label, bool on) => new() { Content = label, IsChecked = on, Margin = new Thickness(0, 0, 14, 4), FontSize = 11.8 };
         _chkPan = Mk("PAN", true);
         _chkAadhaar = Mk("Aadhaar", true);
         _chkGstin = Mk("GSTIN", true);
@@ -1998,12 +1994,9 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         _chkScrubNames = Mk("Scrub Filenames", true);
         foreach (CheckBox cb in new[] { _chkPan, _chkAadhaar, _chkGstin, _chkTan, _chkDin, _chkMobile, _chkEmail, _chkIfsc, _chkBank, _chkNames, _chkQr, _chkAutoOcr, _chkScrubNames })
             checksWrap.Children.Add(cb);
-        Grid.SetRow(checksWrap, 1);
-        g1.Children.Add(checksWrap);
+        rulesStack.Children.Add(checksWrap);
 
-        // Row 2: Custom keywords + Output Mode
-        var cfgStack = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-        _keywordsBox = new TextBox { Margin = new Thickness(0, 0, 0, 8) };
+        _keywordsBox = new TextBox { Margin = new Thickness(0, 0, 0, 6) };
         var mfrProfRow = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
         var mfrProfLbl = new TextBlock { Text = "Saved Profile:", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.6, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) };
         DockPanel.SetDock(mfrProfLbl, Dock.Left);
@@ -2041,27 +2034,28 @@ public sealed class MultiFormatRedactDialog : FluentWindow
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "Save Profile", MessageBoxButton.OK, MessageBoxImage.Warning); }
         };
-        cfgStack.Children.Add(mfrProfRow);
-        cfgStack.Children.Add(DialogChrome.SectionLabel("Custom client names / keywords to redact across all files (comma-separated):"));
-        cfgStack.Children.Add(_keywordsBox);
+        rulesStack.Children.Add(mfrProfRow);
+        rulesStack.Children.Add(DialogChrome.SectionLabel("Custom client names / keywords to redact across all files (comma-separated):"));
+        rulesStack.Children.Add(_keywordsBox);
+
         var modeRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
         _rbPermanent = new RadioButton
         {
-            Content = new TextBlock { Text = "Permanent Redaction (Black boxes / [REDACTED])", FontSize = 12.2 },
+            Content = new TextBlock { Text = "Permanent Redaction (Black boxes / [REDACTED])", FontSize = 12.0 },
             IsChecked = true,
             Margin = new Thickness(0, 0, 16, 4)
         };
         _rbPlaceholders = new RadioButton
         {
-            Content = new TextBlock { Text = "Reversible Placeholders ([PAN_1] + Restore Map)", FontSize = 12.2 },
+            Content = new TextBlock { Text = "Reversible Placeholders ([PAN_1] + Restore Map)", FontSize = 12.0 },
             Margin = new Thickness(0, 0, 8, 4)
         };
         modeRow.Children.Add(_rbPermanent);
         modeRow.Children.Add(_rbPlaceholders);
-        cfgStack.Children.Add(modeRow);
+        rulesStack.Children.Add(modeRow);
 
-        var ocrRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-        ocrRow.Children.Add(new TextBlock { Text = "OCR Language:", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) });
+        var ocrRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
+        ocrRow.Children.Add(new TextBlock { Text = "OCR Language:", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.8, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) });
         var bulkOcrChoices = PdfOcrService.GetLanguageChoices();
         var bulkOcrCombo = new ComboBox { Width = 330, FontSize = 11.8 };
         int bulkSelIdx = 0;
@@ -2078,66 +2072,62 @@ public sealed class MultiFormatRedactDialog : FluentWindow
                 PdfOcrService.DefaultLanguageTag = bulkOcrChoices[bulkOcrCombo.SelectedIndex].Tag;
         };
         ocrRow.Children.Add(bulkOcrCombo);
-        cfgStack.Children.Add(ocrRow);
-        Grid.SetRow(cfgStack, 2);
-        g1.Children.Add(cfgStack);
+        rulesStack.Children.Add(ocrRow);
 
-        // Row 3: Scan + Select/Deselect bar
-        var scanRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        Border rulesCard = DialogChrome.SectionCard(
+            "Sources, PII Rules & Output Mode",
+            null,
+            rulesStack,
+            padding: new Thickness(12, 9, 12, 10));
+        Grid.SetRow(rulesCard, 0);
+        g1.Children.Add(rulesCard);
+
+        // Row 1: Scan + Select/Deselect bar
+        var scanRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
         var scanBtn = new Button { Content = "Scan All Files", Padding = new Thickness(14, 5, 14, 5), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 8, 0) };
         var toggleBtn = new Button { Content = "Select / Deselect All", Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 10, 0) };
         scanBtn.Click += async (_, _) => await RunScanAsync();
         toggleBtn.Click += (_, _) => ToggleAllMatches();
         DockPanel.SetDock(scanBtn, Dock.Left);
         DockPanel.SetDock(toggleBtn, Dock.Left);
-        _statusText = new TextBlock { Text = "Ready — add a ZIP or files, then click 'Scan All Files'.", Opacity = 0.80, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _statusText = new TextBlock { Text = "Ready — add a ZIP or files, then click 'Scan All Files'.", VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
         scanRow.Children.Add(scanBtn);
         scanRow.Children.Add(toggleBtn);
         scanRow.Children.Add(_statusText);
-        Grid.SetRow(scanRow, 3);
+        Grid.SetRow(scanRow, 1);
         g1.Children.Add(scanRow);
 
-        // Row 4: Grouped match checklist
-        _matchesList = new ListBox { ItemsSource = _matches, Margin = new Thickness(0, 0, 0, 10) };
-        var dt = new DataTemplate();
-        var cbFactory = new FrameworkElementFactory(typeof(CheckBox));
-        cbFactory.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.Selected)) { Mode = System.Windows.Data.BindingMode.TwoWay });
-        cbFactory.SetBinding(CheckBox.ContentProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.DisplayLine)));
-        cbFactory.SetValue(CheckBox.FontSizeProperty, 12.0);
-        dt.VisualTree = cbFactory;
-        _matchesList.ItemTemplate = dt;
-        Grid.SetRow(_matchesList, 4);
+        // Row 2: Grouped match checklist
+        _matchesList = new ListBox
+        {
+            ItemsSource = _matches,
+            Tag = "Add a ZIP, folder, or mixed Office/PDF files above, then click 'Scan All Files' to preview PII matches"
+        };
+        _matchesList.ItemTemplate = BuildBulkMatchCardTemplate(onCheckboxClick: null);
+        Grid.SetRow(_matchesList, 2);
         g1.Children.Add(_matchesList);
 
-        // Row 5: Footer
-        var footer1 = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var close1 = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
-        _reviewBtn = new Button { Content = "Review & Edit Full-Screen...", Padding = new Thickness(15, 6, 15, 6), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 8, 0), IsEnabled = false };
+        // Row 3: Sticky Action Bar
+        var close1 = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
+        _reviewBtn = new Button { Content = "Review & Edit Full-Screen...", Padding = new Thickness(15, 6, 15, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
         _reviewBtn.Click += (_, _) => OpenFullScreenReview();
-        _redactBtn = new Button { Content = "Redact & Export Clean ZIP...", Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
+        _redactBtn = new Button { Content = "Redact & Export Clean ZIP...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
         _redactBtn.Click += async (_, _) => await RunExportAsync();
         clearBtn.Click += (_, _) => { _inputPaths.Clear(); _currentPlan = null; _matches.Clear(); _reviewBtn.IsEnabled = false; _redactBtn.IsEnabled = false; UpdateInputsSummary(); };
-        footer1.Children.Add(close1);
-        footer1.Children.Add(_reviewBtn);
-        footer1.Children.Add(_redactBtn);
-        Grid.SetRow(footer1, 5);
+        Border footer1 = DialogChrome.CreateActionBar(null, [close1, _reviewBtn, _redactBtn]);
+        Grid.SetRow(footer1, 3);
         g1.Children.Add(footer1);
 
         tab1.Content = g1;
 
         // --- TAB 2: 1-Click Placeholder Restore ---
         var tab2 = new TabItem { Header = "2. Restore Placeholders from Map" };
-        var st2 = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
-        st2.Children.Add(new TextBlock
-        {
-            Text = "Reverse [PAN_1], [GSTIN_1], [KEYWORD_1] placeholders back to original client values in any scrubbed .docx, .xlsx, .txt, or .zip using your local _RestoreMap.json.",
-            TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.82,
-            Margin = new Thickness(0, 0, 0, 14)
-        });
+        var st2 = new StackPanel();
 
-        st2.Children.Add(DialogChrome.SectionLabel("Local Restore Map (.json):"));
-        var mapRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var restoreBody = new StackPanel();
+        restoreBody.Children.Add(DialogChrome.SectionLabel("Local Restore Map (.json):"));
+        var mapRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
         var browseMap = new Button { Content = "Browse...", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(8, 0, 0, 0) };
         _mapPathBox = new TextBox();
         browseMap.Click += (_, _) =>
@@ -2148,10 +2138,10 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         DockPanel.SetDock(browseMap, Dock.Right);
         mapRow.Children.Add(browseMap);
         mapRow.Children.Add(_mapPathBox);
-        st2.Children.Add(mapRow);
+        restoreBody.Children.Add(mapRow);
 
-        st2.Children.Add(DialogChrome.SectionLabel("Scrubbed File or Archive (.docx, .xlsx, .txt, .zip):"));
-        var fileRow = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
+        restoreBody.Children.Add(DialogChrome.SectionLabel("Scrubbed File or Archive (.docx, .xlsx, .txt, .zip):"));
+        var fileRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
         var browseFile = new Button { Content = "Browse...", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(8, 0, 0, 0) };
         _scrubbedFileBox = new TextBox();
         browseFile.Click += (_, _) =>
@@ -2162,14 +2152,21 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         DockPanel.SetDock(browseFile, Dock.Right);
         fileRow.Children.Add(browseFile);
         fileRow.Children.Add(_scrubbedFileBox);
-        st2.Children.Add(fileRow);
+        restoreBody.Children.Add(fileRow);
 
-        var restoreBtn = new Button { Content = "Restore Original Values & Save As...", Padding = new Thickness(16, 7, 16, 7), FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 12) };
+        var restoreBtn = new Button { Content = "Restore Original Values & Save As...", Padding = new Thickness(16, 7, 16, 7), FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 10) };
+        DialogChrome.StylePrimaryButton(restoreBtn);
         restoreBtn.Click += (_, _) => RunRestore();
-        st2.Children.Add(restoreBtn);
+        restoreBody.Children.Add(restoreBtn);
 
-        _restoreStatus = new TextBlock { Text = "", Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
-        st2.Children.Add(_restoreStatus);
+        _restoreStatus = new TextBlock { Text = "", TextWrapping = TextWrapping.Wrap };
+        _restoreStatus.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        restoreBody.Children.Add(_restoreStatus);
+
+        st2.Children.Add(DialogChrome.SectionCard(
+            "1-Click Placeholder Restore",
+            "Reverse [PAN_1], [GSTIN_1], [KEYWORD_1] placeholders back to original client values in any scrubbed .docx, .xlsx, .txt, or .zip using your local _RestoreMap.json.",
+            restoreBody));
         tab2.Content = st2;
 
         tabs.Items.Add(tab1);
@@ -2406,6 +2403,69 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         {
             MessageBox.Show(this, $"Restore failed: {ex.Message}", "Restore Placeholders", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    internal static DataTemplate BuildBulkMatchCardTemplate(RoutedEventHandler? onCheckboxClick)
+    {
+        var grid = new FrameworkElementFactory(typeof(Grid));
+        grid.SetBinding(FrameworkElement.ToolTipProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.DisplayLine)));
+
+        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c0.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var c2 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c2.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+        grid.AppendChild(c0);
+        grid.AppendChild(c1);
+        grid.AppendChild(c2);
+
+        var chk = new FrameworkElementFactory(typeof(CheckBox));
+        chk.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.Selected)) { Mode = System.Windows.Data.BindingMode.TwoWay });
+        chk.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        chk.SetValue(FrameworkElement.MarginProperty, new Thickness(2, 0, 8, 0));
+        chk.SetValue(Grid.ColumnProperty, 0);
+        if (onCheckboxClick is not null)
+            chk.AddHandler(CheckBox.ClickEvent, onCheckboxClick);
+        grid.AppendChild(chk);
+
+        var catPill = new FrameworkElementFactory(typeof(Border));
+        catPill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        catPill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        catPill.SetValue(Border.PaddingProperty, new Thickness(6, 1.5, 6, 1.5));
+        catPill.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+        catPill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        catPill.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        catPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        catPill.SetValue(Grid.ColumnProperty, 1);
+
+        var catTxt = new FrameworkElementFactory(typeof(TextBlock));
+        catTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.Category)));
+        catTxt.SetValue(TextBlock.FontSizeProperty, 10.4);
+        catTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        catTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
+        catPill.AppendChild(catTxt);
+        grid.AppendChild(catPill);
+
+        var textStack = new FrameworkElementFactory(typeof(StackPanel));
+        textStack.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        textStack.SetValue(Grid.ColumnProperty, 2);
+
+        var valTxt = new FrameworkElementFactory(typeof(TextBlock));
+        valTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.MatchedText)));
+        valTxt.SetValue(TextBlock.FontSizeProperty, 12.0);
+        valTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        textStack.AppendChild(valTxt);
+
+        var locTxt = new FrameworkElementFactory(typeof(TextBlock));
+        locTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.FileAndLoc)));
+        locTxt.SetValue(TextBlock.FontSizeProperty, 10.6);
+        locTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        locTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        textStack.AppendChild(locTxt);
+
+        grid.AppendChild(textStack);
+        return new DataTemplate { VisualTree = grid };
     }
 }
 
@@ -2659,15 +2719,13 @@ public sealed class BulkRedactReviewWindow : FluentWindow
         Grid.SetRow(rTitle, 0);
         rightOffice.Children.Add(rTitle);
 
-        _officeMatchList = new ListBox { ItemsSource = _officeMatches, Margin = new Thickness(0, 0, 0, 10) };
-        var odt = new DataTemplate();
-        var ocb = new FrameworkElementFactory(typeof(CheckBox));
-        ocb.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.Selected)) { Mode = System.Windows.Data.BindingMode.TwoWay });
-        ocb.SetBinding(CheckBox.ContentProperty, new System.Windows.Data.Binding(nameof(BulkRedactionMatch.DisplayLine)));
-        ocb.SetValue(CheckBox.FontSizeProperty, 11.8);
-        ocb.AddHandler(CheckBox.ClickEvent, new RoutedEventHandler((_, _) => RefreshCurrentOfficePreview()));
-        odt.VisualTree = ocb;
-        _officeMatchList.ItemTemplate = odt;
+        _officeMatchList = new ListBox
+        {
+            ItemsSource = _officeMatches,
+            Margin = new Thickness(0, 0, 0, 10),
+            Tag = "No PII matches detected in this file"
+        };
+        _officeMatchList.ItemTemplate = MultiFormatRedactDialog.BuildBulkMatchCardTemplate((_, _) => RefreshCurrentOfficePreview());
         Grid.SetRow(_officeMatchList, 1);
         rightOffice.Children.Add(_officeMatchList);
 

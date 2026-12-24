@@ -39,7 +39,18 @@ public sealed record SignatureOptions(
     bool EmbedLtvDss = false,
     string? TsaUrl = null);
 
-public sealed record UnsignedSigFieldInfo(string FieldName, int PageIndex, PdfRect Rect);
+public sealed record UnsignedSigFieldInfo(
+    string FieldName,
+    int PageIndex,
+    PdfRect Rect,
+    string Tooltip = "",
+    string SignerRoleHint = "")
+{
+    public string DisplayLabel =>
+        !string.IsNullOrWhiteSpace(SignerRoleHint) ? SignerRoleHint :
+        !string.IsNullOrWhiteSpace(Tooltip) ? Tooltip :
+        FieldName;
+}
 
 public enum SignatureVerdict { Valid, Unknown, Invalid }
 
@@ -1830,6 +1841,7 @@ public static partial class PdfSignatureService
                     IntPtr page = PdfiumNative.FPDF_LoadPage(doc, p);
                     if (page == IntPtr.Zero) continue;
                     PdfiumNative.FORM_OnAfterLoadPage(page, hForm);
+                    IntPtr textPage = IntPtr.Zero;
                     try
                     {
                         int annotCount = PdfiumNative.FPDFPage_GetAnnotCount(page);
@@ -1844,31 +1856,50 @@ public static partial class PdfSignatureService
                                 if (PdfiumNative.FPDFAnnot_HasKey(annot, "V")) continue; // already signed
                                 if (!PdfiumNative.FPDFAnnot_GetRect(annot, out PdfiumNative.FS_RECTF r)) continue;
 
-                                string fName = string.Empty;
-                                uint fnLen = PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, null, 0);
-                                if (fnLen > 2)
+                                string fName = ReadPdfiumUtf16(
+                                    (buf, len) => PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, buf, len));
+                                string tooltip = ReadPdfiumUtf16(
+                                    (buf, len) => PdfiumNative.FPDFAnnot_GetFormFieldAlternateName(hForm, annot, buf, len));
+
+                                var rect = new PdfRect(Math.Min(r.Left, r.Right), Math.Max(r.Bottom, r.Top), Math.Max(r.Left, r.Right), Math.Min(r.Bottom, r.Top));
+                                if (rect.Right - rect.Left < 4.0 || rect.Top - rect.Bottom < 4.0) continue;
+
+                                string nearby = string.Empty;
+                                if (textPage == IntPtr.Zero)
+                                    textPage = PdfiumNative.FPDFText_LoadPage(page);
+                                if (textPage != IntPtr.Zero)
                                 {
-                                    var buf = new ushort[fnLen / 2];
-                                    uint got = PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, buf, fnLen);
-                                    int chars = (int)(got / 2);
-                                    while (chars > 0 && buf[chars - 1] == 0) chars--;
-                                    if (chars > 0)
+                                    double qL = Math.Max(0.0, rect.Left - 56.0);
+                                    double qR = rect.Right + 56.0;
+                                    double qB = Math.Max(0.0, rect.Bottom - 26.0);
+                                    double qT = rect.Top + 44.0;
+                                    int needed = PdfiumNative.FPDFText_GetBoundedText(textPage, qL, qT, qR, qB, null, 0);
+                                    if (needed > 1 && needed <= 512)
                                     {
-                                        var ca = new char[chars];
-                                        for (int k = 0; k < chars; k++) ca[k] = (char)buf[k];
-                                        fName = new string(ca);
+                                        var tbuf = new ushort[needed];
+                                        int got = PdfiumNative.FPDFText_GetBoundedText(textPage, qL, qT, qR, qB, tbuf, needed);
+                                        int len = Math.Min(got, tbuf.Length);
+                                        while (len > 0 && tbuf[len - 1] == 0) len--;
+                                        if (len > 0)
+                                        {
+                                            var ca = new char[len];
+                                            for (int k = 0; k < len; k++) ca[k] = (char)tbuf[k];
+                                            nearby = new string(ca);
+                                        }
                                     }
                                 }
-                                results.Add(new UnsignedSigFieldInfo(
-                                    string.IsNullOrWhiteSpace(fName) ? $"Signature_{results.Count + 1}" : fName,
-                                    p,
-                                    new PdfRect(Math.Min(r.Left, r.Right), Math.Max(r.Bottom, r.Top), Math.Max(r.Left, r.Right), Math.Min(r.Bottom, r.Top))));
+
+                                string finalName = string.IsNullOrWhiteSpace(fName) ? $"Signature_{results.Count + 1}" : fName.Trim();
+                                string cleanTip = tooltip.Trim();
+                                string roleHint = InferSignerRoleHint(finalName, cleanTip, nearby);
+                                results.Add(new UnsignedSigFieldInfo(finalName, p, rect, cleanTip, roleHint));
                             }
                             finally { PdfiumNative.FPDFPage_CloseAnnot(annot); }
                         }
                     }
                     finally
                     {
+                        if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
                         PdfiumNative.FORM_OnBeforeClosePage(page, hForm);
                         PdfiumNative.FPDF_ClosePage(page);
                     }
@@ -1886,6 +1917,60 @@ public static partial class PdfSignatureService
             if (mem != IntPtr.Zero) Marshal.FreeHGlobal(mem);
         }
         return results;
+    }
+
+    private static string ReadPdfiumUtf16(Func<ushort[]?, uint, uint> getter)
+    {
+        uint len = getter(null, 0);
+        if (len <= 2 || len > 4096) return string.Empty;
+        var buf = new ushort[len / 2];
+        uint got = getter(buf, len);
+        int chars = Math.Min(buf.Length, (int)(got / 2));
+        while (chars > 0 && buf[chars - 1] == 0) chars--;
+        if (chars <= 0) return string.Empty;
+        var ca = new char[chars];
+        for (int k = 0; k < chars; k++) ca[k] = (char)buf[k];
+        return new string(ca);
+    }
+
+    /// <summary>
+    /// Infers a concise human-readable signer role (e.g. "Director", "Practising Professional (CA/CS/CMA)", "Company Secretary")
+    /// from an unsigned /FT /Sig field's /TU tooltip, /T name, and adjacent MCA / statutory form page text.
+    /// </summary>
+    internal static string InferSignerRoleHint(string fieldName, string tooltip, string nearbyPageText)
+    {
+        static string? MatchRole(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            string s = Regex.Replace(text, @"\s+", " ").Trim();
+            if (Regex.IsMatch(s, @"(?i)\b(practi[cs]ing\s+(?:chartered\s+accountant|ca|cs|cma|company\s+secretary)|certifying\s+professional)\b")) return "Practising Professional (CA/CS/CMA)";
+            if (Regex.IsMatch(s, @"(?i)\b(statutory\s+auditor|auditor|chartered\s+accountant|ca\s+sign)\b")) return "Auditor / CA";
+            if (Regex.IsMatch(s, @"(?i)\b(company\s+secretary|cs)\b")) return "Company Secretary";
+            if (Regex.IsMatch(s, @"(?i)\b(cost\s+accountant|cma)\b")) return "Cost Accountant";
+            if (Regex.IsMatch(s, @"(?i)\b(managing\s+director|md)\b")) return "Managing Director";
+            if (Regex.IsMatch(s, @"(?i)\b(whole[-\s]?time\s+director|designated\s+partner)\b")) return "Director / Designated Partner";
+            if (Regex.IsMatch(s, @"(?i)\b(director|din\s*[:#\-])\b")) return "Director";
+            if (Regex.IsMatch(s, @"(?i)\b(authori[sz]ed\s+signatory)\b")) return "Authorized Signatory";
+            if (Regex.IsMatch(s, @"(?i)\b(partner)\b")) return "Partner";
+            if (Regex.IsMatch(s, @"(?i)\b(assessee|declarant|taxpayer|applicant|client)\b")) return "Assessee / Client";
+            if (Regex.IsMatch(s, @"(?i)\b(witness)\b")) return "Witness";
+            return null;
+        }
+
+        string? roleFromTip = MatchRole(tooltip);
+        if (roleFromTip is not null) return roleFromTip;
+        if (!string.IsNullOrWhiteSpace(tooltip) && tooltip.Length <= 42)
+            return tooltip.Trim();
+
+        string? roleFromName = MatchRole(fieldName.Replace('_', ' ').Replace('.', ' '));
+        if (roleFromName is not null) return roleFromName;
+
+        string? roleFromNearby = MatchRole(nearbyPageText);
+        if (roleFromNearby is not null) return roleFromNearby;
+
+        string tail = fieldName.Split('.', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? fieldName;
+        tail = Regex.Replace(tail, @"\[\d+\]", "").Replace('_', ' ').Trim();
+        return string.IsNullOrWhiteSpace(tail) ? fieldName : tail;
     }
 
     /// <summary>Formats timestamp in standard ISO signature stamp format (e.g. "2026.12.19 20:05:12 +05'30'").</summary>

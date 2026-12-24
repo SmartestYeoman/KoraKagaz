@@ -64,14 +64,14 @@ public sealed class ReconciliationDialog : FluentWindow
                 if (!_openEngines.Any(x => ReferenceEquals(x, e))) _openEngines.Add(e);
         }
 
-        Grid body = DialogChrome.CreateShell(this, "Universal Document Reconciliation Studio (PDF / Excel / CSV)", 1020, 660, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Sources
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Tolerances + Run
+        Grid body = DialogChrome.CreateShell(this, "Universal Document Reconciliation Studio (PDF / Excel / CSV)", 1040, 680, resizable: true);
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Sources & Tolerances Card
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // KPI + Filters
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // DataGrid
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Footer
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Sticky Action Bar
 
-        // --- Row 0: Source A & Source B pickers ---
+        // --- Card 1: Sources & Matching Tolerances ---
+        var topCardStack = new StackPanel();
         var srcGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
         srcGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         srcGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -131,12 +131,9 @@ public sealed class ReconciliationDialog : FluentWindow
         Grid rightSrc = BuildSourcePanel("Source B (Counterparty / Ledger — PDF / Excel / CSV):", _sourceBCombo);
         Grid.SetColumn(rightSrc, 2);
         srcGrid.Children.Add(rightSrc);
+        topCardStack.Children.Add(srcGrid);
 
-        Grid.SetRow(srcGrid, 0);
-        body.Children.Add(srcGrid);
-
-        // --- Row 1: Matching Tolerances & Run Button ---
-        var optBar = new DockPanel { Margin = new Thickness(0, 0, 0, 10), LastChildFill = false };
+        var optBar = new DockPanel { LastChildFill = false };
         var optLeft = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         optLeft.Children.Add(new TextBlock { Text = "Amount Tol:", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Margin = new Thickness(0, 0, 6, 0) });
         _amtTolBox = new TextBox { Text = "1.00", Width = 64, FontSize = 12, Margin = new Thickness(0, 0, 14, 0) };
@@ -167,10 +164,13 @@ public sealed class ReconciliationDialog : FluentWindow
 
         optBar.Children.Add(optLeft);
         optBar.Children.Add(_runBtn);
-        Grid.SetRow(optBar, 1);
-        body.Children.Add(optBar);
+        topCardStack.Children.Add(optBar);
 
-        // --- Row 2: KPI Summary Banner + Status Filter Chips ---
+        Border topCard = DialogChrome.SectionCard("Sources & Matching Tolerances", null, topCardStack, padding: new Thickness(14, 10, 14, 10));
+        Grid.SetRow(topCard, 0);
+        body.Children.Add(topCard);
+
+        // --- Row 1: KPI Summary Banner + Status Filter Chips ---
         var midPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
         var kpiBorder = new Border
         {
@@ -179,8 +179,8 @@ public sealed class ReconciliationDialog : FluentWindow
             Padding = new Thickness(10, 7, 10, 7),
             Margin = new Thickness(0, 0, 0, 8)
         };
-        kpiBorder.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        kpiBorder.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        kpiBorder.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
+        kpiBorder.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         _kpiText = new TextBlock
         {
             Text = "Select Source A and Source B (PDF, Excel .xlsx, or CSV), then click 'Run Reconciliation'.",
@@ -209,10 +209,10 @@ public sealed class ReconciliationDialog : FluentWindow
         filterDock.Children.Add(chipPanel);
         filterDock.Children.Add(_filterSearchBox);
         midPanel.Children.Add(filterDock);
-        Grid.SetRow(midPanel, 2);
+        Grid.SetRow(midPanel, 1);
         body.Children.Add(midPanel);
 
-        // --- Row 3: Tabular Side-by-Side Reconciliation DataGrid ---
+        // --- Row 2: Tabular Side-by-Side Reconciliation DataGrid ---
         _grid = new DataGrid
         {
             AutoGenerateColumns = false,
@@ -222,8 +222,7 @@ public sealed class ReconciliationDialog : FluentWindow
             HeadersVisibility = DataGridHeadersVisibility.Column,
             GridLinesVisibility = DataGridGridLinesVisibility.All,
             SelectionMode = DataGridSelectionMode.Single,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 10)
+            FontSize = 12
         };
         _grid.Columns.Add(new DataGridTextColumn { Header = "Status", Binding = new Binding(nameof(ReconcileMatchRow.StatusLabel)), Width = 118 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "Conf.", Binding = new Binding(nameof(ReconcileMatchRow.ConfidenceText)), Width = 54 });
@@ -236,27 +235,22 @@ public sealed class ReconciliationDialog : FluentWindow
         _grid.Columns.Add(new DataGridTextColumn { Header = "Amount B", Binding = new Binding(nameof(ReconcileMatchRow.AmountBText)), Width = 92 });
         _grid.Columns.Add(new DataGridTextColumn { Header = "Variance", Binding = new Binding(nameof(ReconcileMatchRow.VarianceText)), Width = 88 });
         _grid.SelectionChanged += (_, _) => UpdateJumpButtonState();
-        Grid.SetRow(_grid, 3);
+        Grid.SetRow(_grid, 2);
         body.Children.Add(_grid);
 
-        // --- Row 4: Footer Actions ---
-        var footer = new DockPanel { LastChildFill = true };
-        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        _jumpBtn = new Button { Content = "Jump to PDF Page", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0), IsEnabled = false };
+        // --- Row 3: Sticky Action Bar ---
+        _jumpBtn = new Button { Content = "Jump to PDF Page", Padding = new Thickness(12, 6, 12, 6), IsEnabled = false };
         _jumpBtn.Click += (_, _) => JumpSelectedRowToPdf();
-        _exportBtn = new Button { Content = "Export Excel (.xlsx)...", Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0), FontWeight = FontWeights.SemiBold, IsEnabled = false };
+        _exportBtn = new Button { Content = "Export Excel (.xlsx)...", Padding = new Thickness(14, 6, 14, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
         _exportBtn.Click += (_, _) => ExportExcelReport();
         var closeBtn = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
-        rightBtns.Children.Add(_jumpBtn);
-        rightBtns.Children.Add(_exportBtn);
-        rightBtns.Children.Add(closeBtn);
-        DockPanel.SetDock(rightBtns, Dock.Right);
 
-        _statusText = new TextBlock { Text = "Ready", FontSize = 11.5, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 12, 0) };
-        footer.Children.Add(rightBtns);
-        footer.Children.Add(_statusText);
-        Grid.SetRow(footer, 4);
-        body.Children.Add(footer);
+        _statusText = new TextBlock { Text = "Ready", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 12, 0) };
+        _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+
+        Border actionBar = DialogChrome.CreateActionBar([_statusText], [_jumpBtn, _exportBtn, closeBtn]);
+        Grid.SetRow(actionBar, 3);
+        body.Children.Add(actionBar);
 
         Closed += (_, _) => { _isClosed = true; try { _cts.Cancel(); _cts.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ } };
     }

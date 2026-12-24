@@ -399,22 +399,25 @@ public sealed class CommandPaletteDialog : FluentWindow
         Grid.SetRow(_searchBox, 0);
         body.Children.Add(_searchBox);
 
-        _resultsList = new ListBox { Margin = new Thickness(0, 0, 0, 8) };
+        _resultsList = new ListBox
+        {
+            Margin = new Thickness(0, 0, 0, 2),
+            Tag = "No matching commands — try typing another keyword or :pageNumber",
+            ItemTemplate = BuildPaletteItemTemplate()
+        };
         Grid.SetRow(_resultsList, 1);
         body.Children.Add(_resultsList);
 
-        var footer = new DockPanel();
         var hint = new TextBlock
         {
             Text = totalPages > 0 ? $"Type a tool, tab, bookmark, or :1-{totalPages} to jump  •  Enter to run" : "Type any command  •  Enter to run  •  Esc to close",
-            FontSize = 11.5,
-            Opacity = 0.72,
-            VerticalAlignment = VerticalAlignment.Center
+            FontSize = 11.4,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
         var runBtn = new Button { Content = "Run", IsDefault = true, Padding = new Thickness(16, 5, 16, 5), FontWeight = FontWeights.SemiBold };
-        DockPanel.SetDock(runBtn, Dock.Right);
-        footer.Children.Add(runBtn);
-        footer.Children.Add(hint);
+        Border footer = DialogChrome.CreateActionBar([hint], [runBtn], topMargin: 8);
         Grid.SetRow(footer, 2);
         body.Children.Add(footer);
 
@@ -467,11 +470,76 @@ public sealed class CommandPaletteDialog : FluentWindow
         }
 
         foreach (PaletteEntry item in _filtered)
-        {
-            string sc = string.IsNullOrEmpty(item.Shortcut) ? "" : $"   [{item.Shortcut}]";
-            _resultsList.Items.Add($"[{item.Category}]  {item.Title}{sc}");
-        }
+            _resultsList.Items.Add(item);
         if (_resultsList.Items.Count > 0) _resultsList.SelectedIndex = 0;
+    }
+
+    private static DataTemplate BuildPaletteItemTemplate()
+    {
+        var grid = new FrameworkElementFactory(typeof(Grid));
+        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c0.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c1.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+        var c2 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c2.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        grid.AppendChild(c0);
+        grid.AppendChild(c1);
+        grid.AppendChild(c2);
+
+        var catPill = new FrameworkElementFactory(typeof(Border));
+        catPill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        catPill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        catPill.SetValue(Border.PaddingProperty, new Thickness(6, 1.5, 6, 1.5));
+        catPill.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+        catPill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        catPill.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        catPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        catPill.SetValue(Grid.ColumnProperty, 0);
+
+        var catTxt = new FrameworkElementFactory(typeof(TextBlock));
+        catTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(PaletteEntry.Category)));
+        catTxt.SetValue(TextBlock.FontSizeProperty, 10.4);
+        catTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        catTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
+        catPill.AppendChild(catTxt);
+        grid.AppendChild(catPill);
+
+        var titleTxt = new FrameworkElementFactory(typeof(TextBlock));
+        titleTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(PaletteEntry.Title)));
+        titleTxt.SetValue(TextBlock.FontSizeProperty, 12.2);
+        titleTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        titleTxt.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        titleTxt.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+        titleTxt.SetValue(Grid.ColumnProperty, 1);
+        grid.AppendChild(titleTxt);
+
+        var keyCap = new FrameworkElementFactory(typeof(Border));
+        keyCap.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        keyCap.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        keyCap.SetValue(Border.PaddingProperty, new Thickness(6, 1.5, 6, 1.5));
+        keyCap.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        keyCap.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        keyCap.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        keyCap.SetValue(Grid.ColumnProperty, 2);
+        var keyStyle = new Style(typeof(Border));
+        var nullTrig = new DataTrigger { Binding = new System.Windows.Data.Binding(nameof(PaletteEntry.Shortcut)), Value = null };
+        nullTrig.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Collapsed));
+        var emptyTrig = new DataTrigger { Binding = new System.Windows.Data.Binding(nameof(PaletteEntry.Shortcut)), Value = "" };
+        emptyTrig.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Collapsed));
+        keyStyle.Triggers.Add(nullTrig);
+        keyStyle.Triggers.Add(emptyTrig);
+        keyCap.SetValue(FrameworkElement.StyleProperty, keyStyle);
+
+        var scTxt = new FrameworkElementFactory(typeof(TextBlock));
+        scTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(PaletteEntry.Shortcut)));
+        scTxt.SetValue(TextBlock.FontSizeProperty, 10.4);
+        scTxt.SetValue(TextBlock.FontFamilyProperty, new FontFamily("Consolas, Segoe UI"));
+        scTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        keyCap.AppendChild(scTxt);
+        grid.AppendChild(keyCap);
+
+        return new DataTemplate { VisualTree = grid };
     }
 
     private void ExecuteSelection()
@@ -523,7 +591,7 @@ public sealed class PdfInspectorDialog : FluentWindow
 
         string sizeStr = info.FileBytes >= 1024 * 1024
             ? $"{info.FileBytes / (1024.0 * 1024.0):0.00} MB ({info.FileBytes:N0} bytes)"
-            : $"{info.FileBytes / 1024.0:0.1} KB ({info.FileBytes:N0} bytes)";
+            : $"{info.FileBytes / 1024.0:0.0} KB ({info.FileBytes:N0} bytes)";
 
         AddRow("File Size:", sizeStr);
         AddRow("Pages & Orientation:", $"{info.PageCount} total  ({info.PortraitPages} Portrait, {info.LandscapePages} Landscape)");
@@ -576,7 +644,7 @@ public sealed class SupportReportDialog : FluentWindow
             Margin = new Thickness(0, 0, 0, 12)
         });
 
-        string sysInfo = $"KoraKagaz v2.1.0 (Built by SmartestYeoman • Contributor: Gemini)\nOS: {Environment.OSVersion}\nRuntime: .NET {Environment.Version} ({System.Runtime.InteropServices.RuntimeInformation.OSArchitecture})\nLog file: {AppLogger.CurrentLogFile}";
+        string sysInfo = $"KoraKagaz v{AppUpdaterService.CurrentVersion} (Built by SmartestYeoman • Contributor: Gemini)\nOS: {Environment.OSVersion}\nRuntime: .NET {Environment.Version} ({System.Runtime.InteropServices.RuntimeInformation.OSArchitecture})\nLog file: {AppLogger.CurrentLogFile}";
         var infoBox = new TextBox
         {
             Text = sysInfo,
@@ -683,16 +751,15 @@ public sealed class FormDesignerDialog : FluentWindow
         _engine = engine;
         int curPg = Math.Clamp(currentPage1Based, 1, Math.Max(1, engine.PageCount));
 
-        Grid body = DialogChrome.CreateShell(this, $"Form & Signature Field Designer — {engine.FileName}", 740, 560, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid body = DialogChrome.CreateShell(this, $"Form & Signature Field Designer — {engine.FileName}", 760, 590, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // 1-Click Indian CA / Corporate Multi-Signer Financial Presets
+        // Field Builder Card with Quick CA Presets in Header
+        var form = new StackPanel();
         var presetBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-        presetBar.Children.Add(DialogChrome.CreateBetaBadge(compact: true, margin: new Thickness(0, 0, 8, 4)));
-        presetBar.Children.Add(new TextBlock { Text = "Quick CA Presets:", VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.SemiBold, FontSize = 11.8, Margin = new Thickness(0, 0, 8, 4) });
+        presetBar.Children.Add(new TextBlock { Text = "Quick CA Presets:", VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.SemiBold, FontSize = 11.6, Margin = new Thickness(0, 0, 8, 4) });
 
         var preset2Sig = new Button { Content = "+ Client & Auditor DSC Boxes", Padding = new Thickness(9, 4, 9, 4), FontSize = 11.5, Margin = new Thickness(0, 0, 6, 4) };
         preset2Sig.Click += (_, _) => AddCaMultiSignPreset(twoDirectors: false);
@@ -702,21 +769,8 @@ public sealed class FormDesignerDialog : FluentWindow
 
         presetBar.Children.Add(preset2Sig);
         presetBar.Children.Add(preset3Sig);
-        Grid.SetRow(presetBar, 0);
-        body.Children.Add(presetBar);
+        form.Children.Add(presetBar);
 
-        // Field Builder Card
-        var card = new Border
-        {
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 10, 12, 10),
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        card.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
-
-        var form = new StackPanel();
         var row1 = new Grid { Margin = new Thickness(0, 0, 0, 8) };
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.1, GridUnitType.Star) });
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
@@ -780,7 +834,10 @@ public sealed class FormDesignerDialog : FluentWindow
 
         _typeCombo.SelectionChanged += (_, _) => _optsBox.IsEnabled = _typeCombo.SelectedIndex is 4 or 6;
 
-        _queueList = new ListBox { Margin = new Thickness(0, 0, 0, 12) };
+        _queueList = new ListBox
+        {
+            Tag = "Click '+ Queue Field' or a Quick CA Preset above to stage form & DSC fields"
+        };
         _queueList.KeyDown += (_, e) => { if (e.Key == Key.Delete && _queueList.SelectedIndex >= 0 && _queueList.SelectedIndex < _queued.Count) { e.Handled = true; _queued.RemoveAt(_queueList.SelectedIndex); RefreshQueue(); } };
 
         var addRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -797,23 +854,26 @@ public sealed class FormDesignerDialog : FluentWindow
         addRow.Children.Add(_removeBtn);
         form.Children.Add(addRow);
 
-        card.Child = form;
-        Grid.SetRow(card, 1);
-        body.Children.Add(card);
-        Grid.SetRow(_queueList, 2);
+        Border builderCard = DialogChrome.SectionCard(
+            "1. Design Field or Empty DSC Slot",
+            "Add interactive AcroForm fields or clickable DSC signature boxes",
+            form);
+        Grid.SetRow(builderCard, 0);
+        body.Children.Add(builderCard);
+
+        Grid.SetRow(_queueList, 1);
         body.Children.Add(_queueList);
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        footer.Children.Add(new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) });
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
         var applyBtn = new Button { Content = "Embed Fields into PDF", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         applyBtn.Click += (_, _) =>
         {
             if (_queued.Count == 0) QueueCurrentField();
             if (_queued.Count > 0) DialogResult = true;
         };
-        footer.Children.Add(applyBtn);
-        Grid.SetRow(footer, 3);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar(null, [cancelBtn, applyBtn]);
+        Grid.SetRow(actionBar, 2);
+        body.Children.Add(actionBar);
     }
 
     private int ParseTargetPageIndex()
@@ -948,6 +1008,7 @@ public sealed class SettingsDialog : FluentWindow
     private readonly ComboBox _cacheBudgetCombo;
     private readonly CheckBox _chkCrashRecovery;
     private readonly CheckBox _chkSaveAsCopy;
+    private readonly CheckBox _chkBackupBeforeOverwrite;
     private readonly CheckBox _chkStrictOffline;
     private readonly CheckBox _chkAutoCheckDeps;
     private readonly CheckBox _chkAutoCheckAppUpdates;
@@ -961,6 +1022,7 @@ public sealed class SettingsDialog : FluentWindow
     public int SelectedPageCacheBudget => _cacheBudgetCombo.SelectedIndex switch { 0 => 8, 2 => 24, 3 => 40, _ => 16 };
     public bool SelectedCrashRecovery => _chkCrashRecovery.IsChecked == true;
     public bool SelectedDefaultSaveAsCopy => _chkSaveAsCopy.IsChecked == true;
+    public bool SelectedBackupBeforeOverwrite => _chkBackupBeforeOverwrite.IsChecked == true;
     public bool SelectedStrictOfflineMode => _chkStrictOffline.IsChecked == true;
     public bool SelectedAutoCheckDeps => _chkAutoCheckDeps.IsChecked == true;
     public bool SelectedAutoCheckAppUpdates => _chkAutoCheckAppUpdates.IsChecked == true;
@@ -969,14 +1031,14 @@ public sealed class SettingsDialog : FluentWindow
     public bool SelectedShowSidebarByDefault => _chkShowSidebarDefault.IsChecked == true;
     public bool SelectedReducedMotion => _chkReducedMotion.IsChecked == true;
 
-    public SettingsDialog(bool defaultSaveAsCopy, bool openEachPdfInNewWindow = false, Func<bool>? confirmBeforeInstall = null)
+    public SettingsDialog(bool defaultSaveAsCopy, bool openEachPdfInNewWindow = false, Func<bool>? confirmBeforeInstall = null, bool backupBeforeOverwrite = false)
     {
-        Grid body = DialogChrome.CreateShell(this, "KoraKagaz Settings & Privacy", 640, 650, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, "KoraKagaz Settings & Privacy", 660, 670, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        var stack = new StackPanel { Margin = new Thickness(0, 0, 4, 8) };
+        var stack = new StackPanel { Margin = new Thickness(0, 0, 6, 4) };
 
         static StackPanel MakeRow(string lbl, UIElement c)
         {
@@ -986,8 +1048,8 @@ public sealed class SettingsDialog : FluentWindow
             return s;
         }
 
-        stack.Children.Add(DialogChrome.SectionLabel("Offline OCR & Large-File Memory Budget"));
-        var perfGrid = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        // Card 1: Offline OCR & Large-File Memory Budget
+        var perfGrid = new Grid();
         perfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         perfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
         perfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1008,112 +1070,116 @@ public sealed class SettingsDialog : FluentWindow
         _cacheBudgetCombo.SelectedIndex = curBudget <= 10 ? 0 : curBudget <= 20 ? 1 : curBudget <= 30 ? 2 : 3;
 
         var pOcr = MakeRow("Default Offline OCR Language:", _ocrLangCombo);
-        var pMem = MakeRow("Page Bitmap Cache Cap:", _cacheBudgetCombo);
+        var pMem = MakeRow("Page Cache Size:", _cacheBudgetCombo);
         Grid.SetColumn(pOcr, 0); Grid.SetColumn(pMem, 2);
         perfGrid.Children.Add(pOcr); perfGrid.Children.Add(pMem);
-        stack.Children.Add(perfGrid);
 
-        stack.Children.Add(DialogChrome.SectionLabel("Saving, Crash Recovery & Local Privacy"));
-        _chkSaveAsCopy = new CheckBox
+        var hw = HardwareProfile.Current;
+        var perfContainer = new StackPanel();
+        perfContainer.Children.Add(perfGrid);
+        perfContainer.Children.Add(new TextBlock
         {
-            Content = "Always prompt Save As Copy on Ctrl+S (never overwrite original by default)",
-            IsChecked = defaultSaveAsCopy,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        _chkCrashRecovery = new CheckBox
-        {
-            Content = "Enable DPAPI-encrypted crash auto-recovery for unsaved edits (wiped on exit)",
-            IsChecked = SessionRecoveryStore.Enabled,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        _chkStrictOffline = new CheckBox
-        {
-            Content = "Strict air-gapped offline mode (disable online CRL/OCSP, app & dependency checks)",
-            IsChecked = PdfSignatureService.StrictOfflineRevocation,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        _chkAutoCheckAppUpdates = new CheckBox
-        {
-            Content = "Auto-check for KoraKagaz app updates on startup (popup with changelog)",
-            IsChecked = AppUpdaterService.AutoCheckEnabled,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        _chkIncludePreReleases = new CheckBox
-        {
-            Content = "Include pre-release / beta test builds when checking for app updates",
-            IsChecked = AppUpdaterService.IncludePreReleases,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        _chkAutoCheckDeps = new CheckBox
-        {
-            Content = "Auto-check engine & runtime dependency updates regularly (every 7 days)",
-            IsChecked = DependencyUpdaterService.AutoCheckEnabled,
-            FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
-        };
+            Text = $"Auto-tuned for this PC: {hw.Tier} profile ({hw.TotalRamGb:0.#} GB RAM, {hw.LogicalCores} cores) — PDFs over {hw.StreamThresholdBytes / (1024 * 1024)} MB stream directly from disk.",
+            FontSize = 11.2,
+            Opacity = 0.72,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 8, 0, 0)
+        });
+        stack.Children.Add(DialogChrome.SectionCard("OCR & Performance", "Local offline OCR language and automatic hardware memory tuning", perfContainer));
+
+        // Card 2: Workspace, Saving & Recovery
+        var wsStack = new StackPanel();
         _chkShowSidebarDefault = new CheckBox
         {
             Content = "Show Pages & Bookmarks sidebar by default when opening PDFs",
             IsChecked = PdfViewControl.ShowSidebarByDefault,
             FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
+            Margin = new Thickness(0, 0, 0, 7)
         };
         _chkReducedMotion = new CheckBox
         {
             Content = "Reduce visual animations (instant transitions)",
             IsChecked = MotionEffects.ReducedMotion,
             FontSize = 12,
-            Margin = new Thickness(0, 0, 0, 8)
+            Margin = new Thickness(0, 0, 0, 7)
         };
         _chkOpenEachNewWindow = new CheckBox
         {
-            Content = "Open each PDF in a new window by default (unchecked = open all PDFs as tabs in one window)",
+            Content = "Open each PDF in a new window by default (unchecked = tabs in one window)",
             IsChecked = openEachPdfInNewWindow,
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 7)
+        };
+        _chkSaveAsCopy = new CheckBox
+        {
+            Content = "Always prompt Save As Copy on Ctrl+S (never overwrite original by default)",
+            IsChecked = defaultSaveAsCopy,
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 7)
+        };
+        _chkBackupBeforeOverwrite = new CheckBox
+        {
+            Content = "Keep a .bak safety backup before overwriting an existing PDF in place",
+            IsChecked = backupBeforeOverwrite,
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 7)
+        };
+        _chkCrashRecovery = new CheckBox
+        {
+            Content = "Enable DPAPI-encrypted crash auto-recovery for unsaved edits (wiped on exit)",
+            IsChecked = SessionRecoveryStore.Enabled,
+            FontSize = 12
+        };
+        wsStack.Children.Add(_chkShowSidebarDefault);
+        wsStack.Children.Add(_chkReducedMotion);
+        wsStack.Children.Add(_chkOpenEachNewWindow);
+        wsStack.Children.Add(_chkSaveAsCopy);
+        wsStack.Children.Add(_chkBackupBeforeOverwrite);
+        wsStack.Children.Add(_chkCrashRecovery);
+        stack.Children.Add(DialogChrome.SectionCard("Workspace, Saving & Crash Recovery", null, wsStack));
+
+        // Card 3: Privacy & Updates (Advanced Maintenance tucked behind Expander)
+        var privStack = new StackPanel();
+        _chkStrictOffline = new CheckBox
+        {
+            Content = "Strict offline mode (disable all update & online certificate checks)",
+            IsChecked = PdfSignatureService.StrictOfflineRevocation,
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 7)
+        };
+        _chkAutoCheckAppUpdates = new CheckBox
+        {
+            Content = "Check for KoraKagaz app updates automatically on startup",
+            IsChecked = AppUpdaterService.AutoCheckEnabled,
             FontSize = 12,
             Margin = new Thickness(0, 0, 0, 8)
         };
-        stack.Children.Add(_chkShowSidebarDefault);
-        stack.Children.Add(_chkReducedMotion);
-        stack.Children.Add(_chkOpenEachNewWindow);
-        stack.Children.Add(_chkSaveAsCopy);
-        stack.Children.Add(_chkCrashRecovery);
-        stack.Children.Add(_chkStrictOffline);
-        stack.Children.Add(_chkAutoCheckAppUpdates);
-        stack.Children.Add(_chkIncludePreReleases);
-        stack.Children.Add(_chkAutoCheckDeps);
-
-        var privCard = new Border
+        _chkIncludePreReleases = new CheckBox
         {
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 10, 12, 10),
-            Margin = new Thickness(0, 2, 0, 6)
-        };
-        privCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        privCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
-        var privStack = new StackPanel();
-        privStack.Children.Add(new TextBlock
-        {
-            Text = "100% Offline Architecture • Zero Cloud Uploads • Zero AI Models • Zero Telemetry",
-            FontWeight = FontWeights.SemiBold,
+            Content = "Include pre-release / preview builds when checking for updates",
+            IsChecked = AppUpdaterService.IncludePreReleases,
             FontSize = 11.8,
-            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 6)
-        });
-        var actionsWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
+        };
+        _chkAutoCheckDeps = new CheckBox
+        {
+            Content = "Auto-check bundled PDF/OCR engine updates weekly",
+            IsChecked = DependencyUpdaterService.AutoCheckEnabled,
+            FontSize = 11.8,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        privStack.Children.Add(_chkStrictOffline);
+        privStack.Children.Add(_chkAutoCheckAppUpdates);
+
+        var primaryActRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         var appUpdatesBtn = new Button
         {
-            Content = "Check for App Updates...",
+            Content = "Check for Updates...",
             Padding = new Thickness(11, 5, 11, 5),
             FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 0, 8, 4),
-            ToolTip = "Check for new KoraKagaz releases, read changelogs & update directly"
+            ToolTip = "Check for new KoraKagaz releases & changelogs"
         };
         appUpdatesBtn.Click += (_, _) =>
         {
@@ -1122,13 +1188,21 @@ public sealed class SettingsDialog : FluentWindow
             _chkAutoCheckAppUpdates.IsChecked = AppUpdaterService.AutoCheckEnabled;
             _chkIncludePreReleases.IsChecked = AppUpdaterService.IncludePreReleases;
         };
+        primaryActRow.Children.Add(appUpdatesBtn);
+        privStack.Children.Add(primaryActRow);
+
+        var advMaintStack = new StackPanel { Margin = new Thickness(0, 6, 0, 2) };
+        advMaintStack.Children.Add(_chkIncludePreReleases);
+        advMaintStack.Children.Add(_chkAutoCheckDeps);
+
+        var actionsWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
         var enginesBtn = new Button
         {
             Content = "Engines & Dependencies...",
             Padding = new Thickness(11, 5, 11, 5),
             FontSize = 11.5,
             Margin = new Thickness(0, 0, 8, 4),
-            ToolTip = "Inspect bundled engines, view versions, check for updates & install/update dependencies"
+            ToolTip = "Inspect bundled PDFium, QPDF & Tesseract versions"
         };
         enginesBtn.Click += (_, _) =>
         {
@@ -1137,31 +1211,41 @@ public sealed class SettingsDialog : FluentWindow
             _chkAutoCheckDeps.IsChecked = DependencyUpdaterService.AutoCheckEnabled;
         };
         var purgeBtn = new Button { Content = "Purge Temp & Recovery Data Now", Padding = new Thickness(11, 5, 11, 5), FontSize = 11.5, Margin = new Thickness(0, 0, 0, 4) };
-        _purgeStatusText = new TextBlock { Text = "", FontSize = 11.3, Opacity = 0.80, Margin = new Thickness(0, 2, 0, 0), Visibility = Visibility.Collapsed };
+        _purgeStatusText = new TextBlock { Text = "", FontSize = 11.3, Opacity = 0.80, Margin = new Thickness(0, 4, 0, 0), Visibility = Visibility.Collapsed };
         purgeBtn.Click += (_, _) =>
         {
             int n = SessionRecoveryStore.PurgeAll();
             _purgeStatusText.Text = n > 0 ? $"Purged {n} temporary file(s) cleanly." : "Already clean (0 temporary files).";
             _purgeStatusText.Visibility = Visibility.Visible;
         };
-        actionsWrap.Children.Add(appUpdatesBtn);
         actionsWrap.Children.Add(enginesBtn);
         actionsWrap.Children.Add(purgeBtn);
-        privStack.Children.Add(actionsWrap);
-        privStack.Children.Add(_purgeStatusText);
-        privCard.Child = privStack;
-        stack.Children.Add(privCard);
+        advMaintStack.Children.Add(actionsWrap);
+        advMaintStack.Children.Add(_purgeStatusText);
+
+        privStack.Children.Add(new Expander
+        {
+            Header = "Advanced Maintenance & Engine Diagnostics",
+            FontSize = 11.8,
+            IsExpanded = false,
+            Content = advMaintStack
+        });
+
+        stack.Children.Add(DialogChrome.SectionCard(
+            "Privacy & Updates",
+            "100% Offline • Zero Cloud Uploads • Zero Telemetry",
+            privStack,
+            margin: new Thickness(0, 0, 0, 2)));
 
         scroll.Content = stack;
         Grid.SetRow(scroll, 0);
         body.Children.Add(scroll);
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
-        footer.Children.Add(new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) });
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
         var saveBtn = new Button { Content = "Save Settings", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         saveBtn.Click += (_, _) => { DialogResult = true; };
-        footer.Children.Add(saveBtn);
-        Grid.SetRow(footer, 1);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar(null, [cancelBtn, saveBtn]);
+        Grid.SetRow(actionBar, 1);
+        body.Children.Add(actionBar);
     }
 }

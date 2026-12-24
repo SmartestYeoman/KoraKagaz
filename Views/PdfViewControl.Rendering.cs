@@ -60,6 +60,37 @@ public partial class PdfViewControl
         }
     }
 
+    private async Task LoadDocumentMetadataAsync(PdfEngine engine, CancellationToken ct)
+    {
+        try
+        {
+            var (bookmarks, formFields, xfaForm) = await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                List<BookmarkItem> bm = engine.GetBookmarks();
+                ct.ThrowIfCancellationRequested();
+                List<PdfFormFieldInfo> ff = engine.HasInteractiveForm ? engine.ReadFormFields() : [];
+                ct.ThrowIfCancellationRequested();
+                XfaFormInfo? xfa = engine.HasXfaForm ? PdfXfaService.ParseXfa(engine.RawBytes, engine.OpenedPassword) : null;
+                return (bm, ff, xfa);
+            }, ct);
+
+            if (ct.IsCancellationRequested || !ReferenceEquals(_engine, engine)) return;
+
+            BookmarkTree.ItemsSource = bookmarks;
+            NoBookmarksText.Visibility = bookmarks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _formFields = formFields;
+            _xfaForm = xfaForm;
+            UpdateFormBanner();
+            UpdateXfaBanner();
+            if (_formFields.Count > 0) RedrawAllAnnotOverlays();
+            StateChanged?.Invoke();
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex) { AppLogger.Warn("Viewer", "Background metadata load skipped", ex.Message); }
+    }
+
     private void LoadBookmarks()
     {
         var items = _engine!.GetBookmarks();
@@ -317,11 +348,12 @@ public partial class PdfViewControl
                     int pxH = Math.Max(32, (int)Math.Round(dipH * dpi.DpiScaleY));
                     bool isNative1To1 = true;
 
-                    // shortcut: cap single-page bitmap at 6144px side to bound RAM; switch to viewport tiling if >400% zoom is ever added.
+                    // Hardware-adaptive bitmap cap bounds RAM smoothly across low/mid/high devices.
+                    int maxCapPx = HardwareProfile.Current.MaxBitmapSidePx;
                     int maxSide = Math.Max(pxW, pxH);
-                    if (maxSide > 6144)
+                    if (maxSide > maxCapPx)
                     {
-                        double shrink = 6144.0 / maxSide;
+                        double shrink = (double)maxCapPx / maxSide;
                         pxW = Math.Max(32, (int)Math.Round(pxW * shrink));
                         pxH = Math.Max(32, (int)Math.Round(pxH * shrink));
                         isNative1To1 = false;
@@ -485,7 +517,14 @@ public partial class PdfViewControl
         _liveSearchTimer.Stop();
         string q = SearchInput.Text.Trim();
         bool matchCase = MatchCaseToggle.IsChecked == true;
-        if (!string.Equals(q, _lastSearchQuery, StringComparison.Ordinal) || matchCase != _lastSearchMatchCase)
+        bool wholeWord = WholeWordToggle.IsChecked == true;
+        bool useRegex = RegexToggle.IsChecked == true;
+        bool allTabs = AllTabsSearchToggle.IsChecked == true;
+        if (!string.Equals(q, _lastSearchQuery, StringComparison.Ordinal) ||
+            matchCase != _lastSearchMatchCase ||
+            wholeWord != _lastSearchWholeWord ||
+            useRegex != _lastSearchRegex ||
+            allTabs != _lastSearchAllTabs)
         {
             await RunSearchAsync(jumpToFirst: true);
             return;
@@ -506,30 +545,171 @@ public partial class PdfViewControl
 
         string q = SearchInput.Text.Trim();
         bool matchCase = MatchCaseToggle.IsChecked == true;
+        bool wholeWord = WholeWordToggle.IsChecked == true;
+        bool useRegex = RegexToggle.IsChecked == true;
+        bool allTabs = AllTabsSearchToggle.IsChecked == true;
         _lastSearchQuery = q;
         _lastSearchMatchCase = matchCase;
+        _lastSearchWholeWord = wholeWord;
+        _lastSearchRegex = useRegex;
+        _lastSearchAllTabs = allTabs;
 
         if (string.IsNullOrEmpty(q))
         {
             _matches = [];
+            _allTabMatches = [];
             _activeMatchIndex = -1;
             UpdateSearchDisplay(jumpToActive: false);
+            RebuildSearchResultsList();
             return;
+        }
+
+        // Validate regex syntax upfront with friendly feedback instead of silently failing
+        if (useRegex)
+        {
+            try
+            {
+                _ = new System.Text.RegularExpressions.Regex(q, System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
+            }
+            catch (ArgumentException rxEx)
+            {
+                SearchCountText.Text = "Regex!";
+                ShowToast($"Invalid regex: {rxEx.Message}");
+                return;
+            }
         }
 
         SearchCountText.Text = "...";
         PdfEngine engine = _engine;
+        IReadOnlyList<(string FilePath, string FileName, PdfEngine Engine)>? openTabs = allTabs ? OpenTabsSearchProvider?.Invoke() : null;
         try
         {
-            List<SearchMatch> found = await Task.Run(() => engine.Search(q, matchCase, ct), ct);
+            var (localFound, combinedFound) = await Task.Run(() =>
+            {
+                List<SearchMatch> curHits = engine.SearchAdvanced(q, matchCase, wholeWord, useRegex, ct);
+                if (!allTabs || openTabs is null || openTabs.Count <= 1)
+                    return (curHits, curHits);
+
+                var allHits = new List<SearchMatch>(curHits.Count * 2);
+                foreach (var (fp, fn, tabEng) in openTabs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        List<SearchMatch> hits = ReferenceEquals(tabEng, engine)
+                            ? curHits
+                            : tabEng.SearchAdvanced(q, matchCase, wholeWord, useRegex, ct);
+                        foreach (SearchMatch h in hits)
+                        {
+                            allHits.Add(h with { TabFileName = fn, TabFilePath = fp });
+                            if (allHits.Count >= 2500) break;
+                        }
+                    }
+                    catch (ObjectDisposedException) { }
+                    if (allHits.Count >= 2500) break;
+                }
+                return (curHits, allHits);
+            }, ct);
             if (ct.IsCancellationRequested || _engine != engine) return;
 
-            _matches = found;
+            _matches = localFound;
+            _allTabMatches = combinedFound;
             _activeMatchIndex = _matches.Count > 0 ? 0 : -1;
             UpdateSearchDisplay(jumpToActive: jumpToFirst);
+            RebuildSearchResultsList();
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
+    }
+
+    private void RebuildSearchResultsList()
+    {
+        if (SearchResultsList is null || SearchResultsSummaryText is null) return;
+        bool multiTab = AllTabsSearchToggle.IsChecked == true;
+        List<SearchMatch> source = multiTab ? _allTabMatches : _matches;
+
+        _suppressSearchListSelection = true;
+        try
+        {
+            SearchResultsList.Items.Clear();
+            int displayCap = Math.Min(source.Count, 300);
+            for (int i = 0; i < displayCap; i++)
+            {
+                SearchMatch m = source[i];
+                string prefix = multiTab && !string.IsNullOrWhiteSpace(m.TabFileName)
+                    ? $"[{m.TabFileName}]  p.{m.PageIndex + 1}"
+                    : $"Page {m.PageIndex + 1}";
+                string snip = string.IsNullOrWhiteSpace(m.Snippet) ? m.Query : m.Snippet;
+                var row = new DockPanel { LastChildFill = true };
+                var badge = new TextBlock
+                {
+                    Text = prefix,
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 11.2,
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                badge.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazAccentBrush");
+                DockPanel.SetDock(badge, Dock.Left);
+                row.Children.Add(badge);
+                row.Children.Add(new TextBlock
+                {
+                    Text = snip,
+                    FontSize = 11.6,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                SearchResultsList.Items.Add(new ListBoxItem { Content = row, Tag = i, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(0, 0, 0, 3) });
+            }
+
+            if (multiTab)
+            {
+                int tabCount = source.Select(x => x.TabFilePath ?? x.TabFileName ?? "").Distinct(StringComparer.OrdinalIgnoreCase).Count();
+                SearchResultsSummaryText.Text = source.Count == 0
+                    ? "0 matches across open tabs"
+                    : $"{source.Count} match(es) across {tabCount} tab(s)" + (source.Count > displayCap ? $" (showing first {displayCap})" : "");
+            }
+            else
+            {
+                SearchResultsSummaryText.Text = source.Count == 0
+                    ? "0 matches in current document"
+                    : $"{source.Count} match(es) in current document" + (source.Count > displayCap ? $" (showing first {displayCap})" : "");
+            }
+        }
+        finally
+        {
+            _suppressSearchListSelection = false;
+        }
+    }
+
+    private void SearchResultsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSearchListSelection || SearchResultsList.SelectedItem is not ListBoxItem lbi || lbi.Tag is not int idx)
+            return;
+        bool multiTab = AllTabsSearchToggle.IsChecked == true;
+        List<SearchMatch> source = multiTab ? _allTabMatches : _matches;
+        if (idx < 0 || idx >= source.Count) return;
+
+        SearchMatch match = source[idx];
+        if (multiTab && !string.IsNullOrWhiteSpace(match.TabFilePath) &&
+            !string.Equals(match.TabFilePath, _engine?.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            CrossTabSearchMatchRequested?.Invoke(match.TabFilePath, match);
+            return;
+        }
+
+        int localIdx = multiTab
+            ? _matches.FindIndex(m => m.PageIndex == match.PageIndex && m.Rects.Count > 0 && match.Rects.Count > 0 && Math.Abs(m.Rects[0].Top - match.Rects[0].Top) < 1.5 && Math.Abs(m.Rects[0].Left - match.Rects[0].Left) < 1.5)
+            : idx;
+        if (localIdx >= 0 && localIdx < _matches.Count)
+        {
+            _activeMatchIndex = localIdx;
+            UpdateSearchDisplay(jumpToActive: true);
+        }
+        else
+        {
+            ScrollToPage(match.PageIndex + 1);
+        }
     }
 
     private void UpdateSearchDisplay(bool jumpToActive)
@@ -861,6 +1041,23 @@ public partial class PdfViewControl
     }
 
     private void MatchCase_Click(object sender, RoutedEventArgs e) => _ = RunSearchAsync(jumpToFirst: true);
+    private void WholeWord_Click(object sender, RoutedEventArgs e) => _ = RunSearchAsync(jumpToFirst: true);
+    private void Regex_Click(object sender, RoutedEventArgs e) => _ = RunSearchAsync(jumpToFirst: true);
+    private void AllTabsSearch_Click(object sender, RoutedEventArgs e)
+    {
+        if (AllTabsSearchToggle.IsChecked == true && SearchResultsPanel.Visibility != Visibility.Visible)
+        {
+            SearchResultsToggle.IsChecked = true;
+            SearchResultsPanel.Visibility = Visibility.Visible;
+        }
+        _ = RunSearchAsync(jumpToFirst: false);
+    }
+    private void SearchResultsToggle_Click(object sender, RoutedEventArgs e)
+    {
+        SearchResultsPanel.Visibility = SearchResultsToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (SearchResultsPanel.Visibility == Visibility.Visible)
+            RebuildSearchResultsList();
+    }
     private void SearchPrev_Click(object sender, RoutedEventArgs e) => _ = HandleSearchAdvanceAsync(-1);
     private void SearchNext_Click(object sender, RoutedEventArgs e) => _ = HandleSearchAdvanceAsync(1);
     private void SearchClose_Click(object sender, RoutedEventArgs e) => CloseSearch();
@@ -872,7 +1069,12 @@ public partial class PdfViewControl
         _searchCts?.Dispose();
         _searchCts = null;
         SearchBar.Visibility = Visibility.Collapsed;
+        SearchResultsPanel.Visibility = Visibility.Collapsed;
+        SearchResultsToggle.IsChecked = false;
+        AllTabsSearchToggle.IsChecked = false;
         _matches.Clear();
+        _allTabMatches.Clear();
+        SearchResultsList.Items.Clear();
         _activeMatchIndex = -1;
         _lastSearchQuery = string.Empty;
         SearchCountText.Text = "0 / 0";

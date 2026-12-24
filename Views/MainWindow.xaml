@@ -944,7 +944,7 @@
                                     BorderThickness="1">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse Width="6" Height="6" Fill="{DynamicResource KoraKagazSuccessBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                    <TextBlock Text="LOCAL BY DESIGN  •  NATIVE PDFIUM"
+                                    <TextBlock Text="100% OFFLINE  •  LOCAL ONLY"
                                                FontSize="10"
                                                FontWeight="SemiBold"
                                                Foreground="{DynamicResource KoraKagazTextSecondaryBrush}"
@@ -966,7 +966,7 @@
                                 </Border>
                                 <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
                                     <TextBlock Text="KoraKagaz" FontSize="22" FontWeight="SemiBold" />
-                                    <TextBlock Text="SWISS FOLIO  •  NATIVE WINDOWS PDF STUDIO"
+                                    <TextBlock Text="OFFLINE PDF STUDIO"
                                                FontSize="9.5"
                                                FontWeight="SemiBold"
                                                Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
@@ -991,37 +991,23 @@
                                 </Grid.ColumnDefinitions>
 
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center" MaxWidth="560">
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                        <Ellipse Width="6" Height="6" Fill="{DynamicResource KoraKagazAccentBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                        <TextBlock Text="DOCUMENT STUDIO  /  READY WHEN YOU ARE"
-                                                   FontSize="9.5"
-                                                   FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource KoraKagazBetaFgBrush}" />
-                                    </StackPanel>
                                     <TextBlock Text="Paper, with precision." FontSize="29" FontWeight="SemiBold" />
-                                    <TextBlock Text="Open, organize, compare, sign, and redact every page in one calm offline studio."
+                                    <TextBlock Text="Open, organize, compress, sign, and redact PDFs locally — fast and private."
                                                FontSize="12.5"
                                                Foreground="{DynamicResource KoraKagazTextSecondaryBrush}"
                                                TextWrapping="Wrap"
                                                MaxWidth="470"
-                                               Margin="0,4,0,15" />
+                                               Margin="0,6,0,16" />
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <Button x:Name="HomeHeroPaletteBtn"
                                                 Style="{StaticResource ToolbarPrimaryButton}"
-                                                Padding="11,6,10,6"
-                                                ToolTip="Jump to any tool, tab, or action (Ctrl+K)"
-                                                Click="CommandPalette_Click">
+                                                Padding="12,6,12,6"
+                                                ToolTip="Open a PDF from your computer (Ctrl+O)"
+                                                Click="Open_Click">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                <Viewbox Width="14" Height="14" VerticalAlignment="Center">
-                                                    <Canvas Width="24" Height="24">
-                                                        <Path Data="M5,7 L10,12 L5,17 M12.5,17 H19"
-                                                              Stroke="{DynamicResource KoraKagazAccentBrush}"
-                                                              StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Fill="Transparent" />
-                                                    </Canvas>
-                                                </Viewbox>
-                                                <TextBlock Text="Command Palette" FontSize="12" FontWeight="SemiBold" Margin="7,0,7,0" VerticalAlignment="Center" />
+                                                <TextBlock Text="Open PDF" FontSize="12.2" FontWeight="SemiBold" Margin="0,0,7,0" VerticalAlignment="Center" />
                                                 <Border CornerRadius="3" Padding="5,1" Background="{DynamicResource KoraKagazSurfaceBrush}" BorderBrush="{DynamicResource KoraKagazBorderBrush}" BorderThickness="1">
-                                                    <TextBlock Text="Ctrl+K" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazTextSecondaryBrush}" />
+                                                    <TextBlock Text="Ctrl+O" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazTextSecondaryBrush}" />
                                                 </Border>
                                             </StackPanel>
                                         </Button>
@@ -1031,11 +1017,11 @@
                                                 BorderBrush="{DynamicResource KoraKagazBorderBrush}"
                                                 Padding="10,6"
                                                 Margin="8,0,0,0"
-                                                ToolTip="Browse all 46 offline PDF tools (F2)"
+                                                ToolTip="Browse all offline PDF tools (F2)"
                                                 Click="ToolsSidebarToggle_Click">
-                                            <TextBlock Text="Browse All Tools" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            <TextBlock Text="All Tools" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                                         </Button>
-                                        <TextBlock Text="Ctrl+O or drop PDF anywhere"
+                                        <TextBlock Text="Ctrl+K to search tools • or drop any PDF"
                                                    FontSize="11"
                                                    Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
                                                    VerticalAlignment="Center"
@@ -1232,7 +1218,7 @@
                             </Grid>
                         </Border>
 
-                        <TextBlock Text="KoraKagaz v2.1.0  •  Built by SmartestYeoman  •  Contributor: Gemini"
+                        <TextBlock Text="KoraKagaz v2.2.0  •  Built by SmartestYeoman  •  Contributor: Gemini"
                                    FontSize="11"
                                    Foreground="{DynamicResource KoraKagazTextTertiaryBrush}"
                                    HorizontalAlignment="Center"
@@ -1410,9 +1396,9 @@
                             Style="{StaticResource ToolbarIconButton}"
                             Padding="6,1"
                             Height="20"
-                            ToolTip="Engines &amp; Dependency Updater (KoraKagaz v2.1.0) — Click to check versions &amp; updates"
+                            ToolTip="Engines &amp; Dependency Updater (KoraKagaz v2.2.0) — Click to check versions &amp; updates"
                             Click="EnginesAndDependencies_Click">
-                        <TextBlock Text="v2.1.0" Typography.NumeralAlignment="Tabular" FontSize="11" Opacity="0.82" VerticalAlignment="Center" />
+                        <TextBlock Text="v2.2.0" Typography.NumeralAlignment="Tabular" FontSize="11" Opacity="0.82" VerticalAlignment="Center" />
                     </Button>
                 </StackPanel>
                 <StackPanel x:Name="StatusProgressPanel"
@@ -1452,7 +1438,7 @@
                     <Ellipse Width="6" Height="6" Fill="#10B981" Margin="0,0,7,0" VerticalAlignment="Center" IsHitTestVisible="False" />
                     <TextBlock x:Name="StatusDocInfoText"
                                Typography.NumeralAlignment="Tabular"
-                               Text="Ready — Drop PDF, Word, Excel, PPTX, MD, HTML, images, or ZIP"
+                               Text="Ready — Drop a PDF or document to open"
                            FontSize="11"
                            Opacity="0.78"
                                VerticalAlignment="Center"

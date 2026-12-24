@@ -46,7 +46,7 @@ public static class ImagePdfService
         doc.Options.CompressContentStreams = true;
         doc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
         doc.Options.Layout = PdfWriterLayout.Compact;
-        doc.Info.Creator = "KoraKagaz v2.1.0";
+        doc.Info.Creator = $"KoraKagaz v{AppUpdaterService.CurrentVersion}";
 
         foreach (byte[] raw in imageByteList)
         {
@@ -265,7 +265,7 @@ public sealed class ImagesToPdfDialog : FluentWindow
 
     public ImagesToPdfDialog()
     {
-        Grid body = DialogChrome.CreateShell(this, "Create PDF from Images", 620, 480, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, "Create PDF from Images", 720, 560, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -283,11 +283,29 @@ public sealed class ImagesToPdfDialog : FluentWindow
         Grid.SetRow(topBar, 0);
         body.Children.Add(topBar);
 
-        _listBox = new ListBox { ItemsSource = _paths, Margin = new Thickness(0, 0, 0, 10) };
+        _listBox = new ListBox
+        {
+            ItemsSource = _paths,
+            MinHeight = 220,
+            Margin = new Thickness(0, 0, 0, 10),
+            Tag = "Drop images here or click '+ Add Images...' • Drag rows up/down to reorder"
+        };
+        ListBoxDragReorderBehavior.Attach(
+            _listBox,
+            _paths,
+            onExternalFilesDropped: files =>
+            {
+                foreach (string f in files)
+                {
+                    if (MainWindow.ClassifyDroppedFile(f) == DroppedFileCategory.Image)
+                        _paths.Add(f);
+                }
+                if (_createBtn is not null) _createBtn.IsEnabled = _paths.Count > 0;
+            });
         Grid.SetRow(_listBox, 1);
         body.Children.Add(_listBox);
 
-        var optRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var optRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
         optRow.Children.Add(new TextBlock { Text = "Page Fit:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
         _pageModeCombo = new ComboBox { Width = 258, Margin = new Thickness(0, 0, 16, 0) };
         _pageModeCombo.Items.Add("A4 Fit (Auto Portrait / Landscape)");
@@ -302,16 +320,14 @@ public sealed class ImagesToPdfDialog : FluentWindow
         Grid.SetRow(optRow, 2);
         body.Children.Add(optRow);
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
         _createBtn = new Button { Content = "Create PDF...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
         _createBtn.Click += (_, _) => { if (_paths.Count > 0) DialogResult = true; };
         remBtn.Click += (_, _) => { if (_listBox.SelectedIndex >= 0) { _paths.RemoveAt(_listBox.SelectedIndex); _createBtn.IsEnabled = _paths.Count > 0; } };
         _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete && _listBox.SelectedIndex >= 0) { e.Handled = true; _paths.RemoveAt(_listBox.SelectedIndex); _createBtn.IsEnabled = _paths.Count > 0; } };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(_createBtn);
-        Grid.SetRow(footer, 3);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar(null, [cancelBtn, _createBtn]);
+        Grid.SetRow(actionBar, 3);
+        body.Children.Add(actionBar);
     }
 
     private void AddImages()
@@ -322,8 +338,10 @@ public sealed class ImagesToPdfDialog : FluentWindow
             Multiselect = true,
             Filter = "Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp|All Files (*.*)|*.*"
         };
+        DialogPathMemory.ApplyOpenDirectory(d);
         if (d.ShowDialog(this) == true)
         {
+            if (d.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(d.FileNames[0]);
             foreach (string f in d.FileNames) _paths.Add(f);
             _createBtn.IsEnabled = _paths.Count > 0;
         }

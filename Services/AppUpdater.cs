@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -30,7 +31,8 @@ public sealed record AppReleaseInfo(
     string? DownloadUrl,
     string? Sha256,
     string? ReleasePageUrl,
-    long FileSizeBytes = 0);
+    long FileSizeBytes = 0,
+    string? AssetName = null);
 
 public sealed record AppUpdateCheckResult(
     string CurrentVersion,
@@ -49,7 +51,9 @@ public static class AppUpdaterService
 {
     // Set to the official GitHub repository / Releases API / latest.json HTTPS URL once published.
     public const string OfficialFeedUrl = "https://github.com/SmartestYeoman/KoraKagaz";
-    public const int DefaultAutoCheckIntervalHours = 12;
+    public const int DefaultAutoCheckIntervalHours = 1;
+
+    private static readonly string FeedCacheFilePath = AppDataPaths.GetPath("update_feed_cache.json");
 
     public static bool AutoCheckEnabled { get; set; } = true;
     public static bool IncludePreReleases { get; set; } = true;
@@ -61,6 +65,68 @@ public static class AppUpdaterService
     private static string? _cachedFeedUrl;
     private static string? _cachedFeedETag;
     private static string? _cachedFeedJson;
+
+    /// <summary>Restores the persisted GitHub Releases ETag + cached feed JSON so startup checks use free HTTP 304 responses.</summary>
+    public static void LoadPersistedFeedCache(string? url, string? etag, string? customCachePath = null)
+    {
+        if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(etag)) return;
+        string cachePath = customCachePath ?? FeedCacheFilePath;
+        try
+        {
+            if (!File.Exists(cachePath)) return;
+            string cachedJson = File.ReadAllText(cachePath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(cachedJson)) return;
+            lock (ETagSync)
+            {
+                _cachedFeedUrl = url.Trim();
+                _cachedFeedETag = etag.Trim();
+                _cachedFeedJson = cachedJson;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Updater", "Could not restore persisted update feed cache", ex.Message);
+        }
+    }
+
+    public static (string Url, string ETag) GetPersistedFeedCacheState()
+    {
+        lock (ETagSync)
+            return (_cachedFeedUrl ?? string.Empty, _cachedFeedETag ?? string.Empty);
+    }
+
+    internal static void SavePersistedFeedCache(string url, string etag, string json, string? customCachePath = null)
+    {
+        string cachePath = customCachePath ?? FeedCacheFilePath;
+        string tmp = cachePath + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            string? dir = Path.GetDirectoryName(cachePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(tmp, json, Encoding.UTF8);
+            File.Move(tmp, cachePath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Updater", "Could not persist update feed cache", ex.Message);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp cleanup */ } }
+        }
+    }
+
+    /// <summary>Formats an installer byte size cleanly (B / KB / MB / GB) matching Windows File Explorer binary units.</summary>
+    public static string FormatFileSize(long bytes)
+    {
+        if (bytes <= 0) return string.Empty;
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024L * 1024)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / 1024.0:0.0} KB");
+        if (bytes < 1024L * 1024 * 1024)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0):0.0} MB");
+        return string.Create(CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0 * 1024.0):0.00} GB");
+    }
 
     private static HttpClient CreateHttpClient()
     {
@@ -88,7 +154,7 @@ public static class AppUpdaterService
                     return clean;
             }
             Version? v = asm.GetName().Version;
-            if (v is null) return "2.1.0";
+            if (v is null) return "2.2.0";
             return v.Build >= 0 ? $"{v.Major}.{v.Minor}.{v.Build}" : $"{v.Major}.{v.Minor}.0";
         }
     }
@@ -326,6 +392,7 @@ public static class AppUpdaterService
                             _cachedFeedETag = etag;
                             _cachedFeedJson = json;
                         }
+                        SavePersistedFeedCache(reqUrl, etag, json);
                     }
                 }
             }
@@ -417,30 +484,58 @@ public static class AppUpdaterService
 
         string? dlUrl = GetString(el, "downloadUrl") ?? GetString(el, "download_url") ?? GetString(el, "installerUrl");
         string? sha256 = NormalizeSha256(GetString(el, "sha256") ?? GetString(el, "digest"));
-        long size = GetLong(el, "fileSizeBytes") ?? GetLong(el, "size") ?? 0;
+        long size = Math.Max(0, GetLong(el, "fileSizeBytes") ?? GetLong(el, "size") ?? 0);
+        string? assetName = GetString(el, "assetName");
 
-        // GitHub Releases assets[] auto-selection: prefer x64 Setup .exe -> any .exe -> .msi -> .zip
-        if (string.IsNullOrWhiteSpace(dlUrl) && el.TryGetProperty("assets", out JsonElement assets) && assets.ValueKind == JsonValueKind.Array)
+        // GitHub Releases assets[] auto-selection: prefer win-x64 Setup .exe -> any x64 .exe -> .msi -> portable .zip
+        if (el.TryGetProperty("assets", out JsonElement assets) && assets.ValueKind == JsonValueKind.Array)
         {
-            string? topLevelSha256 = sha256;
-            long topLevelSize = size;
-            int bestScore = -1;
-            foreach (JsonElement a in assets.EnumerateArray())
+            if (string.IsNullOrWhiteSpace(dlUrl))
             {
-                string? name = GetString(a, "name");
-                string? url = GetString(a, "browser_download_url");
-                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
-
-                int score = ScoreAssetName(name);
-                if (score > bestScore)
+                string? topLevelSha256 = sha256;
+                long topLevelSize = size;
+                int bestScore = -1;
+                foreach (JsonElement a in assets.EnumerateArray())
                 {
-                    bestScore = score;
-                    dlUrl = url;
-                    size = GetLong(a, "size") ?? topLevelSize;
-                    string? assetDigest = NormalizeSha256(GetString(a, "digest"));
-                    sha256 = !string.IsNullOrWhiteSpace(assetDigest) ? assetDigest : topLevelSha256;
+                    string? name = GetString(a, "name");
+                    string? url = GetString(a, "browser_download_url");
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
+
+                    int score = ScoreAssetName(name);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        dlUrl = url;
+                        assetName = name;
+                        long? assetSize = GetLong(a, "size");
+                        size = assetSize is > 0 ? assetSize.Value : topLevelSize;
+                        string? assetDigest = NormalizeSha256(GetString(a, "digest"));
+                        sha256 = !string.IsNullOrWhiteSpace(assetDigest) ? assetDigest : topLevelSha256;
+                    }
                 }
             }
+            else if (size <= 0 || string.IsNullOrWhiteSpace(assetName))
+            {
+                foreach (JsonElement a in assets.EnumerateArray())
+                {
+                    string? url = GetString(a, "browser_download_url");
+                    if (!string.Equals(url, dlUrl, StringComparison.OrdinalIgnoreCase)) continue;
+                    assetName ??= GetString(a, "name");
+                    long? assetSize = GetLong(a, "size");
+                    if (size <= 0 && assetSize is > 0) size = assetSize.Value;
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(assetName) && !string.IsNullOrWhiteSpace(dlUrl))
+        {
+            try
+            {
+                string cand = Path.GetFileName(Uri.TryCreate(dlUrl, UriKind.Absolute, out Uri? u) ? u.LocalPath : dlUrl);
+                if (!string.IsNullOrWhiteSpace(cand)) assetName = cand;
+            }
+            catch (Exception) { /* Non-fatal URL filename hint */ }
         }
 
         if (string.IsNullOrWhiteSpace(sha256) && !string.IsNullOrWhiteSpace(changelog))
@@ -450,16 +545,24 @@ public static class AppUpdaterService
                 sha256 = mSha.Groups[1].Value.ToLowerInvariant();
         }
 
-        list.Add(new AppReleaseInfo(ver, title, changelog.Trim(), pub, pre, dlUrl, sha256, pageUrl, size));
+        list.Add(new AppReleaseInfo(ver, title, changelog.Trim(), pub, pre, dlUrl, sha256, pageUrl, size, assetName));
     }
 
     private static int ScoreAssetName(string name)
     {
         string n = name.ToLowerInvariant();
+        if (n.EndsWith(".sha256") || n.EndsWith(".sig") || n.EndsWith(".cer") || n.EndsWith(".txt") || n.EndsWith(".pdb"))
+            return -1;
+        if (n.Contains("arm64") || n.Contains("x86") || n.Contains("win32") || n.Contains("linux") || n.Contains("macos"))
+            return -1;
         if (n.EndsWith(".exe"))
-            return (n.Contains("setup") ? 100 : 80) + (n.Contains("x64") ? 15 : 0);
-        if (n.EndsWith(".msi")) return 70;
-        if (n.EndsWith(".zip") && (n.Contains("win") || n.Contains("x64") || n.Contains("korakagaz"))) return 50;
+            return (n.Contains("setup") || n.Contains("installer") ? 100 : 80)
+                 + (n.Contains("x64") || n.Contains("win-x64") ? 20 : 0)
+                 + (n.Contains("korakagaz") ? 5 : 0);
+        if (n.EndsWith(".msi"))
+            return 70 + (n.Contains("x64") ? 15 : 0);
+        if (n.EndsWith(".zip") && (n.Contains("portable") || n.Contains("win-x64") || n.Contains("x64")))
+            return 50 + (n.Contains("portable") ? 10 : 0);
         return -1;
     }
 
@@ -551,7 +654,10 @@ public static class AppUpdaterService
                     throw new InvalidOperationException("Refused insecure redirect during update download (HTTPS required).");
                 }
                 resp.EnsureSuccessStatusCode();
-                long? total = resp.Content.Headers.ContentLength ?? (release.FileSizeBytes > 0 ? release.FileSizeBytes : null);
+                long? contentLen = resp.Content.Headers.ContentLength;
+                long? total = (contentLen is long cl && cl > 0)
+                    ? cl
+                    : (release.FileSizeBytes > 0 ? release.FileSizeBytes : null);
                 using Stream src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 using FileStream dst = File.Create(tempPath);
                 await CopyWithProgressAsync(src, dst, total, progress, ct).ConfigureAwait(false);
@@ -902,9 +1008,11 @@ public sealed class AppUpdateDialog : FluentWindow
         if (res.IsUpdateAvailable && res.LatestRelease is AppReleaseInfo latest)
         {
             _headlineText.Text = $"Update Available: v{latest.Version}  (Installed: v{res.CurrentVersion})";
-            string sizeTxt = latest.FileSizeBytes > 0 ? $"  •  {latest.FileSizeBytes / (1024.0 * 1024.0):0.1} MB" : "";
+            string formattedSize = AppUpdaterService.FormatFileSize(latest.FileSizeBytes);
+            string assetTxt = !string.IsNullOrWhiteSpace(latest.AssetName) ? $"  •  {latest.AssetName}" : "";
+            string sizeTxt = !string.IsNullOrEmpty(formattedSize) ? $"  •  {formattedSize}" : "";
             string dateTxt = latest.PublishedAt is DateTimeOffset d ? $"  •  {WindowsDateTime.FormatDate(d.LocalDateTime)}" : "";
-            _subStatusText.Text = $"{latest.Title}{dateTxt}{sizeTxt}";
+            _subStatusText.Text = $"{latest.Title}{dateTxt}{sizeTxt}{assetTxt}";
             _channelBadgeText.Text = latest.IsPreRelease ? "PRE-RELEASE UPDATE" : "NEW UPDATE";
             _changelogBox.Text = AppUpdaterService.BuildCombinedChangelog(res.NewerReleases.Count > 0 ? res.NewerReleases : [latest]);
             _primaryBtn.Content = string.IsNullOrWhiteSpace(latest.DownloadUrl) ? "Open Release Page" : "Download & Install Now";
@@ -961,18 +1069,18 @@ public sealed class AppUpdateDialog : FluentWindow
             var prog = new Progress<(long Received, long? Total)>(p =>
             {
                 if (_isClosed) return;
-                double recMb = p.Received / (1024.0 * 1024.0);
+                string recFmt = AppUpdaterService.FormatFileSize(Math.Max(1, p.Received));
                 if (p.Total is long tot && tot > 0)
                 {
                     double pct = Math.Clamp(p.Received * 100.0 / tot, 0, 100);
                     _progressBar.IsIndeterminate = false;
                     _progressBar.Value = pct;
-                    _progressLabel.Text = $"Downloading v{release.Version}: {recMb:0.1} / {tot / (1024.0 * 1024.0):0.1} MB ({pct:0}%)";
+                    _progressLabel.Text = $"Downloading v{release.Version}: {recFmt} / {AppUpdaterService.FormatFileSize(tot)} ({pct:0}%)";
                 }
                 else
                 {
                     _progressBar.IsIndeterminate = true;
-                    _progressLabel.Text = $"Downloading v{release.Version}: {recMb:0.1} MB...";
+                    _progressLabel.Text = $"Downloading v{release.Version}: {recFmt}...";
                 }
             });
 

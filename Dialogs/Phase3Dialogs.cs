@@ -85,14 +85,15 @@ public sealed class RedactPiiDialog : FluentWindow
     public RedactPiiDialog(PdfEngine engine, RedactPiiSessionState? initialSession = null)
     {
         _engine = engine;
-        Grid body = DialogChrome.CreateShell(this, "Permanent PII & Keyword Redaction", 880, 610, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, "Permanent PII & Keyword Redaction", 900, 650, resizable: true);
         Closed += (_, _) => { _isClosed = true; _scanCts.Cancel(); _scanCts.Dispose(); };
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
+        // Card 1: Detection Rules, Profiles & OCR Language
+        var rulesStack = new StackPanel();
         var checksWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         _chkPan = MakeCheck("PAN", true);
         _chkAadhaar = MakeCheck("Aadhaar (Verhoeff)", true);
@@ -108,11 +109,9 @@ public sealed class RedactPiiDialog : FluentWindow
         _chkAutoOcr = MakeCheck("Auto-OCR scanned pages", true);
         foreach (CheckBox cb in new[] { _chkPan, _chkAadhaar, _chkGstin, _chkTan, _chkDin, _chkMobile, _chkEmail, _chkIfsc, _chkBank, _chkNames, _chkQr, _chkAutoOcr })
             checksWrap.Children.Add(cb);
-        Grid.SetRow(checksWrap, 0);
-        body.Children.Add(checksWrap);
+        rulesStack.Children.Add(checksWrap);
 
-        var kwPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
-        _keywordsBox = new TextBox();
+        _keywordsBox = new TextBox { Margin = new Thickness(0, 0, 0, 6) };
         var profRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
         var profLbl = new TextBlock { Text = "Saved Profile:", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.8, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) };
         DockPanel.SetDock(profLbl, Dock.Left);
@@ -171,16 +170,14 @@ public sealed class RedactPiiDialog : FluentWindow
                 catch (Exception ex) { MessageBox.Show(this, ex.Message, "Delete Profile", MessageBoxButton.OK, MessageBoxImage.Warning); }
             }
         };
-        kwPanel.Children.Add(profRow);
-        kwPanel.Children.Add(DialogChrome.SectionLabel("Custom words / client names to redact (comma-separated, optional):"));
-        kwPanel.Children.Add(_keywordsBox);
-        Grid.SetRow(kwPanel, 1);
-        body.Children.Add(kwPanel);
+        rulesStack.Children.Add(profRow);
+        rulesStack.Children.Add(DialogChrome.SectionLabel("Custom words / client names to redact (comma-separated, optional):"));
+        rulesStack.Children.Add(_keywordsBox);
 
-        var ocrLangRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-        ocrLangRow.Children.Add(new TextBlock { Text = "OCR Language (Scans):", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) });
+        var ocrLangRow = new StackPanel { Orientation = Orientation.Horizontal };
+        ocrLangRow.Children.Add(new TextBlock { Text = "OCR Language (Scans):", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.8, Opacity = 0.80, Margin = new Thickness(0, 0, 8, 0) });
         _ocrLangChoices = PdfOcrService.GetAllAvailableMultilingualPacks();
-        _ocrLangCombo = new ComboBox { Width = 310, FontSize = 12 };
+        _ocrLangCombo = new ComboBox { Width = 310, FontSize = 11.8 };
         string wantLang = initialSession?.OcrLanguageTag ?? PdfOcrService.DefaultLanguageTag;
         int selLangIdx = 0;
         for (int li = 0; li < _ocrLangChoices.Count; li++)
@@ -196,7 +193,11 @@ public sealed class RedactPiiDialog : FluentWindow
                 PdfOcrService.DefaultLanguageTag = _ocrLangChoices[_ocrLangCombo.SelectedIndex].Tag;
         };
         ocrLangRow.Children.Add(_ocrLangCombo);
-        kwPanel.Children.Add(ocrLangRow);
+        rulesStack.Children.Add(ocrLangRow);
+
+        Border rulesCard = DialogChrome.SectionCard("1. PII Detection Rules & Saved Profile", null, rulesStack, padding: new Thickness(12, 9, 12, 10));
+        Grid.SetRow(rulesCard, 0);
+        body.Children.Add(rulesCard);
 
         var scanRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
         _scanBtn = new Button { Content = "Scan PDF for Matches", Padding = new Thickness(14, 6, 14, 6), FontWeight = FontWeights.SemiBold };
@@ -223,17 +224,18 @@ public sealed class RedactPiiDialog : FluentWindow
         scanRow.Children.Add(_scanBtn);
         scanRow.Children.Add(toggleAllBtn);
         scanRow.Children.Add(_summaryText);
-        Grid.SetRow(scanRow, 2);
+        Grid.SetRow(scanRow, 1);
         body.Children.Add(scanRow);
 
-        var contentSplit = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        var contentSplit = new Grid { Margin = new Thickness(0, 0, 0, 2) };
         contentSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.18, GridUnitType.Star), MinWidth = 310 });
         contentSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
         contentSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.82, GridUnitType.Star), MinWidth = 240 });
 
         _matchesList = new ListBox
         {
-            ItemsSource = _candidates
+            ItemsSource = _candidates,
+            Tag = "Click 'Scan PDF for Matches' above to detect PAN, Aadhaar, DIN, GSTIN & client names"
         };
         _matchesList.ItemTemplate = BuildCandidateTemplate();
         _matchesList.SelectionChanged += (_, _) => RefreshPiiPagePreview(_matchesList.SelectedItem as PiiCandidate);
@@ -245,17 +247,17 @@ public sealed class RedactPiiDialog : FluentWindow
         {
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(8)
+            Padding = new Thickness(10, 8, 10, 8)
         };
-        previewCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        previewCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        previewCard.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
+        previewCard.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         var prevDock = new DockPanel();
         _previewCaption = new TextBlock
         {
             Text = "Live Match Preview — click any match to inspect on page",
-            FontSize = 11.2,
+            FontSize = 11.4,
             FontWeight = FontWeights.SemiBold,
-            Opacity = 0.80,
+            Opacity = 0.84,
             Margin = new Thickness(0, 0, 0, 6),
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -282,7 +284,7 @@ public sealed class RedactPiiDialog : FluentWindow
         Grid.SetColumn(previewCard, 2);
         contentSplit.Children.Add(previewCard);
 
-        Grid.SetRow(contentSplit, 3);
+        Grid.SetRow(contentSplit, 2);
         body.Children.Add(contentSplit);
         Loaded += (_, _) =>
         {
@@ -290,33 +292,25 @@ public sealed class RedactPiiDialog : FluentWindow
             RefreshPiiPagePreview(null);
         };
 
-        var footerDock = new DockPanel { LastChildFill = false };
         _auditText = new TextBlock
         {
             Text = "Audit: Ready",
             FontSize = 11.5,
-            Opacity = 0.78,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxWidth = 220
+            MaxWidth = 260
         };
-        DockPanel.SetDock(_auditText, Dock.Left);
+        _auditText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
 
-        var footerBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
-        _burnBtn = new Button { Content = "Burn Directly", IsEnabled = false, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(12, 6, 12, 6) };
+        _burnBtn = new Button { Content = "Burn Directly", IsEnabled = false, Padding = new Thickness(12, 6, 12, 6) };
         _burnBtn.Click += (_, _) => ConfirmBurn(stageOnPage: false);
         _stageBtn = new Button { Content = "Stage on Page (Live Preview)", IsDefault = true, IsEnabled = false, Padding = new Thickness(14, 6, 14, 6), FontWeight = FontWeights.SemiBold };
         _stageBtn.Click += (_, _) => ConfirmBurn(stageOnPage: true);
-        footerBtns.Children.Add(cancelBtn);
-        footerBtns.Children.Add(_burnBtn);
-        footerBtns.Children.Add(_stageBtn);
-        DockPanel.SetDock(footerBtns, Dock.Right);
 
-        footerDock.Children.Add(_auditText);
-        footerDock.Children.Add(footerBtns);
-        Grid.SetRow(footerDock, 4);
-        body.Children.Add(footerDock);
+        Border actionBar = DialogChrome.CreateActionBar([_auditText], [cancelBtn, _burnBtn, _stageBtn]);
+        Grid.SetRow(actionBar, 3);
+        body.Children.Add(actionBar);
 
         if (initialSession is not null &&
             string.Equals(initialSession.DocumentHash, _engine.ContentHash, StringComparison.Ordinal))
@@ -388,11 +382,66 @@ public sealed class RedactPiiDialog : FluentWindow
 
     private static DataTemplate BuildCandidateTemplate()
     {
-        var factory = new FrameworkElementFactory(typeof(CheckBox));
-        factory.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.Selected)));
-        factory.SetBinding(CheckBox.ContentProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.DisplayLine)));
-        factory.SetValue(CheckBox.MarginProperty, new Thickness(2, 3, 2, 3));
-        return new DataTemplate { VisualTree = factory };
+        var grid = new FrameworkElementFactory(typeof(Grid));
+        grid.SetBinding(FrameworkElement.ToolTipProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.DisplayLine)));
+
+        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c0.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var c2 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c2.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+        var c3 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c3.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        grid.AppendChild(c0);
+        grid.AppendChild(c1);
+        grid.AppendChild(c2);
+        grid.AppendChild(c3);
+
+        var chk = new FrameworkElementFactory(typeof(CheckBox));
+        chk.SetBinding(CheckBox.IsCheckedProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.Selected)));
+        chk.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        chk.SetValue(FrameworkElement.MarginProperty, new Thickness(2, 0, 8, 0));
+        chk.SetValue(Grid.ColumnProperty, 0);
+        grid.AppendChild(chk);
+
+        var catPill = new FrameworkElementFactory(typeof(Border));
+        catPill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        catPill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        catPill.SetValue(Border.PaddingProperty, new Thickness(6, 1.5, 6, 1.5));
+        catPill.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+        catPill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        catPill.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        catPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        catPill.SetValue(Grid.ColumnProperty, 1);
+
+        var catTxt = new FrameworkElementFactory(typeof(TextBlock));
+        catTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.Category)));
+        catTxt.SetValue(TextBlock.FontSizeProperty, 10.6);
+        catTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        catTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
+        catPill.AppendChild(catTxt);
+        grid.AppendChild(catPill);
+
+        var valTxt = new FrameworkElementFactory(typeof(TextBlock));
+        valTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.MatchedText)));
+        valTxt.SetValue(TextBlock.FontSizeProperty, 12.2);
+        valTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        valTxt.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        valTxt.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+        valTxt.SetValue(Grid.ColumnProperty, 2);
+        grid.AppendChild(valTxt);
+
+        var pgTxt = new FrameworkElementFactory(typeof(TextBlock));
+        pgTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(PiiCandidate.PageBadge)));
+        pgTxt.SetValue(TextBlock.FontSizeProperty, 11.0);
+        pgTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.Medium);
+        pgTxt.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        pgTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        pgTxt.SetValue(Grid.ColumnProperty, 3);
+        grid.AppendChild(pgTxt);
+
+        return new DataTemplate { VisualTree = grid };
     }
 
     internal async Task RunScanAsync()
@@ -664,7 +713,7 @@ public sealed class SignPdfDialog : FluentWindow
     public SignatureOptions? ResultOptions { get; private set; }
     public bool PlaceOnPageRequested { get; private set; }
 
-    public SignPdfDialog(PdfEngine engine, int currentPage, SignatureOptions? initialOptions = null)
+    public SignPdfDialog(PdfEngine engine, int currentPage, SignatureOptions? initialOptions = null, UnsignedSigFieldInfo? preselectedUnsignedField = null)
     {
         _engine = engine;
         _retainedInitialCert = initialOptions?.Certificate;
@@ -672,24 +721,50 @@ public sealed class SignPdfDialog : FluentWindow
         _retainedPageIndex = initialOptions is not null ? Math.Clamp(initialOptions.PageIndex, 0, Math.Max(0, engine.PageCount - 1)) : -1;
         Closed += (_, _) => DisposeUnselectedCertificates(DialogResult == true ? ResultOptions?.Certificate : null);
         _totalPages = engine.PageCount;
-        _currentPage = Math.Clamp(initialOptions is not null ? initialOptions.PageIndex + 1 : currentPage, 1, Math.Max(1, _totalPages));
+        int preferredPage = preselectedUnsignedField is not null
+            ? preselectedUnsignedField.PageIndex + 1
+            : (initialOptions is not null ? initialOptions.PageIndex + 1 : currentPage);
+        _currentPage = Math.Clamp(preferredPage, 1, Math.Max(1, _totalPages));
         _storeCerts = PdfSignatureService.ListWindowsSigningCertificates();
         _unsignedFields = PdfSignatureService.ListUnsignedSignatureFields(engine.RawBytes, engine.OpenedPassword);
 
-        Grid body = DialogChrome.CreateShell(this, "Sign PDF — Digital Signature Studio (DSC)", 820, 580, resizable: true);
-        MinWidth = 680;
-        MinHeight = 500;
+        Grid body = DialogChrome.CreateShell(this, "Sign PDF — Digital Signature Studio (DSC)", 860, 620, resizable: true);
+        MinWidth = 700;
+        MinHeight = 520;
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var mainCols = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.06, GridUnitType.Star), MinWidth = 320 });
-        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.94, GridUnitType.Star), MinWidth = 295 });
+        var mainCols = new Grid { Margin = new Thickness(0, 0, 0, 2) };
+        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.08, GridUnitType.Star), MinWidth = 340 });
+        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+        mainCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.92, GridUnitType.Star), MinWidth = 300 });
 
         // ==================== LEFT COLUMN: Certificate, Optional Reason & Placement ====================
         var leftScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         var leftStack = new StackPanel { Margin = new Thickness(0, 0, 4, 0) };
+
+        if (preselectedUnsignedField is not null)
+        {
+            string slotDesc = string.Equals(preselectedUnsignedField.DisplayLabel, preselectedUnsignedField.FieldName, StringComparison.OrdinalIgnoreCase)
+                ? preselectedUnsignedField.FieldName
+                : $"{preselectedUnsignedField.DisplayLabel} ({preselectedUnsignedField.FieldName})";
+            leftStack.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(9, 6, 9, 6),
+                Margin = new Thickness(0, 0, 0, 8),
+                Background = new SolidColorBrush(Color.FromArgb(30, 220, 38, 56)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(220, 38, 56)),
+                BorderThickness = new Thickness(1),
+                Child = new TextBlock
+                {
+                    Text = $"Signing embedded DSC slot: {slotDesc} — Page {preselectedUnsignedField.PageIndex + 1}. Choose the matching certificate below and click 'Sign & Save PDF...'.",
+                    FontSize = 11.4,
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap
+                }
+            });
+        }
 
         if (engine.SignatureCount > 0 && PdfSignatureService.HasStrictNoChangesLock(engine.RawBytes))
         {
@@ -730,16 +805,17 @@ public sealed class SignPdfDialog : FluentWindow
             });
         }
 
-        leftStack.Children.Add(DialogChrome.SectionLabel("1. Signing Certificate (USB Token / PFX)"));
+        // Card 1: Signing Certificate
+        var certCardBody = new StackPanel();
         var srcRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        _rbStore = new RadioButton { Content = $"USB Token / Store ({_storeCerts.Count})", IsChecked = _storeCerts.Count > 0, Margin = new Thickness(0, 0, 14, 2), FontSize = 12.2 };
-        _rbPfx = new RadioButton { Content = "PFX / P12 File", IsChecked = _storeCerts.Count == 0, Margin = new Thickness(0, 0, 4, 2), FontSize = 12.2 };
+        _rbStore = new RadioButton { Content = $"USB Token / Store ({_storeCerts.Count})", IsChecked = _storeCerts.Count > 0, Margin = new Thickness(0, 0, 14, 2), FontSize = 12.0 };
+        _rbPfx = new RadioButton { Content = "PFX / P12 File", IsChecked = _storeCerts.Count == 0, Margin = new Thickness(0, 0, 4, 2), FontSize = 12.0 };
         srcRow.Children.Add(_rbStore);
         srcRow.Children.Add(_rbPfx);
-        leftStack.Children.Add(srcRow);
+        certCardBody.Children.Add(srcRow);
 
         // Windows Store / USB Token panel — Grid prevents long cert names from pushing the column wider
-        _storePanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+        _storePanel = new StackPanel();
         var storeRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
         storeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         storeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
@@ -770,8 +846,8 @@ public sealed class SignPdfDialog : FluentWindow
             BorderThickness = new Thickness(1),
             Padding = new Thickness(9, 6, 9, 6)
         };
-        certCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        certCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        certCard.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        certCard.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         var certCardDock = new DockPanel();
         _inspectCertBtn = new Button
         {
@@ -789,10 +865,10 @@ public sealed class SignPdfDialog : FluentWindow
         certCardDock.Children.Add(_certInfoText);
         certCard.Child = certCardDock;
         _storePanel.Children.Add(certCard);
-        leftStack.Children.Add(_storePanel);
+        certCardBody.Children.Add(_storePanel);
 
         // PFX / P12 panel
-        _pfxPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+        _pfxPanel = new StackPanel();
         var pfxRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
         _pfxPathBox = new TextBox { FontSize = 12 };
         _pfxPathBox.TextChanged += (_, _) => { DisposeLoadedPfx(); UpdateCertInfoAndPreview(); };
@@ -821,10 +897,11 @@ public sealed class SignPdfDialog : FluentWindow
         pfxPwdRow.Children.Add(pwdLbl);
         pfxPwdRow.Children.Add(_pfxPwdBox);
         _pfxPanel.Children.Add(pfxPwdRow);
-        leftStack.Children.Add(_pfxPanel);
+        certCardBody.Children.Add(_pfxPanel);
+        leftStack.Children.Add(DialogChrome.SectionCard("1. Signing Certificate (USB Token / PFX)", null, certCardBody, padding: new Thickness(12, 9, 12, 10)));
 
-        // Section 2: Signing Reason (Optional) & Location with highlighted active chip + Custom chip
-        leftStack.Children.Add(DialogChrome.SectionLabel("2. Signing Reason (Optional) & Location"));
+        // Card 2: Signing Reason (Optional) & Location
+        var reasonCardBody = new StackPanel();
         _reasonBox = new TextBox { Text = string.Empty, FontSize = 12 };
 
         var chipRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -863,9 +940,9 @@ public sealed class SignPdfDialog : FluentWindow
             _reasonChips.Add((chip, presetVal, customFlag));
             chipRow.Children.Add(chip);
         }
-        leftStack.Children.Add(chipRow);
+        reasonCardBody.Children.Add(chipRow);
 
-        var rlGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        var rlGrid = new Grid();
         rlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
         rlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         rlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
@@ -895,12 +972,13 @@ public sealed class SignPdfDialog : FluentWindow
 
         rlGrid.Children.Add(rStack);
         rlGrid.Children.Add(lStack);
-        leftStack.Children.Add(rlGrid);
+        reasonCardBody.Children.Add(rlGrid);
+        leftStack.Children.Add(DialogChrome.SectionCard("2. Signing Reason & Location", null, reasonCardBody, padding: new Thickness(12, 9, 12, 10)));
 
-        // Section 3: Placement & Target Page with highlighted active page chip
-        leftStack.Children.Add(DialogChrome.SectionLabel("3. Placement & Target Page"));
-        _chkVisible = new CheckBox { Content = "Place visible signature stamp on page", IsChecked = true, FontSize = 12.2, Margin = new Thickness(0, 0, 0, 6) };
-        leftStack.Children.Add(_chkVisible);
+        // Card 3: Placement & Target Page
+        var placeCardBody = new StackPanel();
+        _chkVisible = new CheckBox { Content = "Place visible signature stamp on page", IsChecked = true, FontSize = 12.0, Margin = new Thickness(0, 0, 0, 6) };
+        placeCardBody.Children.Add(_chkVisible);
 
         _placementGroup = new StackPanel();
         _pageBox = new TextBox { Text = _currentPage.ToString(), Width = 50, FontSize = 12, Margin = new Thickness(0, 0, 6, 0) };
@@ -940,8 +1018,17 @@ public sealed class SignPdfDialog : FluentWindow
             _emptySigFieldCombo = new ComboBox { FontSize = 11.8 };
             _emptySigFieldCombo.Items.Add("Create New Signature Box");
             foreach (UnsignedSigFieldInfo uf in _unsignedFields)
-                _emptySigFieldCombo.Items.Add($"{uf.FieldName} (Page {uf.PageIndex + 1})");
-            _emptySigFieldCombo.SelectedIndex = 1;
+            {
+                string label = string.Equals(uf.DisplayLabel, uf.FieldName, StringComparison.OrdinalIgnoreCase)
+                    ? $"{uf.FieldName} (Page {uf.PageIndex + 1})"
+                    : $"{uf.DisplayLabel} [{uf.FieldName}] (Page {uf.PageIndex + 1})";
+                _emptySigFieldCombo.Items.Add(label);
+            }
+            int preIdx = preselectedUnsignedField is not null
+                ? _unsignedFields.FindIndex(f => f.PageIndex == preselectedUnsignedField.PageIndex &&
+                    string.Equals(f.FieldName, preselectedUnsignedField.FieldName, StringComparison.OrdinalIgnoreCase))
+                : 0;
+            _emptySigFieldCombo.SelectedIndex = preIdx >= 0 ? preIdx + 1 : 1;
             _emptySigFieldCombo.SelectionChanged += (_, _) =>
             {
                 if (_emptySigFieldCombo.SelectedIndex > 0 && _emptySigFieldCombo.SelectedIndex <= _unsignedFields.Count)
@@ -950,63 +1037,69 @@ public sealed class SignPdfDialog : FluentWindow
                     _pageBox.Text = (sel.PageIndex + 1).ToString();
                     UpdatePageChipHighlights();
                 }
+                SyncVisibleState();
             };
-            _pageBox.Text = (_unsignedFields[0].PageIndex + 1).ToString();
+            int initSlotIdx = Math.Clamp(_emptySigFieldCombo.SelectedIndex - 1, 0, _unsignedFields.Count - 1);
+            _pageBox.Text = (_unsignedFields[initSlotIdx].PageIndex + 1).ToString();
             ufRow.Children.Add(ufLbl);
             ufRow.Children.Add(_emptySigFieldCombo);
             _placementGroup.Children.Add(ufRow);
         }
-        leftStack.Children.Add(_placementGroup);
+        placeCardBody.Children.Add(_placementGroup);
+        leftStack.Children.Add(DialogChrome.SectionCard("3. Placement & Target Page", null, placeCardBody, padding: new Thickness(12, 9, 12, 10), margin: new Thickness(0)));
 
         leftScroll.Content = leftStack;
         Grid.SetColumn(leftScroll, 0);
         mainCols.Children.Add(leftScroll);
 
-        // ==================== RIGHT COLUMN: Standard Stamp Preview & Options ====================
+        // ==================== RIGHT COLUMN: Standard Stamp Preview & Security Cards ====================
         var rightScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         var rightStack = new StackPanel { Margin = new Thickness(0, 0, 2, 0) };
-        rightStack.Children.Add(DialogChrome.SectionLabel("4. Signature Appearance Preview"));
 
+        var prevBody = new StackPanel();
         var paperStage = new Border
         {
             Background = Brushes.White,
             BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(14, 22, 14, 22),
-            MinHeight = 148,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 20, 14, 20),
+            MinHeight = 142,
             Margin = new Thickness(0, 0, 0, 8)
         };
         _previewHost = new Border { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         paperStage.Child = _previewHost;
-        rightStack.Children.Add(paperStage);
+        prevBody.Children.Add(paperStage);
 
-        rightStack.Children.Add(new TextBlock
+        var isoHint = new TextBlock
         {
-            Text = "Clean, ISO 32000-2 standard vector signature — displays consistently across all standard PDF viewers & print.",
-            FontSize = 11.2,
-            Opacity = 0.72,
+            Text = "ISO 32000-2 standard vector signature — displays consistently across Acrobat, Edge & print.",
+            FontSize = 11.1,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(2, 0, 2, 12)
-        });
+            Margin = new Thickness(2, 0, 2, 8)
+        };
+        isoHint.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        prevBody.Children.Add(isoHint);
 
-        var togglesWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
-        _chkShowDate = new CheckBox { Content = "Show Date & Time", IsChecked = true, FontSize = 11.8, Margin = new Thickness(0, 0, 14, 4) };
-        _chkShowIssuer = new CheckBox { Content = "Show Issuer", IsChecked = true, FontSize = 11.8, Margin = new Thickness(0, 0, 8, 4), ToolTip = "Include the certificate issuer name on the visible signature stamp" };
+        var togglesWrap = new WrapPanel();
+        _chkShowDate = new CheckBox { Content = "Show Date & Time", IsChecked = true, FontSize = 11.8, Margin = new Thickness(0, 0, 14, 2) };
+        _chkShowIssuer = new CheckBox { Content = "Show Issuer", IsChecked = true, FontSize = 11.8, Margin = new Thickness(0, 0, 8, 2), ToolTip = "Include the certificate issuer name on the visible signature stamp" };
         _chkShowDate.Click += (_, _) => RefreshStampPreview();
         _chkShowIssuer.Click += (_, _) => RefreshStampPreview();
         togglesWrap.Children.Add(_chkShowDate);
         togglesWrap.Children.Add(_chkShowIssuer);
-        rightStack.Children.Add(togglesWrap);
+        prevBody.Children.Add(togglesWrap);
+        rightStack.Children.Add(DialogChrome.SectionCard("4. Signature Appearance Preview", null, prevBody, padding: new Thickness(12, 9, 12, 10)));
 
+        var secBody = new StackPanel();
         _chkLockAfterSigning = new CheckBox
         {
             Content = new TextBlock { Text = "Lock document after signing (no further edits or co-signatures)", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 },
             IsChecked = false,
-            Margin = new Thickness(0, 4, 0, 2),
+            Margin = new Thickness(0, 0, 0, 6),
             ToolTip = "Embeds an ISO 32000-2 DocMDP / FieldMDP lock. Leave unchecked if another person needs to co-sign later."
         };
-        rightStack.Children.Add(_chkLockAfterSigning);
+        secBody.Children.Add(_chkLockAfterSigning);
 
         bool allowOnlineLtv = !PdfSignatureService.StrictOfflineRevocation;
         _chkLtvTimestamp = new CheckBox
@@ -1014,12 +1107,12 @@ public sealed class SignPdfDialog : FluentWindow
             Content = new TextBlock { Text = "Add RFC 3161 timestamp & LTV validation (Long-Term Valid)", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 },
             IsChecked = allowOnlineLtv,
             IsEnabled = allowOnlineLtv,
-            Margin = new Thickness(0, 4, 0, 2),
             ToolTip = allowOnlineLtv
                 ? "Requests a signed RFC 3161 timestamp (sends only a 32-byte hash, never your PDF) and embeds revocation proofs (CRL/OCSP) into /DSS for long-term offline verification. Falls back cleanly if offline."
                 : "Disabled while Strict Offline Mode is enabled in Settings."
         };
-        rightStack.Children.Add(_chkLtvTimestamp);
+        secBody.Children.Add(_chkLtvTimestamp);
+        rightStack.Children.Add(DialogChrome.SectionCard("5. Document Lock & Long-Term Trust", null, secBody, padding: new Thickness(12, 9, 12, 10), margin: new Thickness(0)));
 
         rightScroll.Content = rightStack;
         Grid.SetColumn(rightScroll, 2);
@@ -1027,24 +1120,16 @@ public sealed class SignPdfDialog : FluentWindow
         Grid.SetRow(mainCols, 0);
         body.Children.Add(mainCols);
 
-        // ==================== FOOTER ====================
-        var footerDock = new DockPanel { LastChildFill = false };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 12, 0) };
-        DockPanel.SetDock(cancelBtn, Dock.Left);
-
-        var rightFooter = new StackPanel { Orientation = Orientation.Horizontal };
-        _placeBtn = new Button { Content = "Place & Resize on Page...", Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0), FontWeight = FontWeights.SemiBold };
+        // ==================== STICKY ACTION BAR ====================
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
+        _placeBtn = new Button { Content = "Place & Resize on Page...", Padding = new Thickness(14, 6, 14, 6), FontWeight = FontWeights.SemiBold };
         _placeBtn.Click += (_, _) => Confirm(placeOnPage: true);
         var signBtn = new Button { Content = "Sign & Save PDF...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         signBtn.Click += (_, _) => Confirm(placeOnPage: false);
-        rightFooter.Children.Add(_placeBtn);
-        rightFooter.Children.Add(signBtn);
-        DockPanel.SetDock(rightFooter, Dock.Right);
 
-        footerDock.Children.Add(cancelBtn);
-        footerDock.Children.Add(rightFooter);
-        Grid.SetRow(footerDock, 1);
-        body.Children.Add(footerDock);
+        Border actionBar = DialogChrome.CreateActionBar([cancelBtn], [_placeBtn, signBtn]);
+        Grid.SetRow(actionBar, 1);
+        body.Children.Add(actionBar);
 
         _rbStore.Checked += (_, _) => SyncSourcePanels();
         _rbPfx.Checked += (_, _) => SyncSourcePanels();
@@ -1150,8 +1235,10 @@ public sealed class SignPdfDialog : FluentWindow
     private void SyncVisibleState()
     {
         bool vis = _chkVisible.IsChecked == true;
+        bool targetingEmbeddedBox = _emptySigFieldCombo is not null && _emptySigFieldCombo.SelectedIndex > 0;
         _placementGroup.IsEnabled = vis;
-        _placeBtn.IsEnabled = vis;
+        _posCombo.IsEnabled = vis && !targetingEmbeddedBox;
+        _placeBtn.IsEnabled = vis && !targetingEmbeddedBox;
         _chkShowDate.IsEnabled = vis;
         _chkShowIssuer.IsEnabled = vis;
         RefreshStampPreview();
@@ -1553,20 +1640,25 @@ public sealed class VerifySignaturesDialog : FluentWindow
 
     public VerifySignaturesDialog(string fileName, List<SignatureVerificationResult> results, int highlightSignatureIndex = -1, bool allowViewRevision = false, byte[]? sourcePdfBytes = null, string? sourcePassword = null)
     {
-        Grid body = DialogChrome.CreateShell(this, $"Digital Signatures — {fileName}", 680, 510, resizable: true);
+        double initW = results.Count <= 1 ? 660 : 740;
+        double initH = results.Count == 0 ? 280 : (results.Count == 1 ? 430 : 580);
+        Grid body = DialogChrome.CreateShell(this, $"Digital Signatures — {fileName}", initW, initH, resizable: true);
+        MinWidth = 520;
+        MinHeight = 260;
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 12) };
-        var stack = new StackPanel();
+        var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Margin = new Thickness(0, 0, 0, 10) };
+        var stack = new StackPanel { Margin = new Thickness(0, 0, 4, 0) };
 
         if (results.Count == 0)
         {
             stack.Children.Add(new TextBlock
             {
                 Text = "No digital signatures were found in this PDF.",
-                Opacity = 0.75,
-                Margin = new Thickness(4, 24, 4, 0),
+                Opacity = 0.78,
+                FontSize = 13,
+                Margin = new Thickness(4, 36, 4, 0),
                 HorizontalAlignment = HorizontalAlignment.Center
             });
         }
@@ -1579,52 +1671,84 @@ public sealed class VerifySignaturesDialog : FluentWindow
                 Color badgeColor = r.Verdict == SignatureVerdict.Invalid ? Color.FromRgb(210, 50, 50)
                                  : r.Verdict == SignatureVerdict.Valid ? Color.FromRgb(28, 155, 78)
                                  : Color.FromRgb(218, 146, 20);
+                string verdictPillLabel = r.Verdict == SignatureVerdict.Valid ? "Valid Signature"
+                                        : r.Verdict == SignatureVerdict.Invalid ? "Invalid / Modified"
+                                        : "Identity Unverified";
 
                 var cardStack = new StackPanel();
+
+                // Header row: Signer Name + Verdict Pill
+                var hdrDock = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var pill = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(9, 2, 9, 2),
+                    Background = new SolidColorBrush(Color.FromArgb(36, badgeColor.R, badgeColor.G, badgeColor.B)),
+                    BorderBrush = new SolidColorBrush(badgeColor),
+                    BorderThickness = new Thickness(1),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = verdictPillLabel,
+                        Foreground = new SolidColorBrush(badgeColor),
+                        FontSize = 11.2,
+                        FontWeight = FontWeights.SemiBold
+                    }
+                };
+                DockPanel.SetDock(pill, Dock.Right);
+                hdrDock.Children.Add(pill);
+
                 string locTag = r.PageIndex >= 0 ? $"  •  Page {r.PageIndex + 1}" : "";
-                string selTag = isHighlighted ? "  (Selected on Page)" : "";
-                cardStack.Children.Add(new TextBlock
+                string selTag = isHighlighted ? "  (Selected)" : "";
+                hdrDock.Children.Add(new TextBlock
                 {
                     Text = $"Signature #{r.Index} — {r.SignerName}{locTag}{selTag}",
                     FontWeight = FontWeights.SemiBold,
-                    FontSize = 14
+                    FontSize = 14,
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center
                 });
+                cardStack.Children.Add(hdrDock);
+
                 cardStack.Children.Add(new TextBlock
                 {
                     Text = r.StatusSummary,
                     Foreground = new SolidColorBrush(badgeColor),
-                    FontWeight = FontWeights.SemiBold,
-                    Margin = new Thickness(0, 4, 0, 6),
+                    FontWeight = FontWeights.Medium,
+                    FontSize = 12.2,
+                    Margin = new Thickness(0, 0, 0, 8),
                     TextWrapping = TextWrapping.Wrap
                 });
-                cardStack.Children.Add(new TextBlock
+
+                // Clean key-value metadata grid
+                var metaGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+                metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
+                metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                void AddMetaRow(string label, string? val)
                 {
-                    Text = $"Signed: {r.SigningTime}  •  Issuer: {r.IssuerName}" +
-                           (string.IsNullOrWhiteSpace(r.Reason) ? "" : $"\nReason: {r.Reason}"),
-                    FontSize = 12,
-                    Opacity = 0.85,
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 0, 0, 6)
-                });
-                cardStack.Children.Add(new TextBox
-                {
-                    Text = r.Details,
-                    IsReadOnly = true,
-                    FontFamily = new FontFamily("Consolas"),
-                    FontSize = 11.5,
-                    TextWrapping = TextWrapping.Wrap,
-                    BorderThickness = new Thickness(0),
-                    Background = Brushes.Transparent,
-                    Margin = new Thickness(0, 0, 0, 8)
-                });
+                    if (string.IsNullOrWhiteSpace(val)) return;
+                    int rowIdx = metaGrid.RowDefinitions.Count;
+                    metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                    var k = new TextBlock { Text = label, FontSize = 11.8, Opacity = 0.68, Margin = new Thickness(0, 0, 8, 3) };
+                    var v = new TextBlock { Text = val, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 3) };
+                    Grid.SetRow(k, rowIdx); Grid.SetColumn(k, 0);
+                    Grid.SetRow(v, rowIdx); Grid.SetColumn(v, 1);
+                    metaGrid.Children.Add(k);
+                    metaGrid.Children.Add(v);
+                }
+                AddMetaRow("Signed On", r.SigningTime);
+                AddMetaRow("Issued By", r.IssuerName);
+                AddMetaRow("Reason", r.Reason);
+                cardStack.Children.Add(metaGrid);
 
                 var sigCopy = r;
-                var actionWrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+                var primaryWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
 
                 var propBtn = new Button
                 {
-                    Content = "Certificate Properties...",
-                    Padding = new Thickness(11, 4, 11, 4),
+                    Content = "View Certificate...",
+                    Padding = new Thickness(11, 5, 11, 5),
                     FontSize = 12,
                     FontWeight = FontWeights.SemiBold,
                     Margin = new Thickness(0, 0, 6, 4),
@@ -1644,56 +1768,14 @@ public sealed class VerifySignaturesDialog : FluentWindow
                         MessageBox.Show(this, $"Could not open certificate properties: {ex.Message}", "Certificate Properties", MessageBoxButton.OK, MessageBoxImage.Error);
                     }
                 };
-                actionWrap.Children.Add(propBtn);
-
-                var exportBtn = new Button
-                {
-                    Content = "Export Cert (.cer)...",
-                    Padding = new Thickness(10, 4, 10, 4),
-                    FontSize = 12,
-                    Margin = new Thickness(0, 0, 6, 4),
-                    IsEnabled = sigCopy.CertificateBytes is { Length: > 0 }
-                };
-                exportBtn.Click += (_, _) =>
-                {
-                    if (sigCopy.CertificateBytes is null) return;
-                    string safe = string.Concat(sigCopy.SignerName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
-                    var sfd = new SaveFileDialog { FileName = $"{safe}.cer", Filter = "X.509 Certificate (*.cer)|*.cer" };
-                    if (sfd.ShowDialog(this) == true)
-                    {
-                        try
-                        {
-                            PdfOperations.SaveAtomic(sfd.FileName, sigCopy.CertificateBytes);
-                            MessageBox.Show(this, $"Certificate exported to:\n{sfd.FileName}", "Export Certificate", MessageBoxButton.OK, MessageBoxImage.Information);
-                        }
-                        catch (Exception ex)
-                        {
-                            MessageBox.Show(this, $"Could not export certificate: {ex.Message}", "Export Certificate", MessageBoxButton.OK, MessageBoxImage.Error);
-                        }
-                    }
-                };
-                actionWrap.Children.Add(exportBtn);
-
-                var copyBtn = new Button
-                {
-                    Content = "Copy Details",
-                    Padding = new Thickness(10, 4, 10, 4),
-                    FontSize = 12,
-                    Margin = new Thickness(0, 0, 6, 4)
-                };
-                copyBtn.Click += (_, _) =>
-                {
-                    if (PdfViewControl.TrySetClipboardText($"Signature #{sigCopy.Index} — {sigCopy.SignerName}\n{sigCopy.StatusSummary}\nSigned: {sigCopy.SigningTime}\nIssuer: {sigCopy.IssuerName}\n{sigCopy.Details}"))
-                        copyBtn.Content = "Copied ✓";
-                };
-                actionWrap.Children.Add(copyBtn);
+                primaryWrap.Children.Add(propBtn);
 
                 if (sigCopy.Verdict == SignatureVerdict.Unknown && sigCopy.CertificateBytes is { Length: > 0 })
                 {
                     var trustBtn = new Button
                     {
                         Content = "Trust Certificate...",
-                        Padding = new Thickness(10, 4, 10, 4),
+                        Padding = new Thickness(11, 5, 11, 5),
                         FontSize = 12,
                         Margin = new Thickness(0, 0, 6, 4),
                         ToolTip = "Add this signer's certificate to your Windows Trusted Root Store so this signature verifies as Valid"
@@ -1711,7 +1793,7 @@ public sealed class VerifySignaturesDialog : FluentWindow
                             MessageBox.Show(this, $"Could not install certificate: {ex.Message}", "Trust Certificate", MessageBoxButton.OK, MessageBoxImage.Warning);
                         }
                     };
-                    actionWrap.Children.Add(trustBtn);
+                    primaryWrap.Children.Add(trustBtn);
                 }
 
                 if (allowViewRevision && !sigCopy.CoversFullDocument && sigCopy.SignedRevisionEndOffset > 32)
@@ -1719,9 +1801,8 @@ public sealed class VerifySignaturesDialog : FluentWindow
                     var revBtn = new Button
                     {
                         Content = "View Signed Revision",
-                        Padding = new Thickness(10, 4, 10, 4),
+                        Padding = new Thickness(11, 5, 11, 5),
                         FontSize = 12,
-                        FontWeight = FontWeights.SemiBold,
                         Margin = new Thickness(0, 0, 6, 4),
                         ToolTip = "Open the exact original PDF snapshot as it existed when this signer signed it"
                     };
@@ -1730,16 +1811,79 @@ public sealed class VerifySignaturesDialog : FluentWindow
                         RequestedRevisionView = sigCopy;
                         DialogResult = true;
                     };
-                    actionWrap.Children.Add(revBtn);
+                    primaryWrap.Children.Add(revBtn);
                 }
+
+                cardStack.Children.Add(primaryWrap);
+
+                // Collapsible Technical Details & Secondary Tools (keeps popup clean and properly proportioned)
+                var techStack = new StackPanel { Margin = new Thickness(0, 6, 0, 2) };
+                techStack.Children.Add(new TextBox
+                {
+                    Text = r.Details,
+                    IsReadOnly = true,
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 11.2,
+                    TextWrapping = TextWrapping.Wrap,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 6, 8, 6),
+                    MaxHeight = 150,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    Margin = new Thickness(0, 0, 0, 8)
+                });
+
+                var secondaryWrap = new WrapPanel();
+                var exportBtn = new Button
+                {
+                    Content = "Export Cert (.cer)...",
+                    Padding = new Thickness(10, 4, 10, 4),
+                    FontSize = 11.5,
+                    Margin = new Thickness(0, 0, 6, 4),
+                    IsEnabled = sigCopy.CertificateBytes is { Length: > 0 }
+                };
+                exportBtn.Click += (_, _) =>
+                {
+                    if (sigCopy.CertificateBytes is null) return;
+                    string safe = string.Concat(sigCopy.SignerName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+                    var sfd = new SaveFileDialog { FileName = $"{safe}.cer", Filter = "X.509 Certificate (*.cer)|*.cer" };
+                    DialogPathMemory.ApplySaveDirectory(sfd);
+                    if (sfd.ShowDialog(this) == true)
+                    {
+                        DialogPathMemory.RememberSavePath(sfd.FileName);
+                        try
+                        {
+                            PdfOperations.SaveAtomic(sfd.FileName, sigCopy.CertificateBytes);
+                            MessageBox.Show(this, $"Certificate exported to:\n{sfd.FileName}", "Export Certificate", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, $"Could not export certificate: {ex.Message}", "Export Certificate", MessageBoxButton.OK, MessageBoxImage.Error);
+                        }
+                    }
+                };
+                secondaryWrap.Children.Add(exportBtn);
+
+                var copyBtn = new Button
+                {
+                    Content = "Copy Summary",
+                    Padding = new Thickness(10, 4, 10, 4),
+                    FontSize = 11.5,
+                    Margin = new Thickness(0, 0, 6, 4)
+                };
+                copyBtn.Click += (_, _) =>
+                {
+                    if (PdfViewControl.TrySetClipboardText($"Signature #{sigCopy.Index} — {sigCopy.SignerName}\n{sigCopy.StatusSummary}\nSigned: {sigCopy.SigningTime}\nIssuer: {sigCopy.IssuerName}\n{sigCopy.Details}"))
+                        copyBtn.Content = "Copied ✓";
+                };
+                secondaryWrap.Children.Add(copyBtn);
 
                 if (sourcePdfBytes is { Length: > 64 } && !sigCopy.CoversFullDocument && sigCopy.SignedRevisionEndOffset > 32)
                 {
                     var forensicBtn = new Button
                     {
-                        Content = "Check Shadow Tamper",
+                        Content = "Audit Post-Sign Changes",
                         Padding = new Thickness(10, 4, 10, 4),
-                        FontSize = 12,
+                        FontSize = 11.5,
                         Margin = new Thickness(0, 0, 6, 4),
                         ToolTip = "Pixel-compare the original signed revision against the current PDF outside later signature stamps"
                     };
@@ -1750,28 +1894,37 @@ public sealed class VerifySignaturesDialog : FluentWindow
                             var laterSigs = results.Where(x => x.Index > sigCopy.Index).ToList();
                             RevisionForensicReport rep = PdfDiffService.InspectSignedRevisionForShadowTamper(
                                 sourcePdfBytes, sourcePassword, sigCopy.SignedRevisionEndOffset, laterSigs);
-                            MessageBox.Show(this, rep.Summary, $"Forensic Revision Audit — Sig #{sigCopy.Index}",
+                            MessageBox.Show(this, rep.Summary, $"Signature Revision Audit — Sig #{sigCopy.Index}",
                                 MessageBoxButton.OK, rep.ShadowTamperDetected ? MessageBoxImage.Error : MessageBoxImage.Information);
                         }
                         catch (Exception ex)
                         {
-                            MessageBox.Show(this, $"Forensic diff failed: {ex.Message}", "Forensic Revision Audit", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            MessageBox.Show(this, $"Revision audit failed: {ex.Message}", "Signature Revision Audit", MessageBoxButton.OK, MessageBoxImage.Warning);
                         }
                     };
-                    actionWrap.Children.Add(forensicBtn);
+                    secondaryWrap.Children.Add(forensicBtn);
                 }
+                techStack.Children.Add(secondaryWrap);
 
-                cardStack.Children.Add(actionWrap);
+                var techExpander = new Expander
+                {
+                    Header = "Technical Details & Certificate Tools",
+                    FontSize = 11.8,
+                    IsExpanded = false,
+                    Content = techStack
+                };
+                cardStack.Children.Add(techExpander);
 
                 var card = new Border
                 {
-                    Padding = new Thickness(14, 10, 14, 10),
+                    Padding = new Thickness(16, 12, 16, 12),
                     Margin = new Thickness(0, 0, 0, 10),
                     CornerRadius = new CornerRadius(8),
-                    BorderThickness = new Thickness(isHighlighted ? 2.4 : 1.2),
+                    BorderThickness = new Thickness(isHighlighted ? 2.2 : 1.2),
                     BorderBrush = new SolidColorBrush(badgeColor),
                     Child = cardStack
                 };
+                card.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
                 stack.Children.Add(card);
                 if (isHighlighted) focusCard = card;
             }
@@ -1783,7 +1936,6 @@ public sealed class VerifySignaturesDialog : FluentWindow
         Grid.SetRow(scroll, 0);
         body.Children.Add(scroll);
 
-        var footerDock = new DockPanel { LastChildFill = false };
         var certMgrBtn = new Button
         {
             Content = "Windows Cert Store...",
@@ -1795,15 +1947,10 @@ public sealed class VerifySignaturesDialog : FluentWindow
             try { PdfSignatureService.OpenWindowsCertificateManager(); }
             catch (Exception ex) { MessageBox.Show(this, $"Could not launch certmgr.msc: {ex.Message}", "Certificate Store", MessageBoxButton.OK, MessageBoxImage.Warning); }
         };
-        DockPanel.SetDock(certMgrBtn, Dock.Left);
-
-        var closeBtn = new Button { Content = "Close", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6), Margin = new Thickness(8, 0, 0, 0) };
-        DockPanel.SetDock(closeBtn, Dock.Right);
-
-        footerDock.Children.Add(certMgrBtn);
-        footerDock.Children.Add(closeBtn);
-        Grid.SetRow(footerDock, 1);
-        body.Children.Add(footerDock);
+        var closeBtn = new Button { Content = "Close", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6) };
+        Border actionBar = DialogChrome.CreateActionBar([certMgrBtn], [closeBtn]);
+        Grid.SetRow(actionBar, 1);
+        body.Children.Add(actionBar);
     }
 }
 
@@ -1832,31 +1979,30 @@ public sealed class OcrDialog : FluentWindow
         _totalPages = totalPages;
         _langs = PdfOcrService.GetAllAvailableMultilingualPacks();
 
-        Grid body = DialogChrome.CreateShell(this, "Offline Bilingual OCR (Hindi + English)", engine is not null ? 680 : 520);
+        Grid body = DialogChrome.CreateShell(this, "Offline Bilingual OCR (Hindi + English)", engine is not null ? 720 : 540);
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = $"{fileName} — {totalPages} page(s)  •  100% offline Hindi + English OCR",
-            Opacity = 0.78,
-            Margin = new Thickness(0, 0, 0, 12),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
 
+        var modeStack = new StackPanel();
         _rbSearchablePdf = new RadioButton { Content = "Make Searchable PDF (embed invisible text layer)", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
-        _chkSkipTextPages = new CheckBox { Content = "Skip pages that already have selectable text", IsChecked = true, Margin = new Thickness(24, 0, 0, 10) };
-        _rbExtractText = new RadioButton { Content = "Extract recognized text to .txt file / clipboard", Margin = new Thickness(0, 0, 0, 12) };
+        _chkSkipTextPages = new CheckBox { Content = "Skip pages that already have selectable text", IsChecked = true, Margin = new Thickness(24, 0, 0, 8) };
+        _rbExtractText = new RadioButton { Content = "Extract recognized text to .txt file / clipboard" };
 
         _rbSearchablePdf.Checked += (_, _) => _chkSkipTextPages.IsEnabled = true;
         _rbExtractText.Checked += (_, _) => _chkSkipTextPages.IsEnabled = false;
-        stack.Children.Add(_rbSearchablePdf);
-        stack.Children.Add(_chkSkipTextPages);
-        stack.Children.Add(_rbExtractText);
+        modeStack.Children.Add(_rbSearchablePdf);
+        modeStack.Children.Add(_chkSkipTextPages);
+        modeStack.Children.Add(_rbExtractText);
+        stack.Children.Add(DialogChrome.SectionCard(
+            "OCR Output Mode",
+            $"{fileName} — {totalPages} page(s)  •  100% offline Hindi + English OCR",
+            modeStack));
 
-        stack.Children.Add(DialogChrome.SectionLabel("Pages (All or e.g. 1-5, 8):"));
+        var cfgStack = new StackPanel();
+        cfgStack.Children.Add(DialogChrome.SectionLabel("Pages (All or e.g. 1-5, 8):"));
         _rangeBox = new TextBox { Text = totalPages <= 25 ? "All" : currentPage.ToString(), Margin = new Thickness(0, 0, 0, 10) };
-        stack.Children.Add(_rangeBox);
+        cfgStack.Children.Add(_rangeBox);
 
-        stack.Children.Add(DialogChrome.SectionLabel("OCR Language (saved as default for Redaction, Word & Excel):"));
+        cfgStack.Children.Add(DialogChrome.SectionLabel("OCR Language (saved as default for Redaction, Word & Excel):"));
         _langCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 8) };
         int defaultIdx = 0;
         for (int i = 0; i < _langs.Count; i++)
@@ -1866,20 +2012,20 @@ public sealed class OcrDialog : FluentWindow
                 defaultIdx = i;
         }
         if (_langs.Count > 0) _langCombo.SelectedIndex = defaultIdx;
-        stack.Children.Add(_langCombo);
+        cfgStack.Children.Add(_langCombo);
 
         bool hasHindi = PdfOcrService.IsHindiInstalled();
-        var langStatusRow = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
+        var langStatusRow = new DockPanel();
         var statusTxt = new TextBlock
         {
             Text = hasHindi
                 ? "✓ Built-in Hindi (हिन्दी) + English offline OCR ready (zero cloud, zero extra installs)."
                 : "Hindi OCR requires Microsoft Visual C++ x64 Runtime — click Install or Skip when running OCR.",
-            FontSize = 11.5,
-            Opacity = 0.76,
+            FontSize = 11.4,
             VerticalAlignment = VerticalAlignment.Center,
             TextWrapping = TextWrapping.Wrap
         };
+        statusTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
         if (!hasHindi)
         {
             var installHiBtn = new Button
@@ -1903,10 +2049,10 @@ public sealed class OcrDialog : FluentWindow
             langStatusRow.Children.Add(installHiBtn);
         }
         langStatusRow.Children.Add(statusTxt);
-        stack.Children.Add(langStatusRow);
+        cfgStack.Children.Add(langStatusRow);
+        stack.Children.Add(DialogChrome.SectionCard("Pages & Language Pack", null, cfgStack, margin: new Thickness(0, 0, 0, 2)));
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var runBtn = new Button { Content = "Run OCR", IsDefault = true, Padding = new Thickness(18, 6, 18, 6), FontWeight = FontWeights.SemiBold };
         runBtn.Click += (_, _) =>
         {
@@ -1924,9 +2070,7 @@ public sealed class OcrDialog : FluentWindow
                 MessageBox.Show(this, ex.Message, "OCR Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(runBtn);
-        stack.Children.Add(footer);
+        stack.Children.Add(DialogChrome.CreateActionBar(null, [cancelBtn, runBtn]));
 
         if (engine is not null && engine.PageCount > 0)
         {
@@ -2012,37 +2156,31 @@ public sealed class ExportOfficeDialog : FluentWindow
     {
         _totalPages = totalPages;
         string fmt = isExcel ? "Excel (.xlsx)" : "Word (.docx)";
-        Grid body = DialogChrome.CreateShell(this, $"Export PDF to {fmt}", engine is not null ? 700 : 540);
+        Grid body = DialogChrome.CreateShell(this, $"Export PDF to {fmt}", engine is not null ? 720 : 550);
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = $"{fileName} — {totalPages} page(s)",
-            Opacity = 0.78,
-            Margin = new Thickness(0, 0, 0, 12),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
 
-        stack.Children.Add(DialogChrome.SectionLabel("Pages to export (All or e.g. 1-5, 8):"));
-        _rangeBox = new TextBox { Text = "All", Margin = new Thickness(0, 0, 0, 12) };
-        stack.Children.Add(_rangeBox);
+        var optStack = new StackPanel();
+        optStack.Children.Add(DialogChrome.SectionLabel("Pages to export (All or e.g. 1-5, 8):"));
+        _rangeBox = new TextBox { Text = "All", Margin = new Thickness(0, 0, 0, 10) };
+        optStack.Children.Add(_rangeBox);
 
         if (isExcel)
         {
             _rbSingleSheet = new RadioButton { Content = "Single combined worksheet (best for statements & ledgers)", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
-            var rbMulti = new RadioButton { Content = "One worksheet per PDF page", Margin = new Thickness(0, 0, 0, 12) };
-            stack.Children.Add(_rbSingleSheet);
-            stack.Children.Add(rbMulti);
+            var rbMulti = new RadioButton { Content = "One worksheet per PDF page", Margin = new Thickness(0, 0, 0, 10) };
+            optStack.Children.Add(_rbSingleSheet);
+            optStack.Children.Add(rbMulti);
         }
         else
         {
-            stack.Children.Add(DialogChrome.SectionLabel("Table style & color handling:"));
-            _tableStyleCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 12) };
+            optStack.Children.Add(DialogChrome.SectionLabel("Table style & color handling:"));
+            _tableStyleCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 10) };
             _tableStyleCombo.Items.Add("Match Original PDF (Auto — exact borders & shading)");
             _tableStyleCombo.Items.Add("Plain Black Grid (clean white cells, black lines)");
             _tableStyleCombo.Items.Add("Sober Gray Header (subtle borders & light gray header)");
             _tableStyleCombo.Items.Add("Corporate Navy Header (dark navy header & banded rows)");
             _tableStyleCombo.SelectedIndex = 0;
-            stack.Children.Add(_tableStyleCombo);
+            optStack.Children.Add(_tableStyleCombo);
         }
 
         _chkOcrScanned = new CheckBox
@@ -2052,13 +2190,17 @@ public sealed class ExportOfficeDialog : FluentWindow
                 Text = "Auto-run offline Windows OCR on scanned (image-only) pages",
                 TextWrapping = TextWrapping.Wrap
             },
-            IsChecked = true,
-            Margin = new Thickness(0, 0, 0, 16)
+            IsChecked = true
         };
-        stack.Children.Add(_chkOcrScanned);
+        optStack.Children.Add(_chkOcrScanned);
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        stack.Children.Add(DialogChrome.SectionCard(
+            $"Export Options ({fmt})",
+            $"{fileName} — {totalPages} page(s)",
+            optStack,
+            margin: new Thickness(0, 0, 0, 2)));
+
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var exportBtn = new Button { Content = $"Export to {fmt}...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         exportBtn.Click += (_, _) =>
         {
@@ -2072,9 +2214,7 @@ public sealed class ExportOfficeDialog : FluentWindow
                 MessageBox.Show(this, ex.Message, $"Export to {fmt}", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(exportBtn);
-        stack.Children.Add(footer);
+        stack.Children.Add(DialogChrome.CreateActionBar(null, [cancelBtn, exportBtn]));
 
         if (engine is not null && engine.PageCount > 0)
         {

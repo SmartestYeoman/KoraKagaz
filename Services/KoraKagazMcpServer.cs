@@ -249,7 +249,7 @@ public sealed class KoraKagazMcpServer : IDisposable
                     ["serverInfo"] = new JsonObject
                     {
                         ["name"] = "KoraKagaz",
-                        ["version"] = "2.1.0"
+                        ["version"] = AppUpdaterService.CurrentVersion
                     }
                 }),
                 "ping" => MakeResult(id, new JsonObject()),

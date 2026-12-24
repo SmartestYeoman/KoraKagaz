@@ -24,10 +24,7 @@ public static class SessionRecoveryStore
     private static readonly byte[] MagicHeader = Encoding.ASCII.GetBytes("KORAKAGAZ_DPAPI_v1\0");
     private static readonly byte[] EntropyBytes = Encoding.UTF8.GetBytes("KoraKagaz.LocalCrashRecovery.v1");
 
-    private static readonly string DefaultDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KoraKagaz",
-        "recovery");
+    private static readonly string DefaultDir = AppDataPaths.GetPath("recovery");
 
     public static bool Enabled { get; set; } = true;
 

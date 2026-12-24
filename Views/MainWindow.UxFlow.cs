@@ -97,39 +97,49 @@ public partial class MainWindow
             }
         }
 
-        void OpenDroppedPdfOnSide(string pdfPath, bool applySplitSide)
+        async Task OpenDroppedPdfOnSideAsync(string pdfPath, bool applySplitSide)
         {
             if (!applySplitSide || splitSide == 0)
             {
-                OpenPdfFile(pdfPath, intoSplit: false);
+                await OpenPdfFilesAsync([pdfPath], intoSplit: false);
                 return;
             }
             if (splitSide == 2)
             {
-                OpenPdfFile(pdfPath, intoSplit: true);
+                await OpenPdfFilesAsync([pdfPath], intoSplit: true);
                 return;
             }
             // splitSide == 1 (Left Split Pane): keep existing doc on Right if not yet split, and open dropped doc on Left
             if (!_splitEnabled && _activeTabIndex >= 0 && _activeTabIndex < _tabs.Count)
             {
                 int prevActive = _activeTabIndex;
-                OpenPdfFile(pdfPath, intoSplit: false);
+                await OpenPdfFilesAsync([pdfPath], intoSplit: false);
                 OpenTabInSplitPane(prevActive);
                 SetActivePane(PrimaryView);
             }
             else
             {
                 SetActivePane(PrimaryView);
-                OpenPdfFile(pdfPath, intoSplit: false);
+                await OpenPdfFilesAsync([pdfPath], intoSplit: false);
                 SetActivePane(PrimaryView);
             }
         }
 
         bool usedSplitSlot = false;
-        foreach (string pdf in pdfs)
+        if (pdfs.Count > 0)
         {
-            OpenDroppedPdfOnSide(pdf, applySplitSide: !usedSplitSlot);
-            usedSplitSlot = true;
+            if (splitSide == 0)
+            {
+                await OpenPdfFilesAsync(pdfs, intoSplit: false);
+                usedSplitSlot = true;
+            }
+            else
+            {
+                await OpenDroppedPdfOnSideAsync(pdfs[0], applySplitSide: true);
+                usedSplitSlot = true;
+                if (pdfs.Count > 1)
+                    await OpenPdfFilesAsync(pdfs.Skip(1).ToList(), intoSplit: false);
+            }
         }
 
         if (office.Count > 0)
@@ -141,7 +151,7 @@ public partial class MainWindow
                     () => office.Select(f => ConvertDroppedFilesToTempPdf([f])).ToList());
                 foreach (string cPdf in converted)
                 {
-                    OpenDroppedPdfOnSide(cPdf, applySplitSide: !usedSplitSlot);
+                    await OpenDroppedPdfOnSideAsync(cPdf, applySplitSide: !usedSplitSlot);
                     usedSplitSlot = true;
                 }
                 _activeView.ShowToast($"Converted {converted.Count} file(s) to PDF offline — press Ctrl+S to save permanently");
@@ -160,7 +170,7 @@ public partial class MainWindow
                 string imgPdf = await RunBusyTaskAsync(
                     $"Creating PDF from {images.Count} dropped image(s)...",
                     () => ConvertDroppedFilesToTempPdf(images));
-                OpenDroppedPdfOnSide(imgPdf, applySplitSide: !usedSplitSlot);
+                await OpenDroppedPdfOnSideAsync(imgPdf, applySplitSide: !usedSplitSlot);
                 _activeView.ShowToast($"Created PDF from {images.Count} image(s) — press Ctrl+S to save permanently");
             }
             catch (Exception ex)

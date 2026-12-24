@@ -1,5 +1,9 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Media3D;
 
 namespace KoraKagaz;
 
@@ -34,9 +38,101 @@ public partial class App : Application
             }));
     }
 
+    private static DependencyObject? GetParentObject(DependencyObject child)
+        => child is Visual or Visual3D ? VisualTreeHelper.GetParent(child) : LogicalTreeHelper.GetParent(child);
+
+    private static bool IsCustomWheelScroller(ScrollViewer sv)
+        => sv.Name is "PageScroller" or "TabsScroller" or "HomePanel" or "ToolsSidebarScroll";
+
+    private static bool IsPixelScrollable(ScrollViewer sv)
+    {
+        if (!sv.CanContentScroll) return true;
+        if (sv.TemplatedParent is DependencyObject tp)
+            return VirtualizingPanel.GetScrollUnit(tp) == ScrollUnit.Pixel;
+        return false;
+    }
+
+    private static bool CanScrollInDirection(ScrollViewer sv, int delta, bool horizontal)
+    {
+        if (horizontal)
+        {
+            if (sv.ScrollableWidth <= 0.5) return false;
+            return delta > 0 ? sv.HorizontalOffset > 0.5 : sv.HorizontalOffset < sv.ScrollableWidth - 0.5;
+        }
+        if (sv.ScrollableHeight <= 0.5) return false;
+        return delta > 0 ? sv.VerticalOffset > 0.5 : sv.VerticalOffset < sv.ScrollableHeight - 0.5;
+    }
+
+    /// <summary>
+    /// Ensures every dialog, sidebar, list, and grid ScrollViewer uses smooth proportional pixel scrolling
+    /// instead of WPF's default unscaled wheel jumps (which cause precision touchpads to fly top-to-bottom)
+    /// or StackPanel card-at-a-time logical jumps.
+    /// </summary>
+    private static void RegisterSmoothScrollHandlers()
+    {
+        EventManager.RegisterClassHandler(
+            typeof(ScrollViewer),
+            FrameworkElement.LoadedEvent,
+            new RoutedEventHandler((s, _) =>
+            {
+                if (s is ScrollViewer sv &&
+                    sv.TemplatedParent is null &&
+                    sv.CanContentScroll &&
+                    !IsCustomWheelScroller(sv))
+                {
+                    sv.CanContentScroll = false;
+                }
+            }));
+
+        EventManager.RegisterClassHandler(
+            typeof(ScrollViewer),
+            UIElement.PreviewMouseWheelEvent,
+            new MouseWheelEventHandler((s, e) =>
+            {
+                if (e.Handled || e.Delta == 0) return;
+                if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control) return;
+                if (s is not ScrollViewer sv || IsCustomWheelScroller(sv)) return;
+                if (!IsPixelScrollable(sv)) return;
+
+                bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+
+                // Tunneling priority: yield if a closer nested ScrollViewer can handle this wheel tick
+                DependencyObject? cursor = e.OriginalSource as DependencyObject;
+                while (cursor is not null && !ReferenceEquals(cursor, sv))
+                {
+                    if (cursor is ScrollViewer inner)
+                    {
+                        if (IsCustomWheelScroller(inner) || !IsPixelScrollable(inner))
+                            return;
+                        bool innerHoriz = shiftHeld || (inner.ScrollableHeight <= 0.5 && inner.ScrollableWidth > 0.5);
+                        if (CanScrollInDirection(inner, e.Delta, innerHoriz))
+                            return;
+                    }
+                    cursor = GetParentObject(cursor);
+                }
+
+                bool scrollHoriz = shiftHeld || (sv.ScrollableHeight <= 0.5 && sv.ScrollableWidth > 0.5);
+                if (!CanScrollInDirection(sv, e.Delta, scrollHoriz)) return;
+
+                e.Handled = true;
+                double step = -e.Delta * 0.35; // ~42 DIP per discrete notch; silky 1:1 on Precision Touchpads
+                if (scrollHoriz)
+                {
+                    double nextX = Math.Clamp(sv.HorizontalOffset + step, 0.0, sv.ScrollableWidth);
+                    sv.ScrollToHorizontalOffset(nextX);
+                }
+                else
+                {
+                    double nextY = Math.Clamp(sv.VerticalOffset + step, 0.0, sv.ScrollableHeight);
+                    sv.ScrollToVerticalOffset(nextY);
+                }
+            }));
+    }
+
     private void OnStartup(object sender, StartupEventArgs e)
     {
         RegisterCrimsonSelectionHandlers();
+        RegisterSmoothScrollHandlers();
         WindowsDateTime.Initialize();
         AppLogger.Initialize();
         bool isSelfTest = e.Args.Contains("--self-test", StringComparer.OrdinalIgnoreCase);
@@ -99,8 +195,7 @@ public partial class App : Application
                 MainWindow? target = Windows.OfType<MainWindow>().FirstOrDefault(w => w.IsActive)
                                      ?? Windows.OfType<MainWindow>().FirstOrDefault();
                 if (target is null) { target = new MainWindow(); target.Show(); }
-                if (target.WindowState == WindowState.Minimized) target.WindowState = WindowState.Normal;
-                target.Activate();
+                SingleInstanceBus.BringWindowToForeground(target);
                 return;
             }
 
@@ -111,8 +206,7 @@ public partial class App : Application
                     MainWindow? emptyWin = Windows.OfType<MainWindow>().FirstOrDefault(w => w.IsVisible && w.ActiveTabIndex < 0);
                     MainWindow win = emptyWin ?? new MainWindow(restoreWindowState: false);
                     if (!win.IsVisible) win.Show();
-                    if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
-                    win.Activate();
+                    SingleInstanceBus.BringWindowToForeground(win);
                     try { win.OpenPdfFile(p); }
                     catch (Exception openEx) { AppLogger.Error("Open", $"Failed to open incoming PDF '{Path.GetFileName(p)}'", openEx); }
                 }
@@ -126,14 +220,7 @@ public partial class App : Application
                 singleTarget = new MainWindow();
                 singleTarget.Show();
             }
-            if (singleTarget.WindowState == WindowState.Minimized)
-                singleTarget.WindowState = WindowState.Normal;
-            singleTarget.Activate();
-            if (!singleTarget.Topmost)
-            {
-                singleTarget.Topmost = true;
-                singleTarget.Topmost = false;
-            }
+            SingleInstanceBus.BringWindowToForeground(singleTarget);
             foreach (string p in pdfs)
             {
                 try { singleTarget.OpenPdfFile(p); }
@@ -180,9 +267,14 @@ public partial class App : Application
             if (isSmokeTest)
             {
                 var depRep = DependencyUpdaterService.InspectLocal();
+                bool qpdfSelfOk = QpdfNativeOptimizer.VerifyNativeSelfTest(out string qpdfDetail);
                 bool ok = depRep.Items.Any(i => i.Id == "pdfium" && i.Status == DependencyStatusKind.Ready)
-                       && depRep.Items.Any(i => i.Id == "tesseract_ocr" && i.Status == DependencyStatusKind.Ready);
-                Console.WriteLine(ok ? "PASS: KoraKagaz v2.1.0 smoke-test OK." : $"FAIL: {depRep.Summary}");
+                       && depRep.Items.Any(i => i.Id == "qpdf" && i.Status == DependencyStatusKind.Ready)
+                       && depRep.Items.Any(i => i.Id == "tesseract_ocr" && i.Status == DependencyStatusKind.Ready)
+                       && qpdfSelfOk;
+                Console.WriteLine(ok
+                    ? $"PASS: KoraKagaz v{AppUpdaterService.CurrentVersion} smoke-test OK ({qpdfDetail})."
+                    : $"FAIL: {depRep.Summary} | QPDF: {qpdfDetail}");
                 PdfiumLifetime.Shutdown();
                 Shutdown(ok ? 0 : 1);
                 return;

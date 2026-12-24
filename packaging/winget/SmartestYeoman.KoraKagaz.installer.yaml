@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: SmartestYeoman.KoraKagaz
+PackageVersion: 2.2.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+FileExtensions:
+  - pdf
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/SmartestYeoman/KoraKagaz/releases/download/v2.2.0/KoraKagaz_Setup_2.2.0_x64.exe
+    InstallerSha256: REPLACE_WITH_SHA256_AFTER_PUBLISH
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -114,6 +114,295 @@ internal static class DialogChrome
         pill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentSoftBorderBrush");
         return pill;
     }
+
+    // -----------------------------------------------------------------------
+    // DialogChrome v2 — Modern Card-Based Dialog & Tool UI Design System (D7)
+    // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Elevated rounded section card with uniform Swiss Folio surface stepping,
+    /// hairline border, optional title/subtitle header, and optional right-aligned badge/control.
+    /// </summary>
+    public static Border SectionCard(
+        string? title,
+        string? subtitle,
+        UIElement content,
+        Thickness? margin = null,
+        Thickness? padding = null,
+        UIElement? headerRight = null)
+    {
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = padding ?? new Thickness(14, 11, 14, 12),
+            Margin = margin ?? new Thickness(0, 0, 0, 10)
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+
+        if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(subtitle) && headerRight is null)
+        {
+            card.Child = content;
+            return card;
+        }
+
+        var layout = new Grid();
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var headerGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        if (headerRight is not null)
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var headerTextStack = new StackPanel();
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            headerTextStack.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 12.6,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            var sub = new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 11.2,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            sub.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+            headerTextStack.Children.Add(sub);
+        }
+        Grid.SetColumn(headerTextStack, 0);
+        headerGrid.Children.Add(headerTextStack);
+
+        if (headerRight is not null)
+        {
+            if (headerRight is FrameworkElement fe)
+            {
+                fe.VerticalAlignment = VerticalAlignment.Center;
+                if (fe.Margin == new Thickness(0))
+                    fe.Margin = new Thickness(10, 0, 0, 0);
+            }
+            Grid.SetColumn(headerRight, 1);
+            headerGrid.Children.Add(headerRight);
+        }
+
+        Grid.SetRow(headerGrid, 0);
+        Grid.SetRow(content, 1);
+        layout.Children.Add(headerGrid);
+        layout.Children.Add(content);
+        card.Child = layout;
+        return card;
+    }
+
+    /// <summary>
+    /// Collapsible card for progressive disclosure of secondary / advanced options.
+    /// </summary>
+    public static Border ExpandableCard(
+        string title,
+        string? subtitle,
+        UIElement content,
+        bool isExpanded = false,
+        Thickness? margin = null)
+    {
+        var headerStack = new StackPanel();
+        headerStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 12.4,
+            FontWeight = FontWeights.SemiBold
+        });
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            var sub = new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 11.0,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            sub.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+            headerStack.Children.Add(sub);
+        }
+
+        var innerWrap = new Border
+        {
+            Padding = new Thickness(2, 8, 2, 2),
+            Child = content
+        };
+
+        var exp = new Expander
+        {
+            Header = headerStack,
+            IsExpanded = isExpanded,
+            Content = innerWrap,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0)
+        };
+
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = margin ?? new Thickness(0, 0, 0, 10),
+            Child = exp
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        return card;
+    }
+
+    /// <summary>
+    /// Creates an aligned 2-column form grid (fixed label column + star input column) for use inside SectionCard.
+    /// </summary>
+    public static Grid CreateFormGrid(double labelWidth = 148)
+    {
+        var g = new Grid();
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        return g;
+    }
+
+    /// <summary>
+    /// Appends a single aligned label + control row to a DialogChrome form grid.
+    /// </summary>
+    public static void AddFormRow(Grid formGrid, string label, UIElement control, double bottomMargin = 8)
+    {
+        int row = formGrid.RowDefinitions.Count;
+        formGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var lbl = new TextBlock
+        {
+            Text = label,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 10, bottomMargin)
+        };
+        lbl.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        Grid.SetRow(lbl, row);
+        Grid.SetColumn(lbl, 0);
+        formGrid.Children.Add(lbl);
+
+        if (control is FrameworkElement fe)
+        {
+            var m = fe.Margin;
+            fe.Margin = new Thickness(m.Left, m.Top, m.Right, m.Bottom + bottomMargin);
+        }
+        Grid.SetRow(control, row);
+        Grid.SetColumn(control, 1);
+        formGrid.Children.Add(control);
+    }
+
+    /// <summary>
+    /// Sticky bottom dialog action bar with hairline top divider, optional left secondary actions, and right-aligned CTA group.
+    /// </summary>
+    public static Border CreateActionBar(UIElement[]? leftItems, UIElement[] rightItems, double topMargin = 10)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        if (leftItems is { Length: > 0 })
+        {
+            var leftPanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            foreach (var item in leftItems)
+            {
+                if (item is FrameworkElement fe && fe.Margin == new Thickness(0))
+                    fe.Margin = new Thickness(0, 0, 8, 0);
+                leftPanel.Children.Add(item);
+            }
+            Grid.SetColumn(leftPanel, 0);
+            grid.Children.Add(leftPanel);
+        }
+
+        var rightPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        for (int i = 0; i < rightItems.Length; i++)
+        {
+            var item = rightItems[i];
+            if (item is Button btn && btn.IsDefault)
+                StylePrimaryButton(btn);
+            if (item is FrameworkElement fe && i < rightItems.Length - 1 && fe.Margin == new Thickness(0))
+                fe.Margin = new Thickness(0, 0, 8, 0);
+            rightPanel.Children.Add(item);
+        }
+        Grid.SetColumn(rightPanel, 1);
+        grid.Children.Add(rightPanel);
+
+        var bar = new Border
+        {
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(0, 10, 0, 0),
+            Margin = new Thickness(0, topMargin, 0, 0),
+            Child = grid
+        };
+        bar.SetResourceReference(Border.BorderBrushProperty, "KoraKagazDividerBrush");
+        return bar;
+    }
+
+    /// <summary>
+    /// Applies the Swiss Folio crimson accent primary CTA style to a dialog button.
+    /// </summary>
+    public static void StylePrimaryButton(Button btn)
+    {
+        btn.SetResourceReference(FrameworkElement.StyleProperty, "DialogPrimaryCtaButton");
+    }
+
+    /// <summary>
+    /// Crisp compact pill badge for summary counts, file types, or mode indicators.
+    /// </summary>
+    public static Border CreateInfoPill(string text, bool accent = false)
+        => CreateStatusPill(text, accent ? "accent" : "neutral");
+
+    /// <summary>
+    /// Semantic status pill using unified Dark/Light Swiss Folio tokens ("success" | "warning" | "danger" | "accent" | "neutral").
+    /// </summary>
+    public static Border CreateStatusPill(string text, string tone = "neutral")
+    {
+        var (bgKey, bdKey, fgKey) = tone.ToLowerInvariant() switch
+        {
+            "success" => ("KoraKagazSuccessSoftBgBrush", "KoraKagazSuccessSoftBorderBrush", "KoraKagazSuccessBrush"),
+            "warning" => ("KoraKagazWarningSoftBgBrush", "KoraKagazWarningSoftBorderBrush", "KoraKagazWarningFgBrush"),
+            "danger" => ("KoraKagazDangerSoftBgBrush", "KoraKagazDangerSoftBorderBrush", "KoraKagazDangerFgBrush"),
+            "accent" => ("KoraKagazAccentSoftBgBrush", "KoraKagazAccentSoftBorderBrush", "KoraKagazBetaFgBrush"),
+            _ => ("KoraKagazWellBrush", "KoraKagazBorderBrush", "KoraKagazTextSecondaryBrush")
+        };
+
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = 11.0,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        tb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(5),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 2.5, 8, 2.5),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = tb
+        };
+        pill.SetResourceReference(Border.BackgroundProperty, bgKey);
+        pill.SetResourceReference(Border.BorderBrushProperty, bdKey);
+        return pill;
+    }
 }
 
 // ===========================================================================
@@ -129,6 +418,9 @@ public sealed class MergeDialog : FluentWindow
         public string? Password { get; init; }
         public int PageCount { get; init; }
         public string PageRange { get; set; } = "All";
+        public string FolderHint => string.IsNullOrEmpty(FilePath) ? "Open document in memory" : (Path.GetDirectoryName(FilePath) ?? FilePath);
+        public string PageBadge => $"{PageCount} pg";
+        public string RangeBadge => $"Pages: {PageRange}";
         public string Summary => $"{PageCount} page{(PageCount == 1 ? "" : "s")}  •  Pages: {PageRange}";
         public override string ToString() => $"{DisplayName} ({Summary})";
     }
@@ -166,9 +458,9 @@ public sealed class MergeDialog : FluentWindow
     public MergeDialog(IReadOnlyList<(string Name, string Path, byte[] Bytes, string? Password, int Pages)> openTabs)
     {
         _openTabs = openTabs;
-        Grid body = DialogChrome.CreateShell(this, "Merge PDFs — Files & Page Preview", 780, 560, resizable: true);
-        body.MinWidth = 600;
-        body.MinHeight = 420;
+        Grid body = DialogChrome.CreateShell(this, "Merge PDFs — Stack & Arrange", 900, 680, resizable: true);
+        body.MinWidth = 680;
+        body.MinHeight = 500;
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -216,9 +508,28 @@ public sealed class MergeDialog : FluentWindow
         {
             ItemsSource = _items,
             AllowDrop = true,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
+            MinHeight = 260,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Tag = "Drop PDF files here or click '+ Add PDFs...' • Drag rows up/down to reorder"
         };
-        _listBox.Drop += ListBox_Drop;
+        _listBox.ItemTemplate = BuildMergeRowTemplate();
+        ListBoxDragReorderBehavior.Attach(
+            _listBox,
+            _items,
+            onReordered: () =>
+            {
+                _previewDirty = true;
+                _previewCustomized = false;
+                UpdateMergeSummary();
+            },
+            onExternalFilesDropped: files =>
+            {
+                foreach (string f in files)
+                {
+                    if (f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                        TryAddFile(f);
+                }
+            });
         _listBox.SelectionChanged += (_, _) => SyncRangeBox();
         _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete) { e.Handled = true; RemoveSelected(); } };
         _filesViewGrid.Children.Add(_listBox);
@@ -272,33 +583,103 @@ public sealed class MergeDialog : FluentWindow
 
         Closed += (_, _) => { _isClosed = true; _thumbCts?.Cancel(); _thumbCts?.Dispose(); _thumbCts = null; };
 
-        var footer = new DockPanel { LastChildFill = false };
         _mergeSummaryText = new TextBlock
         {
             Text = "Output: 0 files",
             FontSize = 12,
-            Opacity = 0.78,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
-        DockPanel.SetDock(_mergeSummaryText, Dock.Left);
+        _mergeSummaryText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
 
-        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var mergeBtn = new Button { Content = "Merge PDFs", IsDefault = true, Padding = new Thickness(18, 6, 18, 6), FontWeight = FontWeights.SemiBold };
         mergeBtn.Click += (_, _) => ConfirmMerge();
-        rightBtns.Children.Add(cancelBtn);
-        rightBtns.Children.Add(mergeBtn);
-        DockPanel.SetDock(rightBtns, Dock.Right);
 
-        footer.Children.Add(_mergeSummaryText);
-        footer.Children.Add(rightBtns);
-        Grid.SetRow(footer, 3);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar([_mergeSummaryText], [cancelBtn, mergeBtn]);
+        Grid.SetRow(actionBar, 3);
+        body.Children.Add(actionBar);
         _items.CollectionChanged += (_, _) => { _previewDirty = true; _previewCustomized = false; UpdateMergeSummary(); if (_previewToggleBtn.IsChecked == true) RebuildPreviewGrid(); };
 
         if (_openTabs.Count >= 1)
             AddOpenTabs();
+    }
+
+    private static DataTemplate BuildMergeRowTemplate()
+    {
+        var grid = new FrameworkElementFactory(typeof(Grid));
+        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c0.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var c2 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c2.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        var cGrip = new FrameworkElementFactory(typeof(ColumnDefinition));
+        cGrip.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        grid.AppendChild(cGrip);
+        grid.AppendChild(c0);
+        grid.AppendChild(c1);
+        grid.AppendChild(c2);
+
+        var grip = ListBoxDragReorderBehavior.BuildDragGripFactory();
+        grip.SetValue(Grid.ColumnProperty, 0);
+        grid.AppendChild(grip);
+
+        var textStack = new FrameworkElementFactory(typeof(StackPanel));
+        textStack.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        textStack.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 2, 10, 2));
+        textStack.SetValue(Grid.ColumnProperty, 1);
+
+        var nameTxt = new FrameworkElementFactory(typeof(TextBlock));
+        nameTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(MergeRow.DisplayName)));
+        nameTxt.SetValue(TextBlock.FontSizeProperty, 12.2);
+        nameTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        nameTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        textStack.AppendChild(nameTxt);
+
+        var pathTxt = new FrameworkElementFactory(typeof(TextBlock));
+        pathTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(MergeRow.FolderHint)));
+        pathTxt.SetValue(TextBlock.FontSizeProperty, 10.6);
+        pathTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        pathTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        textStack.AppendChild(pathTxt);
+        grid.AppendChild(textStack);
+
+        var rangePill = new FrameworkElementFactory(typeof(Border));
+        rangePill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        rangePill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        rangePill.SetValue(Border.PaddingProperty, new Thickness(6, 2, 6, 2));
+        rangePill.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 6, 0));
+        rangePill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        rangePill.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        rangePill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        rangePill.SetValue(Grid.ColumnProperty, 2);
+
+        var rangeTxt = new FrameworkElementFactory(typeof(TextBlock));
+        rangeTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(MergeRow.RangeBadge)));
+        rangeTxt.SetValue(TextBlock.FontSizeProperty, 10.6);
+        rangeTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        rangePill.AppendChild(rangeTxt);
+        grid.AppendChild(rangePill);
+
+        var pgPill = new FrameworkElementFactory(typeof(Border));
+        pgPill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        pgPill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        pgPill.SetValue(Border.PaddingProperty, new Thickness(6, 2, 6, 2));
+        pgPill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        pgPill.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentSoftBgBrush");
+        pgPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentSoftBorderBrush");
+        pgPill.SetValue(Grid.ColumnProperty, 3);
+
+        var pgTxt = new FrameworkElementFactory(typeof(TextBlock));
+        pgTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(MergeRow.PageBadge)));
+        pgTxt.SetValue(TextBlock.FontSizeProperty, 10.6);
+        pgTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        pgTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
+        pgPill.AppendChild(pgTxt);
+        grid.AppendChild(pgPill);
+
+        return new DataTemplate { VisualTree = grid };
     }
 
     private void CommitRangeEdit()
@@ -370,21 +751,11 @@ public sealed class MergeDialog : FluentWindow
     private void AddFiles()
     {
         var dlg = new OpenFileDialog { Filter = "PDF Documents (*.pdf)|*.pdf", Multiselect = true };
+        DialogPathMemory.ApplyOpenDirectory(dlg);
         if (dlg.ShowDialog(this) != true) return;
+        if (dlg.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
         foreach (string f in dlg.FileNames)
             TryAddFile(f);
-    }
-
-    private void ListBox_Drop(object sender, DragEventArgs e)
-    {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files)
-        {
-            foreach (string f in files)
-            {
-                if (f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
-                    TryAddFile(f);
-            }
-        }
     }
 
     private void TryAddFile(string path)
@@ -745,16 +1116,10 @@ public sealed class SplitDialog : FluentWindow
         _totalPages = totalPages;
         _fileBytes = fileBytes;
         _engine = engine;
-        Grid body = DialogChrome.CreateShell(this, "Split PDF", 560);
+        Grid body = DialogChrome.CreateShell(this, "Split PDF", 580);
 
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = $"{fileName} — {totalPages} pages ({fileBytes / (1024.0 * 1024.0):0.00} MB)",
-            Opacity = 0.78,
-            Margin = new Thickness(0, 0, 0, 12),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
+        var modeStack = new StackPanel();
 
         _rbRanges = new RadioButton { Content = "Split by page ranges (one PDF per range)", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
         _rangesBox = new TextBox { Text = totalPages > 1 ? $"1-{totalPages / 2}, {totalPages / 2 + 1}-{totalPages}" : "1", Margin = new Thickness(24, 0, 0, 10) };
@@ -765,27 +1130,22 @@ public sealed class SplitDialog : FluentWindow
         _everyNBox.GotKeyboardFocus += (_, _) => _rbEveryN.IsChecked = true;
 
         _rbMaxSize = new RadioButton { Content = "Split by target max file size (MB)", Margin = new Thickness(0, 0, 0, 6) };
-        _maxMbBox = new TextBox { Text = "2.0", Width = 120, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(24, 0, 0, 12) };
+        _maxMbBox = new TextBox { Text = "2.0", Width = 120, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(24, 0, 0, 2) };
         _maxMbBox.GotKeyboardFocus += (_, _) => _rbMaxSize.IsChecked = true;
 
-        stack.Children.Add(_rbRanges);
-        stack.Children.Add(_rangesBox);
-        stack.Children.Add(_rbEveryN);
-        stack.Children.Add(_everyNBox);
-        stack.Children.Add(_rbMaxSize);
-        stack.Children.Add(_maxMbBox);
+        modeStack.Children.Add(_rbRanges);
+        modeStack.Children.Add(_rangesBox);
+        modeStack.Children.Add(_rbEveryN);
+        modeStack.Children.Add(_everyNBox);
+        modeStack.Children.Add(_rbMaxSize);
+        modeStack.Children.Add(_maxMbBox);
+
+        stack.Children.Add(DialogChrome.SectionCard(
+            "Split Method",
+            $"{fileName} — {totalPages} pages ({fileBytes / (1024.0 * 1024.0):0.00} MB)",
+            modeStack));
 
         // Live Visual Chunk Markers & Proportional Cut Timeline
-        var previewCard = new Border
-        {
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 8, 10, 8),
-            Margin = new Thickness(0, 0, 0, 14)
-        };
-        previewCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        previewCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
-
         var previewStack = new StackPanel();
         _previewSummaryText = new TextBlock
         {
@@ -804,7 +1164,7 @@ public sealed class SplitDialog : FluentWindow
             ClipToBounds = true,
             Margin = new Thickness(0, 0, 0, 8)
         };
-        timelineHost.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorBaseBrush");
+        timelineHost.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
         _timelineBar = new Grid();
         timelineHost.Child = _timelineBar;
         previewStack.Children.Add(timelineHost);
@@ -819,16 +1179,12 @@ public sealed class SplitDialog : FluentWindow
         chipsScroll.Content = _chunksWrap;
         previewStack.Children.Add(chipsScroll);
 
-        previewCard.Child = previewStack;
-        stack.Children.Add(previewCard);
+        stack.Children.Add(DialogChrome.SectionCard("Output Preview", null, previewStack, margin: new Thickness(0, 0, 0, 2)));
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var okBtn = new Button { Content = "Choose Output Folder & Split...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         okBtn.Click += (_, _) => Confirm();
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(okBtn);
-        stack.Children.Add(footer);
+        stack.Children.Add(DialogChrome.CreateActionBar(null, [cancelBtn, okBtn]));
 
         body.Children.Add(stack);
 
@@ -1028,13 +1384,16 @@ public sealed class SplitDialog : FluentWindow
 // ===========================================================================
 // 3. Compress PDF Dialog
 // ===========================================================================
-public enum CompressPreset { Lossless, Balanced150Dpi, Smallest110Dpi }
+public enum CompressPreset { Lossless, Balanced150Dpi, Smallest110Dpi, TargetSizeMb }
 
 public sealed class CompressDialog : FluentWindow
 {
     private readonly RadioButton _rbLossless;
     private readonly RadioButton _rbBalanced;
     private readonly RadioButton _rbSmallest;
+    private readonly RadioButton _rbTarget;
+    private readonly TextBox _targetMbBox;
+    private readonly WrapPanel _targetRow;
     private readonly PdfEngine? _engine;
     private int _previewPageIndex;
     private bool _loupeMode;
@@ -1051,48 +1410,80 @@ public sealed class CompressDialog : FluentWindow
     private bool _isClosed;
     private Task _activePreviewTask = Task.CompletedTask;
 
-    public CompressPreset SelectedPreset { get; private set; } = CompressPreset.Lossless;
+    public CompressPreset SelectedPreset { get; private set; } = CompressPreset.Balanced150Dpi;
+    public double TargetSizeMb { get; private set; } = 5.0;
 
     public CompressDialog(string fileName, long fileBytes, PdfEngine? engine = null, int previewPageIndex = 0)
     {
         _engine = engine;
         _previewPageIndex = previewPageIndex;
 
-        Grid body = DialogChrome.CreateShell(this, "Compress PDF", engine is not null ? 700 : 490);
+        Grid body = DialogChrome.CreateShell(this, "Compress PDF", engine is not null ? 740 : 540);
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = $"{fileName} — Current size: {fileBytes / (1024.0 * 1024.0):0.00} MB ({fileBytes / 1024.0:0.0} KB)",
-            Opacity = 0.80,
-            Margin = new Thickness(0, 0, 0, 10),
-            TextWrapping = TextWrapping.Wrap
-        });
 
+        var modeStack = new StackPanel();
         _rbLossless = new RadioButton
         {
-            Content = "Lossless Optimize — 100% lossless vector compaction (never inflates size)",
-            IsChecked = true,
-            Margin = new Thickness(0, 0, 0, 6)
+            Content = "Lossless — Structural compaction only (zero quality loss, never inflates size)",
+            Margin = new Thickness(0, 0, 0, 4)
         };
         _rbBalanced = new RadioButton
         {
-            Content = "Balanced (Smart 150 DPI) — keeps vector text/forms crisp, optimizes oversized images",
-            Margin = new Thickness(0, 0, 0, 6)
+            Content = "Recommended — High visual quality with crisp vector text & smart image optimization",
+            IsChecked = true,
+            Margin = new Thickness(0, 0, 0, 4)
         };
         _rbSmallest = new RadioButton
         {
-            Content = "Smallest / Portal Ready (Smart 110 DPI) — maximum safe reduction, zero text bloat",
-            Margin = new Thickness(0, 0, 0, 12)
+            Content = "Extreme — Maximum safe reduction for email & strict portals",
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        _rbTarget = new RadioButton
+        {
+            Content = "Fit under target size — Auto-solve highest quality that fits in 1 PDF",
+            Margin = new Thickness(0, 0, 0, 3)
         };
 
-        stack.Children.Add(_rbLossless);
-        stack.Children.Add(_rbBalanced);
-        stack.Children.Add(_rbSmallest);
+        double suggestedMb = fileBytes > 5L * 1024 * 1024 ? 5.0 : fileBytes > 2L * 1024 * 1024 ? 2.0 : 1.0;
+        _targetRow = new WrapPanel { Margin = new Thickness(24, 2, 0, 2), IsEnabled = false };
+        _targetRow.Children.Add(new TextBlock { Text = "Max Size (MB):", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), FontSize = 12 });
+        _targetMbBox = new TextBox { Text = suggestedMb.ToString("0.#", CultureInfo.InvariantCulture), Width = 62, Margin = new Thickness(0, 0, 8, 0) };
+        _targetRow.Children.Add(_targetMbBox);
+        foreach (string pVal in new[] { "1", "2", "5", "10", "20" })
+        {
+            string capStr = pVal;
+            var pill = new Button { Content = $"{capStr} MB", Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(0, 0, 5, 0), FontSize = 11.2 };
+            pill.Click += (_, _) =>
+            {
+                _rbTarget.IsChecked = true;
+                _targetMbBox.Text = capStr;
+                TriggerPreviewRefresh();
+            };
+            _targetRow.Children.Add(pill);
+        }
+
+        modeStack.Children.Add(_rbLossless);
+        modeStack.Children.Add(_rbBalanced);
+        modeStack.Children.Add(_rbSmallest);
+        modeStack.Children.Add(_rbTarget);
+        modeStack.Children.Add(_targetRow);
+
+        void SyncTargetEnabled() => _targetRow.IsEnabled = _rbTarget.IsChecked == true;
+        _rbLossless.Checked += (_, _) => SyncTargetEnabled();
+        _rbBalanced.Checked += (_, _) => SyncTargetEnabled();
+        _rbSmallest.Checked += (_, _) => SyncTargetEnabled();
+        _rbTarget.Checked += (_, _) => SyncTargetEnabled();
+
+        stack.Children.Add(DialogChrome.SectionCard(
+            "Compression Mode",
+            $"{fileName} — Current size: {fileBytes / (1024.0 * 1024.0):0.00} MB ({fileBytes / 1024.0:0.0} KB)",
+            modeStack));
 
         if (_engine is not null)
         {
             _previewPageIndex = Math.Clamp(previewPageIndex, 0, Math.Max(0, _engine.PageCount - 1));
-            var headerRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            var prevContainer = new StackPanel();
+            var headerRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
             _previewPageLabel = new TextBlock
             {
                 Text = $"Live Preview (Page {_previewPageIndex + 1} / {_engine.PageCount}):",
@@ -1123,16 +1514,16 @@ public sealed class CompressDialog : FluentWindow
             DockPanel.SetDock(rightCtrl, Dock.Right);
             headerRow.Children.Add(rightCtrl);
             headerRow.Children.Add(_previewPageLabel);
-            stack.Children.Add(headerRow);
+            prevContainer.Children.Add(headerRow);
 
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            _origImg = new Image { Height = 200, Stretch = Stretch.Uniform };
+            _origImg = new Image { Height = 152, Stretch = Stretch.Uniform };
             RenderOptions.SetBitmapScalingMode(_origImg, BitmapScalingMode.HighQuality);
-            _compImg = new Image { Height = 200, Stretch = Stretch.Uniform };
+            _compImg = new Image { Height = 152, Stretch = Stretch.Uniform };
             RenderOptions.SetBitmapScalingMode(_compImg, BitmapScalingMode.HighQuality);
 
             Border MakePreviewCard(string caption, Image img, out TextBlock capTb)
@@ -1143,10 +1534,10 @@ public sealed class CompressDialog : FluentWindow
                     BorderThickness = new Thickness(1),
                     Padding = new Thickness(8)
                 };
-                card.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-                card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+                card.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+                card.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
                 var sp = new StackPanel();
-                capTb = new TextBlock { Text = caption, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Opacity = 0.82, Margin = new Thickness(0, 0, 0, 5), TextTrimming = TextTrimming.CharacterEllipsis };
+                capTb = new TextBlock { Text = caption, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Opacity = 0.84, Margin = new Thickness(0, 0, 0, 5), TextTrimming = TextTrimming.CharacterEllipsis };
                 sp.Children.Add(capTb);
                 var imgHost = new Border { Background = new SolidColorBrush(Color.FromRgb(235, 237, 242)), CornerRadius = new CornerRadius(4), Padding = new Thickness(4), ClipToBounds = true, Child = img };
                 sp.Children.Add(imgHost);
@@ -1160,36 +1551,45 @@ public sealed class CompressDialog : FluentWindow
             Grid.SetColumn(rightCard, 2);
             grid.Children.Add(leftCard);
             grid.Children.Add(rightCard);
-            stack.Children.Add(grid);
+            prevContainer.Children.Add(grid);
 
             _previewStatusText = new TextBlock
             {
                 Text = "Generating live preview...",
                 FontSize = 12,
-                Opacity = 0.85,
-                Margin = new Thickness(0, 0, 0, 12),
                 TextWrapping = TextWrapping.Wrap
             };
-            stack.Children.Add(_previewStatusText);
+            _previewStatusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+            prevContainer.Children.Add(_previewStatusText);
+
+            stack.Children.Add(DialogChrome.SectionCard(null, null, prevContainer, margin: new Thickness(0, 0, 0, 2)));
 
             _rbLossless.Checked += (_, _) => TriggerPreviewRefresh();
             _rbBalanced.Checked += (_, _) => TriggerPreviewRefresh();
             _rbSmallest.Checked += (_, _) => TriggerPreviewRefresh();
+            _rbTarget.Checked += (_, _) => TriggerPreviewRefresh();
+            _targetMbBox.TextChanged += (_, _) => { if (_rbTarget.IsChecked == true) TriggerPreviewRefresh(); };
             Loaded += (_, _) => TriggerPreviewRefresh();
             Closed += (_, _) => { _isClosed = true; _previewCts?.Cancel(); _previewCts?.Dispose(); _previewCts = null; };
         }
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var okBtn = new Button { Content = "Compress", IsDefault = true, Padding = new Thickness(18, 6, 18, 6), FontWeight = FontWeights.SemiBold };
         okBtn.Click += (_, _) =>
         {
             SelectedPreset = GetCurrentPreset();
+            if (SelectedPreset == CompressPreset.TargetSizeMb)
+            {
+                if (!double.TryParse(_targetMbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double mb) || mb < 0.1 || mb > 2000)
+                {
+                    MessageBox.Show(this, "Enter a valid target size in MB (for example: 2, 5, or 10).", "Target Size", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                TargetSizeMb = mb;
+            }
             DialogResult = true;
         };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(okBtn);
-        stack.Children.Add(footer);
+        stack.Children.Add(DialogChrome.CreateActionBar(null, [cancelBtn, okBtn]));
 
         body.Children.Add(stack);
     }
@@ -1221,9 +1621,15 @@ public sealed class CompressDialog : FluentWindow
     }
 
     private CompressPreset GetCurrentPreset()
-        => _rbSmallest.IsChecked == true ? CompressPreset.Smallest110Dpi
+        => _rbTarget.IsChecked == true ? CompressPreset.TargetSizeMb
+         : _rbSmallest.IsChecked == true ? CompressPreset.Smallest110Dpi
          : _rbBalanced.IsChecked == true ? CompressPreset.Balanced150Dpi
          : CompressPreset.Lossless;
+
+    private double ParseTargetMb()
+        => double.TryParse(_targetMbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double mb) && mb >= 0.1
+            ? mb
+            : 5.0;
 
     private void StepPreviewPage(int delta)
     {
@@ -1250,9 +1656,10 @@ public sealed class CompressDialog : FluentWindow
     private async Task RefreshPreviewCoreAsync(CompressPreset preset, CancellationToken ct)
     {
         if (_engine is null) return;
+        double targetMb = ParseTargetMb();
         try
         {
-            CompressionPreview preview = await Task.Run(() => PdfOperations.EstimateCompressionPreview(_engine, _previewPageIndex, preset), ct);
+            CompressionPreview preview = await Task.Run(() => PdfOperations.EstimateCompressionPreview(_engine, _previewPageIndex, preset, targetMb), ct);
             if (_isClosed || ct.IsCancellationRequested) return;
             _lastPreview = preview;
             ApplyCurrentPreviewImages();
@@ -1296,15 +1703,8 @@ public sealed class SecurityDialog : FluentWindow
 
     public SecurityDialog(string fileName, bool isEncrypted)
     {
-        Grid body = DialogChrome.CreateShell(this, "Protect / Unlock PDF", 520);
+        Grid body = DialogChrome.CreateShell(this, "Protect / Unlock PDF", 540);
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = $"{fileName} — {(isEncrypted ? "Currently password-protected / restricted" : "Currently unprotected")}",
-            Opacity = 0.8,
-            Margin = new Thickness(0, 0, 0, 12),
-            TextWrapping = TextWrapping.Wrap
-        });
 
         if (isEncrypted)
         {
@@ -1312,34 +1712,39 @@ public sealed class SecurityDialog : FluentWindow
             {
                 Content = "Remove Password & Save Unprotected Copy",
                 Padding = new Thickness(14, 7, 14, 7),
-                Margin = new Thickness(0, 0, 0, 14),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             unlockBtn.Click += (_, _) => { UnlockRequested = true; DialogResult = true; };
-            stack.Children.Add(unlockBtn);
+            stack.Children.Add(DialogChrome.SectionCard(
+                "Unlock Document",
+                $"{fileName} — Currently password-protected / restricted",
+                unlockBtn,
+                headerRight: DialogChrome.CreateInfoPill("Encrypted", accent: true)));
         }
 
-        stack.Children.Add(DialogChrome.SectionLabel("Open (User) Password (required to view):"));
-        _userPwd = new PasswordBox { Margin = new Thickness(0, 0, 0, 8) };
-        stack.Children.Add(_userPwd);
+        var pwdGrid = DialogChrome.CreateFormGrid(168);
+        _userPwd = new PasswordBox();
+        _confirmUserPwd = new PasswordBox();
+        _ownerPwd = new PasswordBox();
+        DialogChrome.AddFormRow(pwdGrid, "Open (User) Password:", _userPwd, bottomMargin: 8);
+        DialogChrome.AddFormRow(pwdGrid, "Confirm Open Password:", _confirmUserPwd, bottomMargin: 8);
+        DialogChrome.AddFormRow(pwdGrid, "Owner Password (optional):", _ownerPwd, bottomMargin: 0);
 
-        stack.Children.Add(DialogChrome.SectionLabel("Confirm Open Password:"));
-        _confirmUserPwd = new PasswordBox { Margin = new Thickness(0, 0, 0, 10) };
-        stack.Children.Add(_confirmUserPwd);
+        stack.Children.Add(DialogChrome.SectionCard(
+            "AES-256 Password Protection",
+            isEncrypted ? "Set new passwords to re-encrypt this PDF" : $"{fileName} — Currently unprotected",
+            pwdGrid));
 
-        stack.Children.Add(DialogChrome.SectionLabel("Permissions (Owner) Password (optional):"));
-        _ownerPwd = new PasswordBox { Margin = new Thickness(0, 0, 0, 12) };
-        stack.Children.Add(_ownerPwd);
-
+        var permStack = new StackPanel();
         _chkPrint = new CheckBox { Content = "Allow Printing", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
         _chkCopy = new CheckBox { Content = "Allow Copying Text / Images", IsChecked = true, Margin = new Thickness(0, 0, 0, 6) };
-        _chkModify = new CheckBox { Content = "Allow Modifying & Annotating", IsChecked = false, Margin = new Thickness(0, 0, 0, 16) };
-        stack.Children.Add(_chkPrint);
-        stack.Children.Add(_chkCopy);
-        stack.Children.Add(_chkModify);
+        _chkModify = new CheckBox { Content = "Allow Modifying & Annotating", IsChecked = false };
+        permStack.Children.Add(_chkPrint);
+        permStack.Children.Add(_chkCopy);
+        permStack.Children.Add(_chkModify);
+        stack.Children.Add(DialogChrome.SectionCard("Document Permissions", null, permStack, margin: new Thickness(0, 0, 0, 2)));
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(16, 6, 16, 6) };
         var protectBtn = new Button { Content = "Encrypt (AES-256)", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         protectBtn.Click += (_, _) =>
         {
@@ -1358,9 +1763,7 @@ public sealed class SecurityDialog : FluentWindow
             UnlockRequested = false;
             DialogResult = true;
         };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(protectBtn);
-        stack.Children.Add(footer);
+        stack.Children.Add(DialogChrome.CreateActionBar(null, [cancelBtn, protectBtn]));
 
         body.Children.Add(stack);
         Loaded += (_, _) => _userPwd.Focus();

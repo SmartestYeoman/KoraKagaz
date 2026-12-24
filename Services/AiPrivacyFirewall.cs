@@ -117,8 +117,7 @@ public static class AiConfigStore
         int McpHttpPort,
         string ExtraSensitiveKeywordsCsv);
 
-    public static string DefaultSettingsPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoraKagaz", "ai_settings.json");
+    public static string DefaultSettingsPath => AppDataPaths.GetPath("ai_settings.json");
 
     public static AiConnectionSettings Load(string? customPath = null)
     {

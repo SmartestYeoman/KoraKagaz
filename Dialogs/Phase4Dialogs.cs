@@ -977,6 +977,8 @@ public sealed class KeyboardShortcutsDialog : FluentWindow
             ("Ctrl + Left / Right", "Previous / Next page"),
             ("Ctrl + G", "Go to Page (focus page number box)"),
             ("Ctrl + F / F3", "Find in document / Next match (+Shift = Prev)"),
+            ("Ctrl + Shift + F", "Power Search across all open tabs with snippet results list"),
+            ("Ctrl + Alt + T / S", "Table Snip (Word & Excel) / Quick-Sum Tally Snip"),
             ("Ctrl + + / - / 0", "Zoom In / Zoom Out / 100%"),
             ("Ctrl + 1 / 2", "Fit Width / Fit Page"),
             ("Ctrl + R / Shift+R", "Rotate Clockwise / Counter-Clockwise"),
@@ -1353,13 +1355,12 @@ public sealed class ManageBookmarksDialog : FluentWindow
         }
         AddBookmarkTree(existing, 0);
 
-        Grid body = DialogChrome.CreateShell(this, $"Manage Bookmarks — {fileName}", 560, 470, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, $"Manage Bookmarks — {fileName}", 580, 490, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var addRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        var addRow = new Grid();
         addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(74) });
@@ -1377,10 +1378,15 @@ public sealed class ManageBookmarksDialog : FluentWindow
         addRow.Children.Add(_titleBox);
         addRow.Children.Add(_pageBox);
         addRow.Children.Add(addBtn);
-        Grid.SetRow(addRow, 0);
-        body.Children.Add(addRow);
+        Border addCard = DialogChrome.SectionCard("Add or Edit Bookmark", "Enter section title and destination page number", addRow);
+        Grid.SetRow(addCard, 0);
+        body.Children.Add(addCard);
 
-        _listBox = new ListBox { Margin = new Thickness(0, 0, 0, 10) };
+        var listGrid = new Grid();
+        listGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        listGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        _listBox = new ListBox { Tag = "No bookmarks yet — add a section above" };
         _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete) { e.Handled = true; RemoveSelected(); } };
         _listBox.SelectionChanged += (_, _) =>
         {
@@ -1391,32 +1397,35 @@ public sealed class ManageBookmarksDialog : FluentWindow
             }
             SyncSelectionButtons();
         };
-        Grid.SetRow(_listBox, 1);
-        body.Children.Add(_listBox);
+        Grid.SetRow(_listBox, 0);
+        listGrid.Children.Add(_listBox);
 
-        var toolsRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
-        _updateBtn = new Button { Content = "Update Selected", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 4) };
+        var toolsRow = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        _updateBtn = new Button { Content = "Update Selected", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 0) };
         _updateBtn.Click += (_, _) => UpdateSelected();
-        _upBtn = new Button { Content = "Move Up", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 4) };
+        _upBtn = new Button { Content = "Move Up", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 0) };
         _upBtn.Click += (_, _) => MoveSelected(-1);
-        _downBtn = new Button { Content = "Move Down", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 4) };
+        _downBtn = new Button { Content = "Move Down", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 0) };
         _downBtn.Click += (_, _) => MoveSelected(+1);
-        _delBtn = new Button { Content = "Remove", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 6, 4) };
+        _delBtn = new Button { Content = "Remove", Padding = new Thickness(10, 4, 10, 4) };
         _delBtn.Click += (_, _) => RemoveSelected();
         toolsRow.Children.Add(_updateBtn);
         toolsRow.Children.Add(_upBtn);
         toolsRow.Children.Add(_downBtn);
         toolsRow.Children.Add(_delBtn);
-        Grid.SetRow(toolsRow, 2);
-        body.Children.Add(toolsRow);
+        Grid.SetRow(toolsRow, 1);
+        listGrid.Children.Add(toolsRow);
 
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        footer.Children.Add(new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) });
+        Border listCard = DialogChrome.SectionCard("Document Outline", null, listGrid, margin: new Thickness(0, 0, 0, 2));
+        Grid.SetRow(listCard, 1);
+        body.Children.Add(listCard);
+
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
         var saveBtn = new Button { Content = "Save Bookmarks", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
         saveBtn.Click += (_, _) => { DialogResult = true; };
-        footer.Children.Add(saveBtn);
-        Grid.SetRow(footer, 3);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar(null, [cancelBtn, saveBtn]);
+        Grid.SetRow(actionBar, 2);
+        body.Children.Add(actionBar);
 
         RefreshList();
     }
@@ -1682,7 +1691,7 @@ public sealed class NormalizeDeskewDialog : FluentWindow
                     rot.Freeze();
                     after = rot;
                 }
-                string sizeStr = $"{sz.WidthPt / 72.0:0.1}×{sz.HeightPt / 72.0:0.1} in";
+                string sizeStr = $"{sz.WidthPt / 72.0:0.0}×{sz.HeightPt / 72.0:0.0} in";
                 string targetStr = doA4 ? (sz.WidthPt > sz.HeightPt ? "A4 Landscape" : "A4 Portrait") : "Original size";
                 string scanStr = isScan
                     ? (Math.Abs(skew) >= 0.5 ? $"Scan detected • Tilt {skew:+0.0;-0.0}° -> 0.0°" : "Scan detected • Already straight (0.0°)")
@@ -1734,31 +1743,18 @@ public sealed class ManageLinksDialog : FluentWindow
         _pageIndex = Math.Clamp(pageIndex, 0, Math.Max(0, engine.PageCount - 1));
         _selectedTextRect = selectedTextRect;
 
-        Grid body = DialogChrome.CreateShell(this, $"Hyperlinks — Page {_pageIndex + 1} of {engine.PageCount}", 620, 520, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid body = DialogChrome.CreateShell(this, $"Hyperlinks — Page {_pageIndex + 1} of {engine.PageCount}", 640, 550, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var topLbl = DialogChrome.SectionLabel($"Existing Clickable Links on Page {_pageIndex + 1}:");
-        Grid.SetRow(topLbl, 0);
-        body.Children.Add(topLbl);
-
-        _linkList = new ListBox { Margin = new Thickness(0, 0, 0, 10) };
+        _linkList = new ListBox { Tag = $"No clickable links on Page {_pageIndex + 1} yet" };
         _linkList.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete) { e.Handled = true; DeleteSelectedLink(); } };
         _linkList.SelectionChanged += (_, _) => PopulateFromSelectedLink();
-        Grid.SetRow(_linkList, 1);
-        body.Children.Add(_linkList);
 
-        var addCard = new Border
-        {
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 10, 12, 10),
-            Margin = new Thickness(0, 0, 0, 12)
-        };
-        addCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        addCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        Border linksCard = DialogChrome.SectionCard($"Existing Clickable Links (Page {_pageIndex + 1})", null, _linkList);
+        Grid.SetRow(linksCard, 0);
+        body.Children.Add(linksCard);
 
         var form = new StackPanel();
         var typeRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
@@ -1821,13 +1817,14 @@ public sealed class ManageLinksDialog : FluentWindow
         addBtnRow.Children.Add(delLinkBtn);
         form.Children.Add(addBtnRow);
 
-        addCard.Child = form;
-        Grid.SetRow(addCard, 2);
+        Border addCard = DialogChrome.SectionCard("Add or Edit Link", null, form, margin: new Thickness(0, 0, 0, 2));
+        Grid.SetRow(addCard, 1);
         body.Children.Add(addCard);
 
-        var closeBtn = new Button { Content = "Done", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6), HorizontalAlignment = HorizontalAlignment.Right };
-        Grid.SetRow(closeBtn, 3);
-        body.Children.Add(closeBtn);
+        var closeBtn = new Button { Content = "Done", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6) };
+        Border actionBar = DialogChrome.CreateActionBar(null, [closeBtn]);
+        Grid.SetRow(actionBar, 2);
+        body.Children.Add(actionBar);
 
         _rbUrl.Checked += (_, _) => SyncType();
         _rbPage.Checked += (_, _) => SyncType();

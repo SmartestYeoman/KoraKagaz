@@ -79,6 +79,34 @@ public sealed record DetectedTable(
     public int ColCount => Cells.GetLength(1);
 }
 
+public enum TableSnipExtractionMode { Auto, Borderless, VectorGrid, ForceOcr }
+
+public sealed record TableSnipOptions(
+    TableSnipExtractionMode Mode = TableSnipExtractionMode.Auto,
+    bool UseOcrForScanned = true,
+    bool MergeWrappedRows = true,
+    double RowToleranceScale = 1.0,
+    int OcrDpi = 220,
+    double[]? CustomColumnSplitsVisualX = null);
+
+public sealed record TableSnipResult(
+    List<string[]> Rows,
+    bool[] NumericColumns,
+    bool HasHeaderRow,
+    int[,]? ColSpans,
+    string Tsv,
+    string HtmlFragment,
+    string CfHtmlClipboard,
+    int RowCount,
+    int ColCount,
+    bool UsedOcr,
+    string DetectionMode,
+    double VisualRegionLeft = 0,
+    double VisualRegionRight = 0,
+    double VisualRegionBottom = 0,
+    double VisualRegionTop = 0,
+    double[]? DetectedColumnSplitsX = null);
+
 public abstract record PageBlock(double TopY, double BottomY);
 public sealed record TablePageBlock(DetectedTable Table) : PageBlock(Table.TopY, Table.BottomY);
 public sealed record LinePageBlock(VisualLine Line, string? BannerFillHex) : PageBlock(Line.Top, Line.Bottom);
@@ -211,6 +239,14 @@ public static partial class PdfConverterService
         }
 
         if (spans.Count == 0) return [];
+
+        // Normalize coordinates to visual reading orientation when the page has intrinsic rotation (90/180/270)
+        PageCoordMap pageVisualMap = engine.GetPageCoordMap(pageIndex, Math.Max(1.0, sz.WidthPt), Math.Max(1.0, sz.HeightPt), 0);
+        if (pageVisualMap.IsValid && IsRotatedVisualMapping(pageVisualMap, sz))
+        {
+            spans = TransformSpansToVisualCoords(spans, pageVisualMap, sz.HeightPt);
+            vectors = TransformVectorsToVisualCoords(vectors, pageVisualMap, sz.HeightPt);
+        }
 
         var blocks = new List<PageBlock>();
         var consumedSpans = new HashSet<int>();
@@ -821,9 +857,10 @@ public static partial class PdfConverterService
         return means;
     }
 
-    private static List<VisualLine> GroupSpansIntoVisualLines(List<StyledTextSpan> spans)
+    private static List<VisualLine> GroupSpansIntoVisualLines(List<StyledTextSpan> spans, double rowTolScale = 1.0)
     {
         if (spans.Count == 0) return [];
+        double scale = Math.Clamp(rowTolScale, 0.4, 2.5);
         var sorted = spans.OrderByDescending(s => s.EffectiveBaselineY).ThenBy(s => s.Left).ToList();
         var buckets = new List<(double BaseSum, int Count, List<StyledTextSpan> Spans)>();
 
@@ -841,13 +878,13 @@ public static partial class PdfConverterService
                 double refFont = Math.Max(sp.FontSizePt, refSp.FontSizePt);
                 double baseDiff = Math.Abs(spBase - meanBase);
 
-                bool baseMatch = baseDiff <= Math.Max(refFont * 0.34, 3.0);
+                bool baseMatch = baseDiff <= Math.Max(refFont * 0.34, 3.0) * scale;
 
                 double bTop = buckets[r].Spans.Max(x => x.Top);
                 double bBot = buckets[r].Spans.Min(x => x.Bottom);
                 double overlap = Math.Min(bTop, sp.Top) - Math.Max(bBot, sp.Bottom);
                 double minH = Math.Max(1.0, Math.Min(bTop - bBot, spH));
-                bool overlapMatch = (overlap / minH >= 0.50) && baseDiff <= Math.Max(refFont * 0.60, 5.2);
+                bool overlapMatch = (overlap / minH >= 0.50) && baseDiff <= Math.Max(refFont * 0.60, 5.2) * scale;
 
                 if ((baseMatch || overlapMatch) && baseDiff < bestDist)
                 {
@@ -1732,6 +1769,18 @@ public static partial class PdfConverterService
     private enum HorizontalOp { Sum, Diff, Product }
     private sealed record HorizontalFormulaSpec(int TargetCol, HorizontalOp Op, int[] OperandCols);
 
+    private static readonly Regex RxNumericTableCell = new(
+        @"^(?:[\(\-\+₹$€£¥]|\b(?:rs\.?|inr|usd)\s*)*\d[\d,]*(?:\.\d+)?(?:\s*%|\s*(?:cr|dr)\.?)?\)?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static bool LooksLikeNumericTableCell(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string t = text.Trim();
+        if (t is "-" or "—" or "–" or "NIL" or "nil" or "N/A") return false;
+        return RxNumericTableCell.IsMatch(t);
+    }
+
     /// <summary>Extracts any user-dragged rectangular PDF table region into clean Excel-ready Tab-Separated Values (TSV) for 1-click clipboard paste.</summary>
     public static async Task<(string Tsv, int Rows, int Cols)> ExtractRegionAsTsvAsync(
         PdfEngine engine,
@@ -1740,12 +1789,49 @@ public static partial class PdfConverterService
         bool useOcrForScanned = true,
         CancellationToken ct = default)
     {
-        if (pageIndex < 0 || pageIndex >= engine.PageCount) return (string.Empty, 0, 0);
+        TableSnipResult res = await ExtractRegionTableAsync(engine, pageIndex, region, useOcrForScanned, mergeWrappedRows: true, ct).ConfigureAwait(false);
+        return (res.Tsv, res.RowCount, res.ColCount);
+    }
+
+    /// <summary>
+    /// Pro Table Snip Engine (D5): extracts a dragged PDF table region with rotated-page support,
+    /// vector/ruled/header-anchored + numeric-cluster column detection, multi-line wrapped cell merging,
+    /// merged-header spans, and dual-format TSV + Windows CF_HTML clipboard output for Word and Excel.
+    /// </summary>
+    public static Task<TableSnipResult> ExtractRegionTableAsync(
+        PdfEngine engine,
+        int pageIndex,
+        PdfRect region,
+        bool useOcrForScanned = true,
+        bool mergeWrappedRows = true,
+        CancellationToken ct = default)
+        => ExtractRegionTableAsync(
+            engine,
+            pageIndex,
+            region,
+            new TableSnipOptions(TableSnipExtractionMode.Auto, useOcrForScanned, mergeWrappedRows),
+            ct);
+
+    public static async Task<TableSnipResult> ExtractRegionTableAsync(
+        PdfEngine engine,
+        int pageIndex,
+        PdfRect region,
+        TableSnipOptions options,
+        CancellationToken ct = default)
+    {
+        static TableSnipResult Empty() => new([], [], false, null, string.Empty, string.Empty, string.Empty, 0, 0, false, "Empty");
+
+        if (pageIndex < 0 || pageIndex >= engine.PageCount) return Empty();
         double rL = Math.Min(region.Left, region.Right);
         double rR = Math.Max(region.Left, region.Right);
         double rB = Math.Min(region.Bottom, region.Top);
         double rT = Math.Max(region.Bottom, region.Top);
-        if ((rR - rL) < 8.0 || (rT - rB) < 6.0) return (string.Empty, 0, 0);
+        if ((rR - rL) < 8.0 || (rT - rB) < 6.0) return Empty();
+
+        bool useOcrForScanned = options.UseOcrForScanned || options.Mode == TableSnipExtractionMode.ForceOcr;
+        bool mergeWrappedRows = options.MergeWrappedRows;
+        double rowTolScale = Math.Clamp(options.RowToleranceScale, 0.4, 2.5);
+        int ocrDpi = Math.Clamp(options.OcrDpi, 150, 360);
 
         PageVectorGraphics allVec = engine.GetPageVectorGraphics(pageIndex);
         var clippedH = allVec.HLines.Where(h => h.X2 >= rL - 4 && h.X1 <= rR + 4 && h.Y >= rB - 4 && h.Y <= rT + 4).ToList();
@@ -1753,40 +1839,46 @@ public static partial class PdfConverterService
         var clippedF = allVec.FillRects.Where(f => f.Right >= rL - 4 && f.Left <= rR + 4 && f.Top >= rB - 4 && f.Bottom <= rT + 4).ToList();
         var subVec = new PageVectorGraphics(clippedH, clippedV, clippedF);
 
-        List<StyledTextSpan> allSpans = engine.GetStyledTextRuns(pageIndex, subVec);
-        var spans = allSpans.Where(s =>
-        {
-            double cx = (s.Left + s.Right) * 0.5;
-            double cy = (s.Bottom + s.Top) * 0.5;
-            return cx >= rL - 2.0 && cx <= rR + 2.0 && cy >= rB - 2.0 && cy <= rT + 2.0;
-        }).ToList();
-
+        List<StyledTextSpan> spans = [];
+        bool usedOcr = false;
         bool snipBrokenFont = false;
-        if (spans.Count > 0)
+
+        if (options.Mode != TableSnipExtractionMode.ForceOcr)
         {
-            string joinedSnip = string.Join(" ", spans.Select(s => s.Text));
-            if (useOcrForScanned && TextQualitySanitizer.EvaluateTextQuality(joinedSnip, sparseThreshold: 4).NeedsOcrFallback)
+            List<StyledTextSpan> allSpans = engine.GetStyledTextRuns(pageIndex, subVec);
+            spans = allSpans.Where(s =>
             {
-                snipBrokenFont = true;
-            }
-            else
+                double cx = (s.Left + s.Right) * 0.5;
+                double cy = (s.Bottom + s.Top) * 0.5;
+                return cx >= rL - 2.0 && cx <= rR + 2.0 && cy >= rB - 2.0 && cy <= rT + 2.0;
+            }).ToList();
+
+            if (spans.Count > 0)
             {
-                for (int i = 0; i < spans.Count; i++)
+                string joinedSnip = string.Join(" ", spans.Select(s => s.Text));
+                if (useOcrForScanned && TextQualitySanitizer.EvaluateTextQuality(joinedSnip, sparseThreshold: 4).NeedsOcrFallback)
                 {
-                    string cleanTxt = TextQualitySanitizer.SanitizeSpanText(spans[i].Text);
-                    if (!string.Equals(cleanTxt, spans[i].Text, StringComparison.Ordinal))
-                        spans[i] = spans[i] with { Text = cleanTxt };
+                    snipBrokenFont = true;
                 }
-                spans.RemoveAll(s => string.IsNullOrEmpty(s.Text));
+                else
+                {
+                    for (int i = 0; i < spans.Count; i++)
+                    {
+                        string cleanTxt = TextQualitySanitizer.SanitizeSpanText(spans[i].Text);
+                        if (!string.Equals(cleanTxt, spans[i].Text, StringComparison.Ordinal))
+                            spans[i] = spans[i] with { Text = cleanTxt };
+                    }
+                    spans.RemoveAll(s => string.IsNullOrEmpty(s.Text));
+                }
             }
         }
 
-        if ((spans.Count == 0 || snipBrokenFont) && useOcrForScanned)
+        if ((spans.Count == 0 || snipBrokenFont || options.Mode == TableSnipExtractionMode.ForceOcr) && useOcrForScanned)
         {
             try
             {
                 PdfPageSize sz = engine.PageSizes[pageIndex];
-                OcrPageResult ocr = await PdfOcrService.RecognizePageAsync(engine, pageIndex, null, dpi: 220, ct).ConfigureAwait(false);
+                OcrPageResult ocr = await PdfOcrService.RecognizePageAsync(engine, pageIndex, null, dpi: ocrDpi, ct).ConfigureAwait(false);
                 PageCoordMap ocrMap = engine.GetPageCoordMap(pageIndex, ocr.ImageWidth, ocr.ImageHeight, 0);
                 List<StyledTextSpan> ocrSpans = MapOcrWordsToStyledSpans(ocr, sz, ocrMap)
                     .Where(s =>
@@ -1796,74 +1888,617 @@ public static partial class PdfConverterService
                         return cx >= rL - 2.0 && cx <= rR + 2.0 && cy >= rB - 2.0 && cy <= rT + 2.0;
                     }).ToList();
                 if (ocrSpans.Count > 0)
+                {
                     spans = ocrSpans;
+                    usedOcr = true;
+                }
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) { AppLogger.Warn("Convert", "Region OCR snip fallback skipped", ex.Message); }
         }
 
-        if (spans.Count == 0) return (string.Empty, 0, 0);
+        if (spans.Count == 0) return Empty();
+
+        // Normalize coordinates to visual reading orientation when the page has intrinsic rotation (90/180/270)
+        PdfPageSize pageSize = engine.PageSizes[pageIndex];
+        PageCoordMap visualMap = engine.GetPageCoordMap(pageIndex, Math.Max(1.0, pageSize.WidthPt), Math.Max(1.0, pageSize.HeightPt), 0);
+        bool needsVisualTransform = visualMap.IsValid && IsRotatedVisualMapping(visualMap, pageSize);
+
+        double visRegL = rL, visRegR = rR, visRegB = rB, visRegT = rT;
+        if (visualMap.IsValid)
+        {
+            var vp1 = visualMap.PdfToDip(rL, rB);
+            var vp2 = visualMap.PdfToDip(rR, rT);
+            var vp3 = visualMap.PdfToDip(rL, rT);
+            var vp4 = visualMap.PdfToDip(rR, rB);
+            visRegL = Math.Min(Math.Min(vp1.X, vp2.X), Math.Min(vp3.X, vp4.X));
+            visRegR = Math.Max(Math.Max(vp1.X, vp2.X), Math.Max(vp3.X, vp4.X));
+            visRegT = pageSize.HeightPt - Math.Min(Math.Min(vp1.Y, vp2.Y), Math.Min(vp3.Y, vp4.Y));
+            visRegB = pageSize.HeightPt - Math.Max(Math.Max(vp1.Y, vp2.Y), Math.Max(vp3.Y, vp4.Y));
+        }
+
+        if (needsVisualTransform)
+        {
+            spans = TransformSpansToVisualCoords(spans, visualMap, pageSize.HeightPt);
+            subVec = TransformVectorsToVisualCoords(subVec, visualMap, pageSize.HeightPt);
+        }
 
         var consumed = new HashSet<int>();
         var rowsOut = new List<string[]>();
+        var rowBoldHints = new List<bool>();
+        var rowFillHints = new List<bool>();
+        int[,]? colSpans = null;
+        double[]? detectedSplitsX = null;
+        string detectionMode;
 
-        // 1. Try vector-bordered + horizontal-ruled table detectors on the snipped region
+        bool hasCustomSplits = options.CustomColumnSplitsVisualX is { Length: > 0 };
+
+        // 1. Try vector-bordered + horizontal-ruled table detectors unless user requested Borderless / Custom Splits
         var tables = new List<DetectedTable>();
-        tables.AddRange(DetectVectorTables(subVec, spans, consumed));
-        tables.AddRange(DetectHorizontalRuledTables(subVec, spans, consumed));
-        tables.Sort((a, b) => b.TopY.CompareTo(a.TopY));
+        if (!hasCustomSplits && options.Mode is TableSnipExtractionMode.Auto or TableSnipExtractionMode.VectorGrid)
+        {
+            tables.AddRange(DetectVectorTables(subVec, spans, consumed));
+            if (options.Mode == TableSnipExtractionMode.Auto)
+                tables.AddRange(DetectHorizontalRuledTables(subVec, spans, consumed));
+            tables.Sort((a, b) => b.TopY.CompareTo(a.TopY));
+        }
 
         if (tables.Count > 0 && consumed.Count >= spans.Count * 0.5)
         {
+            detectionMode = tables[0].IsVectorBordered ? "Vector Grid" : "Horizontal Ruled";
+            if (tables[0].ColXs.Length > 2)
+                detectedSplitsX = tables[0].ColXs[1..^1];
+            int maxColsTbl = tables.Max(t => t.ColCount);
+            var spanRows = new List<int[]>();
             foreach (DetectedTable tbl in tables)
             {
                 for (int r = 0; r < tbl.RowCount; r++)
                 {
-                    var row = new string[tbl.ColCount];
+                    // Detect stacked multi-column data rows inside a single horizontal-ruled band
+                    // (e.g., two full data rows sharing one shaded/ruled band with no horizontal line between them).
+                    int multiLineCols = 0;
                     for (int c = 0; c < tbl.ColCount; c++)
-                        row[c] = tbl.Cells[r, c].IsMergedContinuation ? string.Empty : tbl.Cells[r, c].PlainText;
+                    {
+                        TableCellData cell = tbl.Cells[r, c];
+                        if (!cell.IsMergedContinuation && cell.Lines.Count >= 2)
+                            multiLineCols++;
+                    }
+
+                    if (multiLineCols >= 2)
+                    {
+                        var bandSpans = new List<(int Col, StyledTextSpan Span)>();
+                        bool bandFill = false;
+                        for (int c = 0; c < tbl.ColCount; c++)
+                        {
+                            TableCellData cell = tbl.Cells[r, c];
+                            if (cell.IsMergedContinuation) continue;
+                            if (!string.IsNullOrEmpty(cell.FillHex)) bandFill = true;
+                            foreach (VisualLine vl in cell.Lines)
+                                foreach (StyledTextSpan sp in vl.Runs)
+                                    bandSpans.Add((c, sp));
+                        }
+
+                        List<VisualLine> subLines = GroupSpansIntoVisualLines(bandSpans.Select(x => x.Span).ToList(), rowTolScale);
+                        if (subLines.Count >= 2)
+                        {
+                            var colBySpan = new Dictionary<StyledTextSpan, int>(ReferenceEqualityComparer.Instance);
+                            foreach (var (colIdx, sp) in bandSpans)
+                                colBySpan.TryAdd(sp, colIdx);
+
+                            var subRowEntries = new List<(string[] Cells, bool AnyBold, int PopulatedCols)>(subLines.Count);
+                            foreach (VisualLine sl in subLines)
+                            {
+                                var buckets = new List<StyledTextSpan>[maxColsTbl];
+                                for (int c = 0; c < maxColsTbl; c++) buckets[c] = [];
+                                foreach (StyledTextSpan sp in sl.Runs)
+                                {
+                                    int colIdx = colBySpan.TryGetValue(sp, out int mapped) ? mapped : 0;
+                                    if (colIdx >= 0 && colIdx < maxColsTbl) buckets[colIdx].Add(sp);
+                                }
+                                var sRow = new string[maxColsTbl];
+                                int pop = 0;
+                                for (int c = 0; c < maxColsTbl; c++)
+                                {
+                                    sRow[c] = VisualLine.JoinRunsText(buckets[c]);
+                                    if (!string.IsNullOrWhiteSpace(sRow[c])) pop++;
+                                }
+                                bool sBold = sl.Runs.Any(rn => rn.IsBold);
+                                subRowEntries.Add((sRow, sBold, pop));
+                            }
+
+                            int multiColSubRows = subRowEntries.Count(e => e.PopulatedCols >= 2);
+                            if (multiColSubRows >= 2)
+                            {
+                                foreach (var entry in subRowEntries)
+                                {
+                                    if (entry.PopulatedCols == 0) continue;
+                                    var spRow = new int[maxColsTbl];
+                                    for (int c = 0; c < maxColsTbl; c++) spRow[c] = 1;
+                                    rowsOut.Add(entry.Cells);
+                                    spanRows.Add(spRow);
+                                    rowBoldHints.Add(entry.AnyBold);
+                                    rowFillHints.Add(bandFill);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    var row = new string[maxColsTbl];
+                    var spRowSingle = new int[maxColsTbl];
+                    bool anyBold = false;
+                    bool anyFill = false;
+                    for (int c = 0; c < tbl.ColCount; c++)
+                    {
+                        TableCellData cell = tbl.Cells[r, c];
+                        if (cell.IsMergedContinuation)
+                        {
+                            row[c] = string.Empty;
+                            spRowSingle[c] = 0; // continuation marker
+                        }
+                        else
+                        {
+                            row[c] = cell.PlainText;
+                            spRowSingle[c] = Math.Max(1, cell.ColSpan);
+                            if (!string.IsNullOrEmpty(cell.FillHex)) anyFill = true;
+                            if (cell.Lines.Any(l => l.Runs.Any(rn => rn.IsBold))) anyBold = true;
+                        }
+                    }
+                    for (int c = tbl.ColCount; c < maxColsTbl; c++) spRowSingle[c] = 1;
                     if (row.Any(cell => !string.IsNullOrWhiteSpace(cell)))
+                    {
                         rowsOut.Add(row);
+                        spanRows.Add(spRowSingle);
+                        rowBoldHints.Add(anyBold);
+                        rowFillHints.Add(anyFill);
+                    }
                 }
+            }
+            if (rowsOut.Count > 0)
+            {
+                colSpans = new int[rowsOut.Count, maxColsTbl];
+                for (int r = 0; r < rowsOut.Count; r++)
+                    for (int c = 0; c < maxColsTbl; c++)
+                        colSpans[r, c] = spanRows[r][c];
             }
         }
         else
         {
-            // 2. Fallback: visual lines + 1pt occupancy-histogram column boundaries (works on partial snips too!)
-            List<VisualLine> vLines = GroupSpansIntoVisualLines(spans);
-            var segRows = vLines.Select(SplitLineIntoColumnSegments).ToList();
-            var rowIntervals = segRows.Select(sr => sr.Select(sg => (sg.Min(s => s.Left), sg.Max(s => s.Right))).ToList()).ToList();
-            double minX = spans.Min(s => s.Left);
-            double maxX = spans.Max(s => s.Right);
-            double[] colBounds = FindColumnBoundariesByHistogram(rowIntervals, minX, maxX);
-            int cols = Math.Max(1, colBounds.Length - 1);
+            detectionMode = hasCustomSplits
+                ? (usedOcr ? "Custom Splits (OCR)" : "Custom Splits")
+                : (usedOcr ? "OCR Smart Table" : "Smart Borderless");
+            ExtractBorderlessRegionRows(
+                spans,
+                subVec.HLines,
+                mergeWrappedRows,
+                rowsOut,
+                rowBoldHints,
+                rowFillHints,
+                out colSpans,
+                out detectedSplitsX,
+                rowTolScale,
+                options.CustomColumnSplitsVisualX);
+        }
 
-            for (int r = 0; r < vLines.Count; r++)
+        if (rowsOut.Count == 0) return Empty();
+        int maxCols = rowsOut.Max(r => r.Length);
+        for (int r = 0; r < rowsOut.Count; r++)
+        {
+            if (rowsOut[r].Length < maxCols)
             {
-                var cellBuckets = new List<StyledTextSpan>[cols];
-                for (int c = 0; c < cols; c++) cellBuckets[c] = [];
-                foreach (var seg in segRows[r])
-                {
-                    double segL = seg.Min(s => s.Left), segR = seg.Max(s => s.Right);
-                    int bestC = 0;
-                    double bestOv = -1;
-                    for (int c = 0; c < cols; c++)
-                    {
-                        double ov = Math.Min(segR, colBounds[c + 1]) - Math.Max(segL, colBounds[c]);
-                        if (ov > bestOv) { bestOv = ov; bestC = c; }
-                    }
-                    cellBuckets[bestC].AddRange(seg);
-                }
-                string[] row = new string[cols];
-                for (int c = 0; c < cols; c++)
-                    row[c] = VisualLine.JoinRunsText(cellBuckets[c]);
-                rowsOut.Add(row);
+                string[] padded = new string[maxCols];
+                Array.Copy(rowsOut[r], padded, rowsOut[r].Length);
+                for (int c = rowsOut[r].Length; c < maxCols; c++) padded[c] = string.Empty;
+                rowsOut[r] = padded;
             }
         }
 
-        if (rowsOut.Count == 0) return (string.Empty, 0, 0);
-        int maxCols = rowsOut.Max(r => r.Length);
+        bool hasHeaderRow = DetectSnipHeaderRow(rowsOut, rowBoldHints, rowFillHints, maxCols);
+        bool[] numericCols = DetectSnipNumericColumns(rowsOut, maxCols, hasHeaderRow ? 1 : 0);
 
+        string tsv = BuildTsvFromRows(rowsOut);
+        var (htmlFrag, cfHtml) = BuildTableHtmlAndCfHtml(rowsOut, numericCols, hasHeaderRow, colSpans);
+        if (usedOcr && !detectionMode.Contains("OCR", StringComparison.Ordinal))
+            detectionMode += " (OCR)";
+
+        return new TableSnipResult(
+            rowsOut, numericCols, hasHeaderRow, colSpans, tsv, htmlFrag, cfHtml,
+            rowsOut.Count, maxCols, usedOcr, detectionMode,
+            visRegL, visRegR, visRegB, visRegT, detectedSplitsX);
+    }
+
+    private static bool IsRotatedVisualMapping(PageCoordMap map, PdfPageSize sz)
+    {
+        // On unrotated standard pages, moving +X in PDF moves +X in DIP and +Y in PDF moves -Y in DIP.
+        var o = map.PdfToDip(0, 0);
+        var px = map.PdfToDip(Math.Max(10, sz.WidthPt * 0.25), 0);
+        var py = map.PdfToDip(0, Math.Max(10, sz.HeightPt * 0.25));
+        bool xAligned = (px.X - o.X) > 2.0 && Math.Abs(px.Y - o.Y) < 2.0;
+        bool yAligned = (py.Y - o.Y) < -2.0 && Math.Abs(py.X - o.X) < 2.0;
+        return !(xAligned && yAligned);
+    }
+
+    private static List<StyledTextSpan> TransformSpansToVisualCoords(List<StyledTextSpan> spans, PageCoordMap map, double visualH)
+    {
+        var result = new List<StyledTextSpan>(spans.Count);
+        foreach (StyledTextSpan s in spans)
+        {
+            var p1 = map.PdfToDip(s.Left, s.Bottom);
+            var p2 = map.PdfToDip(s.Right, s.Top);
+            var p3 = map.PdfToDip(s.Left, s.Top);
+            var p4 = map.PdfToDip(s.Right, s.Bottom);
+            double l = Math.Min(Math.Min(p1.X, p2.X), Math.Min(p3.X, p4.X));
+            double r = Math.Max(Math.Max(p1.X, p2.X), Math.Max(p3.X, p4.X));
+            double topDip = Math.Min(Math.Min(p1.Y, p2.Y), Math.Min(p3.Y, p4.Y));
+            double botDip = Math.Max(Math.Max(p1.Y, p2.Y), Math.Max(p3.Y, p4.Y));
+            // Flip DIP Y back to PDF-style Y-up so GroupSpansIntoVisualLines / table detectors sort top-down identically
+            double topY = visualH - topDip;
+            double botY = visualH - botDip;
+            double newBaseY = botY;
+            double newBaseX = l;
+            if (!double.IsNaN(s.BaselineX) && !double.IsNaN(s.BaselineY))
+            {
+                var bp = map.PdfToDip(s.BaselineX, s.BaselineY);
+                newBaseX = bp.X;
+                newBaseY = visualH - bp.Y;
+            }
+            result.Add(s with { Left = l, Right = r, Bottom = botY, Top = topY, BaselineY = newBaseY, BaselineX = newBaseX });
+        }
+        return result;
+    }
+
+    private static PageVectorGraphics TransformVectorsToVisualCoords(PageVectorGraphics vec, PageCoordMap map, double visualH)
+    {
+        var hOut = new List<VectorHLine>();
+        var vOut = new List<VectorVLine>();
+        foreach (VectorHLine h in vec.HLines)
+        {
+            var a = map.PdfToDip(h.X1, h.Y);
+            var b = map.PdfToDip(h.X2, h.Y);
+            double ay = visualH - a.Y, by = visualH - b.Y;
+            if (Math.Abs(ay - by) <= 2.0)
+                hOut.Add(new VectorHLine(Math.Min(a.X, b.X), Math.Max(a.X, b.X), (ay + by) * 0.5, h.Thickness, h.ColorHex));
+            else if (Math.Abs(a.X - b.X) <= 2.0)
+                vOut.Add(new VectorVLine((a.X + b.X) * 0.5, Math.Min(ay, by), Math.Max(ay, by), h.Thickness, h.ColorHex));
+        }
+        foreach (VectorVLine v in vec.VLines)
+        {
+            var a = map.PdfToDip(v.X, v.Y1);
+            var b = map.PdfToDip(v.X, v.Y2);
+            double ay = visualH - a.Y, by = visualH - b.Y;
+            if (Math.Abs(a.X - b.X) <= 2.0)
+                vOut.Add(new VectorVLine((a.X + b.X) * 0.5, Math.Min(ay, by), Math.Max(ay, by), v.Thickness, v.ColorHex));
+            else if (Math.Abs(ay - by) <= 2.0)
+                hOut.Add(new VectorHLine(Math.Min(a.X, b.X), Math.Max(a.X, b.X), (ay + by) * 0.5, v.Thickness, v.ColorHex));
+        }
+        var fOut = new List<VectorFillRect>();
+        foreach (VectorFillRect f in vec.FillRects)
+        {
+            var p1 = map.PdfToDip(f.Left, f.Bottom);
+            var p2 = map.PdfToDip(f.Right, f.Top);
+            double l = Math.Min(p1.X, p2.X), r = Math.Max(p1.X, p2.X);
+            double t = visualH - Math.Min(p1.Y, p2.Y), b = visualH - Math.Max(p1.Y, p2.Y);
+            fOut.Add(new VectorFillRect(l, b, r, t, f.FillHex));
+        }
+        return new PageVectorGraphics(hOut, vOut, fOut);
+    }
+
+    private static void ExtractBorderlessRegionRows(
+        List<StyledTextSpan> spans,
+        List<VectorHLine> hLines,
+        bool mergeWrappedRows,
+        List<string[]> rowsOut,
+        List<bool> rowBoldHints,
+        List<bool> rowFillHints,
+        out int[,]? colSpans,
+        out double[]? detectedSplitsX,
+        double rowTolScale = 1.0,
+        double[]? customSplitsX = null)
+    {
+        colSpans = null;
+        detectedSplitsX = null;
+        List<VisualLine> vLines = GroupSpansIntoVisualLines(spans, rowTolScale);
+        if (vLines.Count == 0) return;
+
+        var segRows = vLines.Select(SplitLineIntoColumnSegments).ToList();
+        var rowIntervals = segRows.Select(sr => sr.Select(sg => (sg.Min(s => s.Left), sg.Max(s => s.Right))).ToList()).ToList();
+        double minX = spans.Min(s => s.Left);
+        double maxX = spans.Max(s => s.Right);
+
+        double[] colBounds;
+        if (customSplitsX is { Length: > 0 })
+        {
+            var sortedSplits = customSplitsX.Where(x => !double.IsNaN(x) && !double.IsInfinity(x)).OrderBy(x => x).ToList();
+            var bList = new List<double> { Math.Min(minX - 4.0, sortedSplits[0] - 4.0) };
+            foreach (double sx in sortedSplits)
+            {
+                if (sx > bList[^1] + 2.0) bList.Add(sx);
+            }
+            bList.Add(Math.Max(maxX + 4.0, bList[^1] + 4.0));
+            colBounds = [.. bList];
+        }
+        else
+        {
+            colBounds = FindRefinedSnipColumnBoundaries(segRows, rowIntervals, minX, maxX);
+        }
+        if (colBounds.Length > 2)
+            detectedSplitsX = colBounds[1..^1];
+        int cols = Math.Max(1, colBounds.Length - 1);
+
+        var rawRows = new List<(string[] Cells, VisualLine Line, bool HasBold)>(vLines.Count);
+        for (int r = 0; r < vLines.Count; r++)
+        {
+            var cellBuckets = new List<StyledTextSpan>[cols];
+            for (int c = 0; c < cols; c++) cellBuckets[c] = [];
+
+            foreach (var seg in segRows[r])
+            {
+                // If a wide segment spans across a refined column boundary because individual words sit in distinct columns,
+                // split at word/span level when multiple spans fall cleanly into different columns.
+                if (seg.Count >= 2 && cols >= 2)
+                {
+                    int firstC = FindBestColumn(seg[0].Left, seg[0].Right, colBounds);
+                    int lastC = FindBestColumn(seg[^1].Left, seg[^1].Right, colBounds);
+                    if (firstC != lastC)
+                    {
+                        foreach (StyledTextSpan sp in seg)
+                        {
+                            int bc = FindBestColumn(sp.Left, sp.Right, colBounds);
+                            cellBuckets[bc].Add(sp);
+                        }
+                        continue;
+                    }
+                }
+                double segL = seg.Min(s => s.Left), segR = seg.Max(s => s.Right);
+                int bestC = FindBestColumn(segL, segR, colBounds);
+                cellBuckets[bestC].AddRange(seg);
+            }
+
+            string[] row = new string[cols];
+            for (int c = 0; c < cols; c++)
+                row[c] = VisualLine.JoinRunsText(cellBuckets[c]);
+            bool anyBold = vLines[r].Runs.Any(rn => rn.IsBold);
+            rawRows.Add((row, vLines[r], anyBold));
+        }
+
+        // Merge wrapped multi-line cell continuations (prevents wrapped descriptions from creating phantom rows)
+        if (mergeWrappedRows && cols >= 2 && rawRows.Count >= 3)
+        {
+            MergeWrappedContinuationRows(rawRows, hLines, cols);
+        }
+
+        foreach (var item in rawRows)
+        {
+            if (item.Cells.All(string.IsNullOrWhiteSpace)) continue;
+            rowsOut.Add(item.Cells);
+            rowBoldHints.Add(item.HasBold);
+            rowFillHints.Add(false);
+        }
+
+        // Detect merged top header/banner row spanning across empty trailing cells
+        if (rowsOut.Count >= 2 && cols >= 2)
+        {
+            colSpans = new int[rowsOut.Count, cols];
+            for (int r = 0; r < rowsOut.Count; r++)
+                for (int c = 0; c < cols; c++)
+                    colSpans[r, c] = 1;
+
+            // If row 0 has text in col 0 only and all other columns are empty, mark full-row banner colspan
+            if (!string.IsNullOrWhiteSpace(rowsOut[0][0]) && rowsOut[0].Skip(1).All(string.IsNullOrWhiteSpace))
+            {
+                colSpans[0, 0] = cols;
+                for (int c = 1; c < cols; c++) colSpans[0, c] = 0;
+            }
+        }
+    }
+
+    private static int FindBestColumn(double segL, double segR, double[] colBounds)
+    {
+        int cols = Math.Max(1, colBounds.Length - 1);
+        int bestC = 0;
+        double bestOv = double.NegativeInfinity;
+        for (int c = 0; c < cols; c++)
+        {
+            double ov = Math.Min(segR, colBounds[c + 1]) - Math.Max(segL, colBounds[c]);
+            if (ov > bestOv) { bestOv = ov; bestC = c; }
+        }
+        return bestC;
+    }
+
+    /// <summary>
+    /// Combines 1pt occupancy histogram with header-anchored &amp; right-aligned numeric clustering
+    /// so wide headers or closely spaced numeric columns (e.g. IGST / CGST / SGST / Total) split accurately.
+    /// </summary>
+    private static double[] FindRefinedSnipColumnBoundaries(
+        List<List<List<StyledTextSpan>>> segRows,
+        List<List<(double L, double R)>> rowIntervals,
+        double minX,
+        double maxX)
+    {
+        double[] baseBounds = FindColumnBoundariesByHistogram(rowIntervals, minX, maxX);
+        if (segRows.Count < 2 || maxX <= minX + 20.0) return baseBounds;
+
+        // Also run histogram excluding row 0 (a wide title/merged header on row 0 can bridge valleys!)
+        if (rowIntervals.Count >= 3)
+        {
+            double[] bodyBounds = FindColumnBoundariesByHistogram(rowIntervals.Skip(1).ToList(), minX, maxX);
+            if (bodyBounds.Length > baseBounds.Length)
+                baseBounds = bodyBounds;
+        }
+
+        // Check each existing column slice for tightly spaced right-aligned numeric sub-columns (e.g. Qty | Rate | Amount)
+        var refined = new List<double> { baseBounds[0] };
+        for (int c = 0; c < baseBounds.Length - 1; c++)
+        {
+            double colL = baseBounds[c];
+            double colR = baseBounds[c + 1];
+            if (colR - colL >= 70.0)
+            {
+                var subIntervals = new List<List<(double L, double R)>>();
+                int multiNumRows = 0;
+                for (int r = 0; r < segRows.Count; r++)
+                {
+                    var rowSub = new List<(double L, double R)>();
+                    var spansInCol = segRows[r].SelectMany(sg => sg)
+                        .Where(sp => sp.Left >= colL - 2.0 && sp.Right <= colR + 2.0)
+                        .OrderBy(sp => sp.Left)
+                        .ToList();
+                    if (spansInCol.Count == 0) continue;
+
+                    // Cluster spans in this slice using tighter 6pt gap (numeric columns often have 7-13pt gaps)
+                    var cur = new List<StyledTextSpan> { spansInCol[0] };
+                    for (int i = 1; i < spansInCol.Count; i++)
+                    {
+                        double gap = spansInCol[i].Left - cur[^1].Right;
+                        double tightThresh = Math.Max(6.0, spansInCol[i].FontSizePt * 0.72);
+                        string prevTxt = VisualLine.JoinRunsText(cur);
+                        bool numericBoundary = LooksLikeNumericTableCell(prevTxt) && LooksLikeNumericTableCell(spansInCol[i].Text);
+                        if (gap >= (numericBoundary ? Math.Max(4.5, spansInCol[i].FontSizePt * 0.55) : tightThresh))
+                        {
+                            rowSub.Add((cur.Min(x => x.Left), cur.Max(x => x.Right)));
+                            cur = [spansInCol[i]];
+                        }
+                        else
+                        {
+                            cur.Add(spansInCol[i]);
+                        }
+                    }
+                    rowSub.Add((cur.Min(x => x.Left), cur.Max(x => x.Right)));
+                    if (rowSub.Count >= 2)
+                    {
+                        // Count rows where at least one sub-segment is numeric
+                        bool hasNum = spansInCol.Any(sp => LooksLikeNumericTableCell(sp.Text));
+                        if (hasNum) multiNumRows++;
+                    }
+                    subIntervals.Add(rowSub);
+                }
+
+                if (multiNumRows >= Math.Max(2, (int)Math.Ceiling(segRows.Count * 0.35)))
+                {
+                    double[] subBounds = FindColumnBoundariesByHistogram(subIntervals, colL, colR);
+                    for (int k = 1; k < subBounds.Length - 1; k++)
+                    {
+                        if (subBounds[k] - refined[^1] >= 16.0 && (colR - subBounds[k]) >= 14.0)
+                            refined.Add(subBounds[k]);
+                    }
+                }
+            }
+            refined.Add(colR);
+        }
+
+        // Header-anchored split: if base gave 1 column only, but row 0 has 2+ well-separated segments aligned with body segments
+        if (refined.Count <= 2 && segRows[0].Count >= 2)
+        {
+            var hdrBounds = new List<double> { minX - 2.0 };
+            for (int i = 0; i < segRows[0].Count - 1; i++)
+            {
+                double rEnd = segRows[0][i].Max(s => s.Right);
+                double lNext = segRows[0][i + 1].Min(s => s.Left);
+                if (lNext - rEnd >= 8.0)
+                    hdrBounds.Add((rEnd + lNext) * 0.5);
+            }
+            hdrBounds.Add(maxX + 4.0);
+            if (hdrBounds.Count > refined.Count)
+                return [.. hdrBounds];
+        }
+
+        return [.. refined];
+    }
+
+    private static void MergeWrappedContinuationRows(
+        List<(string[] Cells, VisualLine Line, bool HasBold)> rawRows,
+        List<VectorHLine> hLines,
+        int cols)
+    {
+        var heights = rawRows.Select(r => r.Line.Height).OrderBy(h => h).ToList();
+        double medianH = heights.Count > 0 ? heights[heights.Count / 2] : 10.0;
+
+        // Identify anchor columns: columns populated in >= 45% of rows (usually Date/SrNo on left or Amount on right)
+        var anchorCols = new HashSet<int>();
+        for (int c = 0; c < cols; c++)
+        {
+            int filled = rawRows.Count(r => !string.IsNullOrWhiteSpace(r.Cells[c]));
+            if (filled >= Math.Max(2, (int)Math.Ceiling(rawRows.Count * 0.45)))
+                anchorCols.Add(c);
+        }
+        if (anchorCols.Count < 2) return;
+
+        for (int i = rawRows.Count - 1; i >= 1; i--)
+        {
+            var cur = rawRows[i];
+            var prev = rawRows[i - 1];
+
+            // Never merge into a bold header row (row 0) when row 0 is a header and row 1 is data
+            if (i == 1 && prev.HasBold && !cur.HasBold) continue;
+
+            // Respect horizontal divider lines sitting between prev and cur
+            double gapTop = prev.Line.Bottom;
+            double gapBot = cur.Line.Top;
+            double vGap = gapTop - gapBot;
+            if (vGap > Math.Max(medianH * 1.45, 14.0)) continue;
+            bool hasDivider = hLines.Any(hl => hl.Y >= gapBot - 1.5 && hl.Y <= gapTop + 1.5 && (hl.X2 - hl.X1) >= 40.0);
+            if (hasDivider) continue;
+
+            var populatedCols = new List<int>();
+            for (int c = 0; c < cols; c++)
+                if (!string.IsNullOrWhiteSpace(cur.Cells[c])) populatedCols.Add(c);
+
+            // A continuation row populates 1 (or at most 2 if >=4 cols) non-numeric text column(s)
+            // while leaving key anchor columns (e.g. col 0 date/serial & right-side numeric cols) empty
+            int maxContCols = cols >= 4 ? 2 : 1;
+            if (populatedCols.Count == 0 || populatedCols.Count > maxContCols) continue;
+            if (populatedCols.Any(c => LooksLikeNumericTableCell(cur.Cells[c]))) continue;
+
+            string joinedCur = string.Join(" ", populatedCols.Select(c => cur.Cells[c])).Trim();
+            if (TotalRowRegex().IsMatch(joinedCur)) continue;
+
+            // Every populated column in cur must already have non-numeric text in prev, AND at least 1 other anchor column in prev must be filled (empty in cur)
+            bool allMatchPrevText = populatedCols.All(c => !string.IsNullOrWhiteSpace(prev.Cells[c]) && !LooksLikeNumericTableCell(prev.Cells[c]));
+            bool missingAnchorPresentInPrev = anchorCols.Any(ac => !populatedCols.Contains(ac) && !string.IsNullOrWhiteSpace(prev.Cells[ac]));
+            if (!allMatchPrevText || !missingAnchorPresentInPrev) continue;
+
+            // Merge cur into prev!
+            foreach (int c in populatedCols)
+                prev.Cells[c] = string.IsNullOrWhiteSpace(prev.Cells[c]) ? cur.Cells[c] : prev.Cells[c] + " " + cur.Cells[c];
+
+            // Extend prev line bottom to include merged line for chained 3-line wraps
+            var mergedLine = prev.Line with { Bottom = Math.Min(prev.Line.Bottom, cur.Line.Bottom) };
+            rawRows[i - 1] = (prev.Cells, mergedLine, prev.HasBold);
+            rawRows.RemoveAt(i);
+        }
+    }
+
+    private static bool DetectSnipHeaderRow(List<string[]> rows, List<bool> boldHints, List<bool> fillHints, int cols)
+    {
+        if (rows.Count < 2) return false;
+        if ((boldHints.Count > 0 && boldHints[0]) || (fillHints.Count > 0 && fillHints[0]))
+            return true;
+        int row0Nums = rows[0].Count(LooksLikeNumericTableCell);
+        int row1Nums = rows[1].Count(LooksLikeNumericTableCell);
+        if (row0Nums == 0 && row1Nums >= 1) return true;
+        return cols >= 2 && row0Nums == 0 && rows[0].Count(c => !string.IsNullOrWhiteSpace(c)) >= Math.Min(2, cols);
+    }
+
+    private static bool[] DetectSnipNumericColumns(List<string[]> rows, int cols, int startRow)
+    {
+        bool[] isNum = new bool[cols];
+        for (int c = 0; c < cols; c++)
+        {
+            int nonEmpty = 0, numHits = 0;
+            for (int r = startRow; r < rows.Count; r++)
+            {
+                string val = c < rows[r].Length ? rows[r][c] : "";
+                if (string.IsNullOrWhiteSpace(val)) continue;
+                nonEmpty++;
+                if (LooksLikeNumericTableCell(val)) numHits++;
+            }
+            isNum[c] = nonEmpty > 0 && (double)numHits / nonEmpty >= 0.55;
+        }
+        return isNum;
+    }
+
+    internal static string BuildTsvFromRows(IReadOnlyList<string[]> rows)
+    {
         static string EscapeTsvCell(string val)
         {
             if (string.IsNullOrEmpty(val)) return string.Empty;
@@ -1873,17 +2508,363 @@ public static partial class PdfConverterService
         }
 
         var sb = new StringBuilder();
-        for (int r = 0; r < rowsOut.Count; r++)
+        for (int r = 0; r < rows.Count; r++)
         {
             if (r > 0) sb.Append("\r\n");
-            for (int c = 0; c < rowsOut[r].Length; c++)
+            for (int c = 0; c < rows[r].Length; c++)
             {
                 if (c > 0) sb.Append('\t');
-                sb.Append(EscapeTsvCell(rowsOut[r][c]));
+                sb.Append(EscapeTsvCell(rows[r][c]));
             }
         }
+        return sb.ToString();
+    }
 
-        return (sb.ToString(), rowsOut.Count, maxCols);
+    /// <summary>
+    /// Builds a clean styled HTML table fragment AND standards-compliant Windows CF_HTML clipboard payload
+    /// (exact UTF-8 byte offsets) so Ctrl+V in Microsoft Word pastes a crisp native Word table while Excel
+    /// receives properly typed &amp; right-aligned numeric cells.
+    /// </summary>
+    public static (string HtmlFragment, string CfHtmlClipboard) BuildTableHtmlAndCfHtml(
+        IReadOnlyList<string[]> rows,
+        bool[] numericCols,
+        bool hasHeaderRow,
+        int[,]? colSpans = null)
+    {
+        static string EncodeCellHtml(string val)
+        {
+            if (string.IsNullOrEmpty(val)) return "&nbsp;";
+            string esc = System.Net.WebUtility.HtmlEncode(val);
+            return esc.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "<br style=\"mso-data-placement:same-cell;\"/>");
+        }
+
+        var frag = new StringBuilder();
+        frag.Append("<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse;font-family:Calibri,'Segoe UI',Arial,sans-serif;font-size:10.5pt;color:#111827;\">");
+        for (int r = 0; r < rows.Count; r++)
+        {
+            bool isHdr = hasHeaderRow && r == 0;
+            bool isTotal = !isHdr && rows[r].Length > 0 && TotalRowRegex().IsMatch(rows[r][0].Trim());
+            frag.Append("<tr>");
+            int cols = rows[r].Length;
+            for (int c = 0; c < cols; c++)
+            {
+                int span = (colSpans is not null && r < colSpans.GetLength(0) && c < colSpans.GetLength(1)) ? colSpans[r, c] : 1;
+                if (span == 0) continue; // merged continuation
+
+                string tag = isHdr ? "th" : "td";
+                bool rightAlign = !isHdr && span == 1 && c < numericCols.Length && numericCols[c];
+                var style = new StringBuilder("border:1px solid #B8C0CC;padding:4px 8px;vertical-align:top;");
+                if (isHdr)
+                    style.Append("background-color:#EEF2F6;font-weight:bold;text-align:left;");
+                else if (isTotal)
+                    style.Append("background-color:#F8FAFC;font-weight:bold;");
+                if (rightAlign)
+                    style.Append("text-align:right;white-space:nowrap;mso-number-format:\"General\";");
+
+                frag.Append('<').Append(tag);
+                if (span > 1) frag.Append(" colspan=\"").Append(span).Append('"');
+                frag.Append(" style=\"").Append(style).Append("\">");
+                frag.Append(EncodeCellHtml(rows[r][c]));
+                frag.Append("</").Append(tag).Append('>');
+            }
+            frag.Append("</tr>");
+        }
+        frag.Append("</table>");
+
+        string fragment = frag.ToString();
+        const string prefixHtml = "<html><body>\r\n<!--StartFragment-->";
+        const string suffixHtml = "<!--EndFragment-->\r\n</body></html>";
+        const string headerTemplate =
+            "Version:0.9\r\n" +
+            "StartHTML:0000000000\r\n" +
+            "EndHTML:0000000000\r\n" +
+            "StartFragment:0000000000\r\n" +
+            "EndFragment:0000000000\r\n";
+
+        int headerBytes = Encoding.UTF8.GetByteCount(headerTemplate);
+        int prefixBytes = Encoding.UTF8.GetByteCount(prefixHtml);
+        int fragBytes = Encoding.UTF8.GetByteCount(fragment);
+        int suffixBytes = Encoding.UTF8.GetByteCount(suffixHtml);
+
+        int startHtml = headerBytes;
+        int startFrag = headerBytes + prefixBytes;
+        int endFrag = startFrag + fragBytes;
+        int endHtml = endFrag + suffixBytes;
+
+        string cfHeader =
+            $"Version:0.9\r\n" +
+            $"StartHTML:{startHtml:D10}\r\n" +
+            $"EndHTML:{endHtml:D10}\r\n" +
+            $"StartFragment:{startFrag:D10}\r\n" +
+            $"EndFragment:{endFrag:D10}\r\n";
+
+        return (fragment, cfHeader + prefixHtml + fragment + suffixHtml);
+    }
+
+    /// <summary>Exports a snipped table directly into a clean, schema-valid Word (.docx) document with borders, header shading, and right-aligned numeric columns.</summary>
+    public static void ExportSnippedTableToWord(
+        TableSnipResult snip,
+        string outputDocxPath,
+        bool? hasHeaderOverride = null,
+        bool alignNumericRight = true)
+    {
+        if (snip.RowCount == 0 || snip.ColCount == 0)
+            throw new InvalidOperationException("No table rows to export.");
+
+        string? dir = Path.GetDirectoryName(outputDocxPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = $"{outputDocxPath}.{Guid.NewGuid():N}.tmp";
+
+        bool hasHeader = hasHeaderOverride ?? snip.HasHeaderRow;
+        int cols = snip.ColCount;
+        const int totalTwips = 9360; // 6.5 inches (Letter/A4 standard margins)
+        int colW = Math.Max(600, totalTwips / Math.Max(1, cols));
+
+        try
+        {
+            using (WordprocessingDocument doc = WordprocessingDocument.Create(tmp, WordprocessingDocumentType.Document))
+            {
+                MainDocumentPart mainPart = doc.AddMainDocumentPart();
+                var body = new W.Body();
+                mainPart.Document = new W.Document(body);
+
+                var tbl = new W.Table();
+                tbl.Append(new W.TableProperties(
+                    new W.TableWidth { Width = totalTwips.ToString(CultureInfo.InvariantCulture), Type = W.TableWidthUnitValues.Dxa },
+                    new W.TableLayout { Type = W.TableLayoutValues.Fixed },
+                    new W.TableBorders(
+                        new W.TopBorder { Val = W.BorderValues.Single, Size = 6, Color = "94A3B8" },
+                        new W.BottomBorder { Val = W.BorderValues.Single, Size = 6, Color = "94A3B8" },
+                        new W.LeftBorder { Val = W.BorderValues.Single, Size = 6, Color = "94A3B8" },
+                        new W.RightBorder { Val = W.BorderValues.Single, Size = 6, Color = "94A3B8" },
+                        new W.InsideHorizontalBorder { Val = W.BorderValues.Single, Size = 4, Color = "CBD5E1" },
+                        new W.InsideVerticalBorder { Val = W.BorderValues.Single, Size = 4, Color = "CBD5E1" }),
+                    new W.TableCellMarginDefault(
+                        new W.TopMargin { Width = "70", Type = W.TableWidthUnitValues.Dxa },
+                        new W.BottomMargin { Width = "70", Type = W.TableWidthUnitValues.Dxa },
+                        new W.LeftMargin { Width = "110", Type = W.TableWidthUnitValues.Dxa },
+                        new W.RightMargin { Width = "110", Type = W.TableWidthUnitValues.Dxa })));
+
+                var grid = new W.TableGrid();
+                for (int c = 0; c < cols; c++)
+                    grid.Append(new W.GridColumn { Width = colW.ToString(CultureInfo.InvariantCulture) });
+                tbl.Append(grid);
+
+                for (int r = 0; r < snip.Rows.Count; r++)
+                {
+                    bool isHdr = hasHeader && r == 0;
+                    bool isTotal = !isHdr && snip.Rows[r].Length > 0 && TotalRowRegex().IsMatch(snip.Rows[r][0].Trim());
+                    var tr = new W.TableRow();
+                    if (isHdr)
+                        tr.Append(new W.TableRowProperties(new W.TableHeader()));
+
+                    for (int c = 0; c < cols; c++)
+                    {
+                        int span = (snip.ColSpans is not null && r < snip.ColSpans.GetLength(0) && c < snip.ColSpans.GetLength(1)) ? snip.ColSpans[r, c] : 1;
+                        if (span == 0) continue;
+
+                        var tc = new W.TableCell();
+                        var tcProps = new W.TableCellProperties(
+                            new W.TableCellWidth { Width = (colW * span).ToString(CultureInfo.InvariantCulture), Type = W.TableWidthUnitValues.Dxa });
+                        if (span > 1)
+                            tcProps.Append(new W.GridSpan { Val = span });
+                        if (isHdr)
+                            tcProps.Append(new W.Shading { Val = W.ShadingPatternValues.Clear, Fill = "EEF2F6" });
+                        else if (isTotal)
+                            tcProps.Append(new W.Shading { Val = W.ShadingPatternValues.Clear, Fill = "F8FAFC" });
+                        tc.Append(tcProps);
+
+                        string cellText = c < snip.Rows[r].Length ? snip.Rows[r][c] : "";
+                        bool rightAlign = alignNumericRight && !isHdr && span == 1 && c < snip.NumericColumns.Length && snip.NumericColumns[c];
+                        var pProps = new W.ParagraphProperties(
+                            new W.SpacingBetweenLines { Before = "0", After = "0", Line = "240", LineRule = W.LineSpacingRuleValues.Auto },
+                            new W.Justification { Val = rightAlign ? W.JustificationValues.Right : W.JustificationValues.Left });
+                        var para = new W.Paragraph(pProps);
+
+                        string[] lines = cellText.Replace("\r\n", "\n").Split('\n');
+                        for (int li = 0; li < lines.Length; li++)
+                        {
+                            var rProps = new W.RunProperties(
+                                new W.RunFonts { Ascii = "Calibri", HighAnsi = "Calibri" },
+                                new W.FontSize { Val = "21" }); // 10.5 pt
+                            if (isHdr || isTotal) rProps.Append(new W.Bold());
+                            var run = new W.Run(rProps);
+                            if (li > 0) run.Append(new W.Break());
+                            run.Append(new W.Text(lines[li]) { Space = SpaceProcessingModeValues.Preserve });
+                            para.Append(run);
+                        }
+                        tc.Append(para);
+                        tr.Append(tc);
+                    }
+                    tbl.Append(tr);
+                }
+
+                body.Append(tbl);
+                body.Append(new W.Paragraph());
+                mainPart.Document.Save();
+            }
+
+            File.Move(tmp, outputDocxPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ex) { AppLogger.Warn("Convert", "Temp snip docx cleanup failed", ex.Message); }
+        }
+    }
+
+    /// <summary>Exports a snipped table directly into a clean Excel (.xlsx) workbook with typed numeric cells, header styling, and auto-sized columns.</summary>
+    public static void ExportSnippedTableToExcel(
+        TableSnipResult snip,
+        string outputXlsxPath,
+        bool? hasHeaderOverride = null)
+    {
+        if (snip.RowCount == 0 || snip.ColCount == 0)
+            throw new InvalidOperationException("No table rows to export.");
+
+        string? dir = Path.GetDirectoryName(outputXlsxPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = $"{outputXlsxPath}.{Guid.NewGuid():N}.tmp";
+        bool hasHeader = hasHeaderOverride ?? snip.HasHeaderRow;
+        int cols = snip.ColCount;
+
+        try
+        {
+            using (SpreadsheetDocument doc = SpreadsheetDocument.Create(tmp, SpreadsheetDocumentType.Workbook))
+            {
+                WorkbookPart wbPart = doc.AddWorkbookPart();
+                var workbook = new S.Workbook();
+                var sheets = new S.Sheets();
+                workbook.Append(sheets);
+                wbPart.Workbook = workbook;
+
+                WorkbookStylesPart stylesPart = wbPart.AddNewPart<WorkbookStylesPart>();
+                stylesPart.Stylesheet = BuildCompleteExcelStylesheet();
+                stylesPart.Stylesheet.Save();
+
+                WorksheetPart wsPart = wbPart.AddNewPart<WorksheetPart>();
+                var sheetData = new S.SheetData();
+                var colWidths = new double[cols];
+                for (int c = 0; c < cols; c++) colWidths[c] = 10.0;
+
+                for (int r = 0; r < snip.Rows.Count; r++)
+                {
+                    uint rowIdx = (uint)(r + 1);
+                    bool isHdr = hasHeader && r == 0;
+                    bool isTotal = !isHdr && snip.Rows[r].Length > 0 && TotalRowRegex().IsMatch(snip.Rows[r][0].Trim());
+                    var xlRow = new S.Row { RowIndex = rowIdx };
+
+                    for (int c = 0; c < cols; c++)
+                    {
+                        string text = c < snip.Rows[r].Length ? (snip.Rows[r][c] ?? string.Empty).Trim() : string.Empty;
+                        colWidths[c] = Math.Max(colWidths[c], Math.Min(54.0, text.Length + 4.0));
+                        string cellRef = $"{SnipColIndexToExcelName(c + 1)}{rowIdx}";
+                        var cell = new S.Cell { CellReference = cellRef };
+
+                        if (!isHdr && TryParseNumericForSnipExcel(text, out double numVal, out bool isPct))
+                        {
+                            cell.DataType = S.CellValues.Number;
+                            cell.CellValue = new S.CellValue(numVal.ToString(CultureInfo.InvariantCulture));
+                            cell.StyleIndex = isPct ? 5U : (isTotal ? 6U : 3U);
+                        }
+                        else
+                        {
+                            cell.DataType = S.CellValues.InlineString;
+                            cell.InlineString = new S.InlineString(new S.Text(SanitizeXml(text)) { Space = SpaceProcessingModeValues.Preserve });
+                            cell.StyleIndex = isHdr ? 1U : (isTotal ? 2U : 0U);
+                        }
+                        xlRow.Append(cell);
+                    }
+                    sheetData.Append(xlRow);
+                }
+
+                var xlCols = new S.Columns();
+                for (int c = 0; c < cols; c++)
+                    xlCols.Append(new S.Column { Min = (uint)(c + 1), Max = (uint)(c + 1), Width = colWidths[c], CustomWidth = true });
+
+                var ws = new S.Worksheet();
+                ws.Append(xlCols);
+                ws.Append(sheetData);
+                wsPart.Worksheet = ws;
+                wsPart.Worksheet.Save();
+
+                sheets.Append(new S.Sheet
+                {
+                    Id = wbPart.GetIdOfPart(wsPart),
+                    SheetId = 1,
+                    Name = "Snipped_Table"
+                });
+                workbook.Save();
+            }
+            File.Move(tmp, outputXlsxPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ex) { AppLogger.Warn("Convert", "Temp snip xlsx cleanup failed", ex.Message); }
+        }
+    }
+
+    private static string SnipColIndexToExcelName(int col1Based)
+    {
+        var sb = new StringBuilder();
+        int n = Math.Max(1, col1Based);
+        while (n > 0)
+        {
+            int rem = (n - 1) % 26;
+            sb.Insert(0, (char)('A' + rem));
+            n = (n - 1) / 26;
+        }
+        return sb.ToString();
+    }
+
+    private static bool TryParseNumericForSnipExcel(string raw, out double value, out bool isPercent)
+    {
+        value = 0;
+        isPercent = false;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string s = raw.Trim();
+        if (s.EndsWith('%'))
+        {
+            isPercent = true;
+            s = s[..^1].Trim();
+        }
+        bool neg = false;
+        if (s.StartsWith('(') && s.EndsWith(')') && s.Length > 2)
+        {
+            neg = true;
+            s = s[1..^1].Trim();
+        }
+        s = s.Replace("$", "").Replace("₹", "").Replace("€", "").Replace("£", "").Replace("Rs.", "", StringComparison.OrdinalIgnoreCase).Replace("INR", "", StringComparison.OrdinalIgnoreCase).Replace("USD", "", StringComparison.OrdinalIgnoreCase).Replace(",", "").Trim();
+        if (!double.TryParse(s, NumberStyles.Float | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out double parsed))
+            return false;
+        if (neg) parsed = -Math.Abs(parsed);
+        value = isPercent ? parsed / 100.0 : parsed;
+        return true;
+    }
+
+    /// <summary>Exports a snipped table as UTF-8 BOM CSV (Excel-safe).</summary>
+    public static void ExportSnippedTableToCsv(TableSnipResult snip, string outputCsvPath)
+    {
+        if (snip.RowCount == 0 || snip.ColCount == 0)
+            throw new InvalidOperationException("No table rows to export.");
+
+        string? dir = Path.GetDirectoryName(outputCsvPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        var sb = new StringBuilder();
+        foreach (string[] row in snip.Rows)
+        {
+            for (int c = 0; c < snip.ColCount; c++)
+            {
+                if (c > 0) sb.Append(',');
+                string val = c < row.Length ? (row[c] ?? string.Empty) : string.Empty;
+                if (val.IndexOfAny([',', '"', '\r', '\n']) >= 0)
+                    sb.Append('"').Append(val.Replace("\"", "\"\"")).Append('"');
+                else
+                    sb.Append(val);
+            }
+            sb.AppendLine();
+        }
+        File.WriteAllText(outputCsvPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
     }
 
     public static async Task ExportToExcelAsync(
