@@ -1,25 +1,40 @@
 # Third-Party Notices
 
-KoraKagaz bundles or depends on third-party open-source components. Their respective copyrights and licenses apply independently of KoraKagaz's MIT `LICENSE` (see `LICENSE` in the repository root).
+KoraKagaz bundles or depends on the following third-party open-source components. Their respective copyrights and licenses apply independently of KoraKagaz's MIT `LICENSE` (see `LICENSE` in the application/repository root).
 
 ## 1. QPDF (`QPdf.RuntimeLibraries` / `qpdf29.dll`)
 - **Version:** 11.9.1
-- **License:** Apache-2.0 (full text included at `LICENSES/APACHE-2.0.txt`)
-- **Authors / Copyright:** Jay Berkenbilt and Stephen (Sven) Vernyi (NuGet wrapper `QPdf.RuntimeLibraries`)
+- **License:** Apache-2.0 (full license text included at `LICENSES/APACHE-2.0.txt`)
+- **Authors / Copyright:** Jay Berkenbilt (QPDF) and Stephen (Sven) Vernyi (`QPdf.RuntimeLibraries` NuGet packaging)
 - **Project URL:** https://github.com/qpdf/qpdf
-- **Notes:** Redistributed as native runtime binaries (`qpdf29.dll`). No modifications were made to QPDF source code; this notice and `LICENSES/APACHE-2.0.txt` accompany redistributed builds.
+- **Notes:** Redistributed unmodified as native runtime binaries (`qpdf29.dll`). This notice and `LICENSES/APACHE-2.0.txt` accompany all redistributed builds.
 
 ## 2. MinGW-w64 / GCC Runtime Libraries
 - **Components:** `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, `libwinpthread-1.dll`
-- **License / Terms:** GNU General Public License (GPL) with GCC Runtime Library Exception (GCC RLE) / MinGW-w64 permissive headers/runtime terms depending on component.
-- **Notes:** Bundled alongside `qpdf29.dll` for Windows x64 execution. Source availability and exception terms are documented in `LICENSES/MINGW-RUNTIME-NOTES.txt`.
+- **License / Terms:** GNU General Public License (GPL) with GCC Runtime Library Exception (GCC RLE) and MinGW-w64 permissive runtime terms depending on component.
+- **Notes:** Bundled alongside `qpdf29.dll` for Windows x64 execution. Detailed runtime licensing references are included at `LICENSES/MINGW-RUNTIME-NOTES.txt`.
 
-## 3. PDFium (`bblanchon.PDFium.Win32`)
+## 3. PDFium (`bblanchon.PDFium.Win32` / `pdfium.dll`)
 - **Version:** 161.0.8206
-- **License:** Apache-2.0 / BSD-style terms (upstream Chromium PDFium)
+- **License:** Apache-2.0 / BSD-3-Clause (upstream Chromium PDFium; full Apache-2.0 text at `LICENSES/APACHE-2.0.txt`)
 - **Project URL:** https://github.com/bblanchon/pdfium-binaries
 
-## 4. WPF-UI
+## 4. TesseractOCR & Offline Language Models (`eng`, `hin`)
+- **Version:** `TesseractOCR` 5.5.9; `TesseractOCR.Languages.English` 1.0.0; `TesseractOCR.Languages.Hindi` 1.0.0
+- **License:** Apache-2.0 (full license text included at `LICENSES/APACHE-2.0.txt`)
+- **Project URLs:** https://github.com/Sicos1977/TesseractOCR | https://github.com/tesseract-ocr/tesseract
+
+## 5. WPF-UI
 - **Version:** 4.3.0
 - **License:** MIT
 - **Project URL:** https://github.com/lepoco/wpfui
+
+## 6. PDFsharp-WPF
+- **Version:** 6.2.4 *(MIT release)*
+- **License:** MIT
+- **Project URL:** https://github.com/empira/PDFsharp
+
+## 7. Open XML SDK (`DocumentFormat.OpenXml`)
+- **Version:** 3.5.1
+- **License:** MIT
+- **Project URL:** https://github.com/dotnet/Open-XML-SDK
