@@ -38,7 +38,7 @@ copy /y "%~dp0LICENSE" "%STAGE_DIR%\LICENSE" >nul
 copy /y "%~dp0THIRD_PARTY_NOTICES.md" "%STAGE_DIR%\THIRD_PARTY_NOTICES.md" >nul
 if exist "%~dp0LICENSES" (
     robocopy "%~dp0LICENSES" "%STAGE_DIR%\LICENSES" /E /NFL /NDL /NJH /NJS /NC /NS >nul
-    if %errorlevel% GEQ 8 (
+    if errorlevel 8 (
         echo [ERROR] Failed to stage LICENSES folder.
         exit /b 1
     )
