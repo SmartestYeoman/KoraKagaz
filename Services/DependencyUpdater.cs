@@ -255,15 +255,34 @@ public static class DependencyUpdaterService
         if (!File.Exists(pdfiumPath))
             pdfiumPath = Path.Combine(appDir, "runtimes", "win-x64", "native", "pdfium.dll");
         bool hasPdfium = File.Exists(pdfiumPath);
-        string pdfiumSize = hasPdfium ? $"{new FileInfo(pdfiumPath).Length / (1024.0 * 1024.0):0.1} MB" : "Missing";
+        string pdfiumSize = hasPdfium ? $"{new FileInfo(pdfiumPath).Length / (1024.0 * 1024.0):0.0} MB" : "Missing";
         items.Add(new DependencyItem(
             "pdfium",
             "PDFium Native Core Engine (x64)",
-            "Zero-copy PDF rendering, streaming (>50 MB), forms & text editing",
+            "Zero-copy PDF rendering, streaming, forms, in-place image & text editing",
             hasPdfium ? $"v161.0.8206 ({pdfiumSize})" : "Missing",
             "Bundled v161.0.8206",
             hasPdfium ? DependencyStatusKind.Ready : DependencyStatusKind.MissingRequired,
             hasPdfium ? "Native x64 library verified locally." : "pdfium.dll not found — reinstall KoraKagaz."));
+
+        // 3b. QPDF Native Structural Compaction Engine (qpdf29.dll + MinGW runtimes)
+        string qpdfPath = Path.Combine(appDir, "qpdf29.dll");
+        if (!File.Exists(qpdfPath))
+            qpdfPath = Path.Combine(appDir, "runtimes", "win-x64", "native", "qpdf29.dll");
+        bool hasQpdfFile = File.Exists(qpdfPath);
+        string? liveQpdfVer = hasQpdfFile ? QpdfNativeOptimizer.GetNativeVersion() : null;
+        bool qpdfReady = hasQpdfFile && !string.IsNullOrWhiteSpace(liveQpdfVer);
+        string qpdfSize = hasQpdfFile ? $"{new FileInfo(qpdfPath).Length / (1024.0 * 1024.0):0.0} MB" : "Missing";
+        items.Add(new DependencyItem(
+            "qpdf",
+            "QPDF Native Structural Optimizer (x64)",
+            "Lossless PDF 1.5+ Object Streams, XRef Streams, Flate compaction & dead-object GC",
+            qpdfReady ? $"v{liveQpdfVer} ({qpdfSize})" : (hasQpdfFile ? "Runtime Missing" : "Missing"),
+            "Bundled v11.9.1",
+            qpdfReady ? DependencyStatusKind.Ready : DependencyStatusKind.MissingRequired,
+            qpdfReady
+                ? "Native qpdf29.dll & MinGW runtimes verified live."
+                : "qpdf29.dll or its MinGW runtime DLLs (libgcc/libstdc++/libwinpthread) could not load — reinstall KoraKagaz."));
 
         // 4. Windows Built-In OCR Engine (WinRT)
         var winLangs = PdfOcrService.GetInstalledLanguages();
@@ -301,7 +320,7 @@ public static class DependencyUpdaterService
             "Core Managed Engines (.NET, PDFsharp, OpenXML)",
             "Self-contained Word/Excel conversion, AES-256 encryption, XFA & DSC",
             managedSummary,
-            "Self-contained (KoraKagaz v2.1.0)",
+            $"Self-contained (KoraKagaz v{AppUpdaterService.CurrentVersion})",
             DependencyStatusKind.Ready,
             $"Running on Windows {RuntimeInformation.OSArchitecture} — zero external runtime installs needed."));
 
@@ -392,7 +411,7 @@ public static class DependencyUpdaterService
     }
 }
 
-/// <summary>Dedicated Engines &amp; Dependency Updater Dialog (KoraKagaz v2.1.0).</summary>
+/// <summary>Dedicated Engines &amp; Dependency Updater Dialog.</summary>
 public sealed class EnginesAndDependenciesDialog : FluentWindow
 {
     private readonly StackPanel _itemsHost;
@@ -410,7 +429,7 @@ public sealed class EnginesAndDependenciesDialog : FluentWindow
 
     public EnginesAndDependenciesDialog(DependencyCheckReport? initialReport = null)
     {
-        Grid body = DialogChrome.CreateShell(this, "Engines & Dependency Updater — KoraKagaz v2.1.0", 720, 560, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, $"Engines & Dependency Updater — KoraKagaz v{AppUpdaterService.CurrentVersion}", 720, 560, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });

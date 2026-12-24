@@ -35,7 +35,10 @@ public partial class MainWindow
             Filter = "PDF Documents (*.pdf)|*.pdf|All Files (*.*)|*.*",
             Multiselect = false
         };
-        return dlg.ShowDialog(this) == true ? dlg.FileName : null;
+        DialogPathMemory.ApplyOpenDirectory(dlg);
+        if (dlg.ShowDialog(this) != true) return null;
+        DialogPathMemory.RememberOpenPath(dlg.FileName);
+        return dlg.FileName;
     }
 
     private void Open_Click(object sender, RoutedEventArgs e)
@@ -45,10 +48,11 @@ public partial class MainWindow
             Filter = "PDF Documents (*.pdf)|*.pdf|All Files (*.*)|*.*",
             Multiselect = true
         };
-        if (dlg.ShowDialog(this) == true)
+        DialogPathMemory.ApplyOpenDirectory(dlg);
+        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
         {
-            foreach (string f in dlg.FileNames)
-                OpenPdfFile(f);
+            DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
+            _ = OpenPdfFilesAsync(dlg.FileNames);
         }
     }
 
@@ -134,9 +138,9 @@ public partial class MainWindow
             new("Edit & Markup", "Comments & Notes", "sticky note comment sidebar review markup", Color.FromRgb(14, 165, 233),
                 "M4,4 H20 V16 H8 L4,20 Z M7,8 H17 M7,11.5 H14",
                 () => CommentsSidebar_Click(this, new RoutedEventArgs()), StrokeOnly: true),
-            new("Edit & Markup", "Form & Signature Designer", "create fillable form field textbox checkbox dropdown empty signature dsc box beta", Color.FromRgb(37, 99, 235),
+            new("Edit & Markup", "Form & Signature Designer", "create fillable form field textbox checkbox dropdown empty signature dsc box", Color.FromRgb(37, 99, 235),
                 "M4,5 H20 V19 H4 Z M7,9 H13 M7,13 H17 M15,8.5 L16.5,10 L18.5,7.5",
-                () => FormDesigner_Click(this, new RoutedEventArgs()), StrokeOnly: true, IsBeta: true),
+                () => FormDesigner_Click(this, new RoutedEventArgs()), StrokeOnly: true),
 
             // 2. Organize Pages (5)
             new("Organize Pages", "Organize Grid", "reorder rotate delete duplicate reverse insert extract blank page thumbnail pages", Color.FromRgb(220, 38, 56),
@@ -145,9 +149,9 @@ public partial class MainWindow
             new("Organize Pages", "Merge PDFs", "combine join bind append multiple files", Color.FromRgb(185, 28, 44),
                 "M4,4 H13 V14 H4 Z M11,10 H20 V20 H11 Z M13.5,15 H17.5 M15.5,13 V17",
                 () => MergePdfs_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false),
-            new("Organize Pages", "Annexure Compiler", "annexure compile 5mb portal duplicate dhash toc bookmarks bates filing balance beta", Color.FromRgb(185, 28, 44),
+            new("Organize Pages", "Annexure Compiler", "annexure compile 5mb portal duplicate dhash toc bookmarks bates filing balance", Color.FromRgb(185, 28, 44),
                 "M4,4 H14 L20,10 V20 H4 Z M14,4 V10 H20 M8,13 H16 M8,16.5 H13",
-                () => AnnexureCompiler_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false, IsBeta: true),
+                () => AnnexureCompiler_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false),
             new("Organize Pages", "Split PDF", "divide chunk range max size mb separate extract", Color.FromRgb(225, 29, 72),
                 "M4,4 H10 V20 H4 Z M14,4 H20 V20 H14 Z M12,2 V22",
                 () => SplitPdf_Click(this, new RoutedEventArgs()), StrokeOnly: true),
@@ -170,9 +174,9 @@ public partial class MainWindow
             new("Redact, Sign & Security", "Auto-Redact PII", "pan gstin din tan mask scrub privacy permanent", Color.FromRgb(220, 38, 38),
                 "M12,2 L20,5.5 V11.5 C20,16.8 16.5,20.5 12,22 C7.5,20.5 4,16.8 4,11.5 V5.5 Z M7,11 H17 V14 H7 Z",
                 () => RedactPii_Click(this, new RoutedEventArgs())),
-            new("Redact, Sign & Security", "Bulk Auto-Redactor", "zip folder batch redact word docx excel xlsx pdf image qr placeholder restore beta", Color.FromRgb(185, 28, 28),
+            new("Redact, Sign & Security", "Bulk Auto-Redactor", "zip folder batch redact word docx excel xlsx pdf image qr placeholder restore", Color.FromRgb(185, 28, 28),
                 "M4,6 H20 V19 H4 Z M8,3 H16 V6 H8 Z M8,12 H16",
-                () => BulkRedactZip_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false, IsBeta: true),
+                () => BulkRedactZip_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false),
             new("Redact, Sign & Security", "Sign PDF (DSC)", "digital signature certificate token pfx usb", Color.FromRgb(22, 163, 74),
                 "M12,3 A6,6 0 1 0 12.01,3 Z M9.5,14.5 L8,21.5 L12,19.2 L16,21.5 L14.5,14.5",
                 () => SignPdf_Click(this, new RoutedEventArgs()), StrokeOnly: true),
@@ -199,12 +203,12 @@ public partial class MainWindow
             new("Convert & Optimize", "Convert to PDF/A (Archive)", "pdfa pdf/a iso 19005 archive compliance srgb xmp long term", Color.FromRgb(180, 83, 9),
                 "M4,6 H20 V10 H4 Z M5,10 V19 H19 V10 M9,14 H15",
                 () => ConvertToPdfA_Click(this, new RoutedEventArgs()), StrokeOnly: true),
-            new("Convert & Optimize", "Copy Table to Excel (Snip)", "snip region drag select copy table clipboard excel tsv", Color.FromRgb(16, 185, 129),
+            new("Convert & Optimize", "Copy Table (Word/Excel)", "snip region drag select copy table clipboard word excel tsv html", Color.FromRgb(16, 185, 129),
                 "M4,4 H20 V20 H4 Z M4,10 H20 M4,15 H20 M10,4 V20 M15,4 V20",
                 () => CopyTableSnip_Click(this, new RoutedEventArgs()), "Ctrl+Alt+T", StrokeOnly: true),
-            new("Convert & Optimize", "Batch Processing Studio", "batch queue folder multiple pdf compress watermark bates ocr redact sanitize pdfa beta", Color.FromRgb(124, 58, 237),
+            new("Convert & Optimize", "Batch Processing Studio", "batch queue folder multiple pdf compress watermark bates ocr redact sanitize pdfa", Color.FromRgb(124, 58, 237),
                 "M4,6 H20 M4,12 H20 M4,18 H14 M17,15 L20,18 L17,21",
-                () => BatchStudio_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false, IsBeta: true),
+                () => BatchStudio_Click(this, new RoutedEventArgs()), StrokeOnly: true, RequiresDocument: false),
 
             // 6. Compare & AI (4)
             new("Compare & Inspect", "Compare Two PDFs (Diff)", "diff compare changes visual text revisions versions", Color.FromRgb(185, 28, 44),
@@ -440,7 +444,7 @@ public partial class MainWindow
         }
         string? picked = PickPdfFile(promptTitle);
         if (picked is null) return false;
-        OpenPdfFile(picked);
+        OpenPdfFileSync(picked);
         return _activeView.Engine is not null;
     }
 
@@ -467,17 +471,17 @@ public partial class MainWindow
             ["redact"] = new("redact", "Auto-Redact PII", "Burn PAN, GSTIN, DIN, QR & names", true, "Select PDF to Redact", () => RedactPii_Click(this, new RoutedEventArgs())),
             ["excel"] = new("excel", "PDF to Excel (.xlsx)", "Extract tables with formulas offline", true, "Select PDF to Convert to Excel", () => ExportExcel_Click(this, new RoutedEventArgs())),
             ["word"] = new("word", "PDF to Word (.docx)", "Convert layouts & tables offline", true, "Select PDF to Convert to Word", () => ExportWord_Click(this, new RoutedEventArgs())),
-            ["bulk_redact"] = new("bulk_redact", "Bulk Auto-Redactor", "Scrub ZIP, PDF, Word, Excel & images", false, "", () => BulkRedactZip_Click(this, new RoutedEventArgs()), IsBeta: true),
-            ["annexure"] = new("annexure", "Annexure Compiler", "5 MB balanced pack, dedup & Bates", false, "", () => AnnexureCompiler_Click(this, new RoutedEventArgs()), IsBeta: true),
+            ["bulk_redact"] = new("bulk_redact", "Bulk Auto-Redactor", "Scrub ZIP, PDF, Word, Excel & images", false, "", () => BulkRedactZip_Click(this, new RoutedEventArgs())),
+            ["annexure"] = new("annexure", "Annexure Compiler", "Single-PDF target fit, dedup & Bates", false, "", () => AnnexureCompiler_Click(this, new RoutedEventArgs())),
             ["ocr"] = new("ocr", "Offline OCR (HI+EN)", "Make scans searchable offline", true, "Select Scanned PDF for OCR", () => OcrPdf_Click(this, new RoutedEventArgs())),
             ["print"] = new("print", "Pro Print Studio", "Duplex spread, booklet & Eco mode", true, "Select PDF to Print", () => Print_Click(this, new RoutedEventArgs())),
-            ["table_snip"] = new("table_snip", "Copy Table Snip", "Drag box over any table for Excel", true, "Select PDF for Table Snip", () => CopyTableSnip_Click(this, new RoutedEventArgs())),
+            ["table_snip"] = new("table_snip", "Copy Table Snip", "Drag box over any table for Word or Excel", true, "Select PDF for Table Snip", () => CopyTableSnip_Click(this, new RoutedEventArgs())),
             ["images_to_pdf"] = new("images_to_pdf", "Images to PDF", "Combine JPG, PNG & scans into PDF", false, "", () => CreatePdfFromImages_Click(this, new RoutedEventArgs())),
             ["export_images"] = new("export_images", "Export Page Images", "Save PDF pages as crisp PNG / JPG", true, "Select PDF to Export as Images", () => ExportPagesAsImages_Click(this, new RoutedEventArgs())),
             ["security"] = new("security", "Protect / Unlock", "AES-256 encryption or remove lock", true, "Select PDF to Protect or Unlock", () => SecurityPdf_Click(this, new RoutedEventArgs())),
             ["edit_text"] = new("edit_text", "Edit Text (In-Place)", "Edit, resize or delete text inline", true, "Select PDF to Edit Text", () => EditTextMode_Click(this, new RoutedEventArgs()), IsBeta: true),
-            ["office_to_pdf"] = new("office_to_pdf", "Office & Web to PDF", "Convert Word, Excel, PPTX, MD & HTML", false, "", () => OfficeToPdf_Click(this, new RoutedEventArgs()), IsBeta: true),
-            ["batch_studio"] = new("batch_studio", "Batch Processing Studio", "Compress, OCR, Bates & redact folders", false, "", () => BatchStudio_Click(this, new RoutedEventArgs()), IsBeta: true),
+            ["office_to_pdf"] = new("office_to_pdf", "Office & Web to PDF", "Convert Word, Excel, PPTX, MD & HTML", false, "", () => OfficeToPdf_Click(this, new RoutedEventArgs())),
+            ["batch_studio"] = new("batch_studio", "Batch Processing Studio", "Compress, OCR, Bates & redact folders", false, "", () => BatchStudio_Click(this, new RoutedEventArgs())),
             ["reconcile"] = new("reconcile", "Reconcile Documents", "Match PDF, Excel & CSV ledgers offline", false, "", () => ReconcileDocuments_Click(this, new RoutedEventArgs()), IsBeta: true),
             ["pdfa"] = new("pdfa", "Convert to PDF/A", "ISO 19005 archival PDF/A-1b & 2b", true, "Select PDF to Archive as PDF/A", () => ConvertToPdfA_Click(this, new RoutedEventArgs())),
             ["ai_mcp"] = new("ai_mcp", "AI & MCP Studio", "Opt-in AI chat & Redaction Firewall", false, "", () => SetAiSidebarVisible(true), IsBeta: true),
@@ -795,14 +799,39 @@ public partial class MainWindow
         SyncToolbar();
     }
 
+    private void QuickSumSnip_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureViewerActive()) return;
+        _activeView.SetToolMode(_activeView.ToolMode == PdfToolMode.QuickSum ? PdfToolMode.Select : PdfToolMode.QuickSum);
+        SyncToolbar();
+    }
+
+    private void CopyTableToWordSnip_Click(object sender, RoutedEventArgs e)
+    {
+        ToolUsageStore.Record("table_snip");
+        if (!EnsureViewerActive()) return;
+        _activeView.SetCopyTableMode(wordPreferred: true, openPreview: true);
+        SyncToolbar();
+    }
+
     private void AnnexureCompiler_Click(object sender, RoutedEventArgs e) => OpenAnnexureCompilerDialog(null);
 
     internal void OpenAnnexureCompilerDialog(IReadOnlyList<string>? initialPaths)
     {
         ToolUsageStore.Record("annexure");
         var dlg = new AnnexureCompilerDialog(initialPaths) { Owner = this };
-        if (dlg.ShowDialog() == true && dlg.CompiledOutputFiles.Count > 0 && File.Exists(dlg.CompiledOutputFiles[0]))
-            OpenPdfFile(dlg.CompiledOutputFiles[0]);
+        if (dlg.ShowDialog() == true && dlg.CompiledOutputFiles.Count > 0)
+        {
+            string? firstPdf = dlg.CompiledOutputFiles.FirstOrDefault(f => File.Exists(f) && f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase));
+            if (firstPdf is not null)
+                OpenPdfFile(firstPdf);
+            else if (File.Exists(dlg.CompiledOutputFiles[0]))
+            {
+                string? dir = Path.GetDirectoryName(dlg.CompiledOutputFiles[0]);
+                if (!string.IsNullOrEmpty(dir))
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            }
+        }
     }
 
     private async void CreatePdfFromImages_Click(object sender, RoutedEventArgs e)
@@ -1076,7 +1105,10 @@ public partial class MainWindow
             list.Add(new PaletteEntry("Compare", "Compare Two PDFs (Visual + Text Diff)", "diff compare revisions", null, () => ComparePdfs_Click(this, new RoutedEventArgs())));
             list.Add(new PaletteEntry("Inspect", "Document Inspector & Extract Images", "inspect images metadata", null, () => DocumentInspector_Click(this, new RoutedEventArgs())));
             list.Add(new PaletteEntry("Edit", "Insert & Edit Photo (Crop & Background Removal)", "photo image logo bg remove", null, () => InsertImage_Click(this, new RoutedEventArgs())));
-            list.Add(new PaletteEntry("Convert", "Copy Table to Excel (Drag-Select Snip)", "snip table clipboard excel tsv", "Ctrl+Alt+T", () => CopyTableSnip_Click(this, new RoutedEventArgs())));
+            list.Add(new PaletteEntry("Convert", "Copy Table to Word & Excel (Drag-Select Snip)", "snip table clipboard word excel tsv html", "Ctrl+Alt+T", () => CopyTableSnip_Click(this, new RoutedEventArgs())));
+            list.Add(new PaletteEntry("Convert", "Quick-Sum Tally Snip (Instant Count / Sum / Avg)", "quick sum tally total numbers calculator snip audit", "Ctrl+Alt+S", () => QuickSumSnip_Click(this, new RoutedEventArgs())));
+            list.Add(new PaletteEntry("Search", "Power Search Across All Open Tabs (Snippets / Regex)", "find search all tabs regex whole word snippets", "Ctrl+Shift+F", () => { if (EnsureViewerActive()) _activeView.OpenSearchBar(allTabs: true, showResultsPanel: true); }));
+            list.Add(new PaletteEntry("Convert", "Copy Table to Word (Formatted Table Snip)", "snip table word docx html clipboard", null, () => CopyTableToWordSnip_Click(this, new RoutedEventArgs())));
             list.Add(new PaletteEntry("Convert", "Export PDF Pages as Images (PNG / JPG)...", "export pages png jpg dpi images", null, () => ExportPagesAsImages_Click(this, new RoutedEventArgs())));
             list.Add(new PaletteEntry("Edit", "Toggle Markup & Drawing Toolbar", "ink rect arrow text", "M", () => MarkupBar_Click(this, new RoutedEventArgs())));
             list.Add(new PaletteEntry("Organize", "Organize Pages Grid", "reorder rotate delete", "Ctrl+Shift+O", () => OrganizeGrid_Click(this, new RoutedEventArgs())));
@@ -1141,11 +1173,6 @@ public partial class MainWindow
     {
         if (_activeView.Engine is not null)
             SaveDocument(_activeView.Engine, FindTabForEngine(_activeView.Engine), saveAs: _defaultSaveAsCopy, promptSaveChoice: !_defaultSaveAsCopy);
-    }
-    private void SaveAs_Click(object sender, RoutedEventArgs e)
-    {
-        if (_activeView.Engine is not null)
-            SaveDocument(_activeView.Engine, FindTabForEngine(_activeView.Engine), saveAs: true);
     }
     private void ExtractPages_Click(object sender, RoutedEventArgs e) => ExtractPagesFromView(_activeView, _activeView.CurrentPage);
     private void InsertPages_Click(object sender, RoutedEventArgs e) => InsertPagesIntoView(_activeView, _activeView.CurrentPage);

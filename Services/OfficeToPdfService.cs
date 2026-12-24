@@ -1050,7 +1050,7 @@ public static class OfficeToPdfService
         doc.Options.CompressContentStreams = true;
         doc.Options.Layout = PdfWriterLayout.Compact;
         doc.Info.Title = title;
-        doc.Info.Creator = "KoraKagaz v2.1.0";
+        doc.Info.Creator = $"KoraKagaz v{AppUpdaterService.CurrentVersion}";
         return doc;
     }
 
@@ -1499,14 +1499,16 @@ public sealed class OfficeToPdfDialog : FluentWindow
 
     public OfficeToPdfDialog()
     {
-        Grid body = DialogChrome.CreateShell(this, "Office & Web to PDF (100% Offline)", 620, 490, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid body = DialogChrome.CreateShell(this, "Office & Web to PDF (100% Offline)", 720, 560, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var topBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-        topBar.Children.Add(DialogChrome.CreateBetaBadge(compact: false, margin: new Thickness(0, 0, 8, 4)));
+        var filesGrid = new Grid();
+        filesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        filesGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var topBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         var addBtn = new Button { Content = "+ Add Word / Excel / PPTX / MD / HTML...", Padding = new Thickness(12, 6, 12, 6), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 8, 4) };
         addBtn.Click += (_, _) => AddFiles();
         var removeBtn = new Button { Content = "Remove", Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 8, 4), ToolTip = "Remove selected file (Del)" };
@@ -1516,9 +1518,9 @@ public sealed class OfficeToPdfDialog : FluentWindow
         topBar.Children.Add(removeBtn);
         topBar.Children.Add(clearBtn);
         Grid.SetRow(topBar, 0);
-        body.Children.Add(topBar);
+        filesGrid.Children.Add(topBar);
 
-        _listBox = new ListBox { Margin = new Thickness(0, 0, 0, 10) };
+        _listBox = new ListBox { Tag = "Add Word, Excel, PowerPoint, Markdown, HTML, CSV, or Text files to convert offline" };
         void RemoveSelectedFile()
         {
             int idx = _listBox.SelectedIndex;
@@ -1527,9 +1529,16 @@ public sealed class OfficeToPdfDialog : FluentWindow
         removeBtn.Click += (_, _) => RemoveSelectedFile();
         _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete) { e.Handled = true; RemoveSelectedFile(); } };
         Grid.SetRow(_listBox, 1);
-        body.Children.Add(_listBox);
+        filesGrid.Children.Add(_listBox);
 
-        var opts = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
+        Border filesCard = DialogChrome.SectionCard(
+            "1. Source Files",
+            "100% offline conversion — no Word, Excel, or cloud required",
+            filesGrid);
+        Grid.SetRow(filesCard, 0);
+        body.Children.Add(filesCard);
+
+        var opts = new StackPanel();
         var orientRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
         var lbl = new TextBlock { Text = "Page Orientation:", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Margin = new Thickness(0, 0, 10, 0) };
         DockPanel.SetDock(lbl, Dock.Left);
@@ -1544,31 +1553,28 @@ public sealed class OfficeToPdfDialog : FluentWindow
 
         _chkOpenAfter = new CheckBox { Content = "Open converted PDF(s) in KoraKagaz immediately", IsChecked = true, FontSize = 12 };
         opts.Children.Add(_chkOpenAfter);
-        Grid.SetRow(opts, 2);
-        body.Children.Add(opts);
 
-        var footer = new DockPanel { LastChildFill = true };
-        var btns = new StackPanel { Orientation = Orientation.Horizontal };
-        btns.Children.Add(new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) });
+        Border optsCard = DialogChrome.SectionCard("2. Page Setup", null, opts, margin: new Thickness(0, 0, 0, 2));
+        Grid.SetRow(optsCard, 1);
+        body.Children.Add(optsCard);
+
+        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
         _convertBtn = new Button { Content = "Convert to PDF...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
         _convertBtn.Click += async (_, _) => await RunConvertAsync();
-        btns.Children.Add(_convertBtn);
-        DockPanel.SetDock(btns, Dock.Right);
 
         _statusText = new TextBlock
         {
             Text = "Add .docx, .xlsx, .pptx, .md, .html, .csv, or .txt files to convert offline.",
             FontSize = 11.5,
-            Opacity = 0.78,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
             Margin = new Thickness(0, 0, 12, 0)
         };
+        _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
 
-        footer.Children.Add(btns);
-        footer.Children.Add(_statusText);
-        Grid.SetRow(footer, 3);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar([_statusText], [cancelBtn, _convertBtn]);
+        Grid.SetRow(actionBar, 2);
+        body.Children.Add(actionBar);
         Closed += (_, _) => { _isClosed = true; _dlgCts.Cancel(); _dlgCts.Dispose(); };
     }
 
@@ -1579,7 +1585,9 @@ public sealed class OfficeToPdfDialog : FluentWindow
             Multiselect = true,
             Filter = "Office, Slides, Markdown & Web Files|*.docx;*.xlsx;*.pptx;*.md;*.html;*.htm;*.csv;*.txt|PowerPoint (*.pptx)|*.pptx|Word (*.docx)|*.docx|Excel (*.xlsx)|*.xlsx|Web / Markdown / Text|*.html;*.htm;*.md;*.csv;*.txt"
         };
+        DialogPathMemory.ApplyOpenDirectory(ofd);
         if (ofd.ShowDialog(this) != true) return;
+        if (ofd.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(ofd.FileNames[0]);
         foreach (string f in ofd.FileNames)
             if (!_files.Contains(f, StringComparer.OrdinalIgnoreCase)) _files.Add(f);
         RefreshList();
@@ -1605,13 +1613,17 @@ public sealed class OfficeToPdfDialog : FluentWindow
                 FileName = Path.GetFileNameWithoutExtension(_files[0]) + ".pdf",
                 Filter = "PDF Document (*.pdf)|*.pdf"
             };
+            DialogPathMemory.ApplySaveDirectory(sfd, _files[0]);
             if (sfd.ShowDialog(this) != true) return;
+            DialogPathMemory.RememberSavePath(sfd.FileName);
             await ConvertBatchAsync([( _files[0], sfd.FileName )]);
             return;
         }
 
         var fbd = new OpenFolderDialog { Title = "Choose Output Folder for Converted PDFs" };
+        DialogPathMemory.ApplyOutputFolder(fbd);
         if (fbd.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberOutputFolder(fbd.FolderName);
         outDir = fbd.FolderName;
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pairs = new List<(string Src, string Dst)>(_files.Count);

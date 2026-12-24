@@ -29,7 +29,7 @@ public partial class MainWindow : FluentWindow
     private static bool s_crashRecoveryOffered;
     private static bool s_periodicDepCheckStarted;
 
-    private readonly record struct UndoEntry(byte[] Bytes, int AffectedPageIndex, int Revision);
+    private readonly record struct UndoEntry(byte[] Bytes, int AffectedPageIndex, int Revision, string ActionLabel = "Edit");
 
     private sealed class TabDoc(PdfEngine engine, string? recoveryId = null)
     {
@@ -55,6 +55,7 @@ public partial class MainWindow : FluentWindow
     private bool _splitEnabled;
     private readonly bool _persistWindowState;
     private bool _defaultSaveAsCopy;
+    private bool _backupBeforeOverwrite;
     public static bool OpenEachPdfInNewWindow { get; set; } = false;
     private int _activeTaskCount;
     private readonly List<CancellationTokenSource> _activeTaskCts = [];
@@ -66,7 +67,13 @@ public partial class MainWindow : FluentWindow
     private static bool s_appUpdateCheckStarted;
     private bool _sidebarBeforeSplit = true;
     private bool _toolsSidebarVisible;
-    private readonly HashSet<string> _collapsedToolCategories = new(StringComparer.OrdinalIgnoreCase);
+    // Progressive disclosure: keep everyday core categories open; collapse specialist/utility groups until clicked or searched
+    private readonly HashSet<string> _collapsedToolCategories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Page Prep & Print",
+        "Compare & Inspect",
+        "Workspace & Settings"
+    };
     private bool _toolsBeforeSplit;
     private bool _isDark = true;
     private bool _showingHome = true;
@@ -116,14 +123,20 @@ public partial class MainWindow : FluentWindow
         SplitView.PreviewMouseDown += (_, _) => { if (_splitEnabled && _activeView != SplitView) SetActivePane(SplitView); };
         SplitView.GotKeyboardFocus += (_, _) => { if (_splitEnabled && _activeView != SplitView) SetActivePane(SplitView); };
 
-        PrimaryView.DocumentEdited += (bytes, pageIdx, _) => ApplyEditToView(PrimaryView, bytes, pageIdx);
-        SplitView.DocumentEdited += (bytes, pageIdx, _) => ApplyEditToView(SplitView, bytes, pageIdx);
+        PrimaryView.DocumentEdited += (bytes, pageIdx, label) => ApplyEditToView(PrimaryView, bytes, pageIdx, actionLabel: label);
+        SplitView.DocumentEdited += (bytes, pageIdx, label) => ApplyEditToView(SplitView, bytes, pageIdx, actionLabel: label);
+        PrimaryView.OpenTabsSearchProvider = GetOpenTabsForSearch;
+        SplitView.OpenTabsSearchProvider = GetOpenTabsForSearch;
+        PrimaryView.CrossTabSearchMatchRequested += HandleCrossTabSearchMatch;
+        SplitView.CrossTabSearchMatchRequested += HandleCrossTabSearchMatch;
         PrimaryView.SignaturePlacementConfirmed += opts => ExecuteSignPdf(PrimaryView, opts);
         SplitView.SignaturePlacementConfirmed += opts => ExecuteSignPdf(SplitView, opts);
         PrimaryView.EditSignatureOptionsRequested += opts => { SetActivePane(PrimaryView); OpenSignPdfDialog(PrimaryView, opts); };
         SplitView.EditSignatureOptionsRequested += opts => { SetActivePane(SplitView); OpenSignPdfDialog(SplitView, opts); };
         PrimaryView.SignatureClicked += sigIdx => OpenVerifySignaturesDialog(PrimaryView.Engine, sigIdx);
         SplitView.SignatureClicked += sigIdx => OpenVerifySignaturesDialog(SplitView.Engine, sigIdx);
+        PrimaryView.UnsignedSignatureClicked += uf => { SetActivePane(PrimaryView); OpenSignPdfDialog(PrimaryView, initialOptions: null, preselectedUnsignedField: uf); };
+        SplitView.UnsignedSignatureClicked += uf => { SetActivePane(SplitView); OpenSignPdfDialog(SplitView, initialOptions: null, preselectedUnsignedField: uf); };
         PrimaryView.ManageBookmarksRequested += () => ManageBookmarks_Click(this, new RoutedEventArgs());
         SplitView.ManageBookmarksRequested += () => ManageBookmarks_Click(this, new RoutedEventArgs());
         PrimaryView.ImageInsertRequested += () => InsertImageIntoView(PrimaryView);
@@ -143,7 +156,7 @@ public partial class MainWindow : FluentWindow
         PrimaryView.ExtractPagesRequested += pageNum => ExtractPagesFromView(PrimaryView, pageNum);
         SplitView.ExtractPagesRequested += pageNum => ExtractPagesFromView(SplitView, pageNum);
 
-        OrganizeGridView.DocumentEdited += (bytes, _) => ApplyEditToView(PrimaryView, bytes);
+        OrganizeGridView.DocumentEdited += (bytes, label) => ApplyEditToView(PrimaryView, bytes, actionLabel: label);
         OrganizeGridView.InsertPagesRequested += idx => InsertPagesIntoView(PrimaryView, idx);
         OrganizeGridView.ExtractPagesRequested += indices => ExtractSpecificPagesFromView(PrimaryView, indices);
         OrganizeGridView.OpenPageRequested += pageNum =>
@@ -178,10 +191,16 @@ public partial class MainWindow : FluentWindow
     private void ApplySavedWindowState()
     {
         PersistedWindowState st = WindowStateStore.Load();
+        DialogPathMemory.LoadFromState(st);
         if (!string.IsNullOrWhiteSpace(st.OcrLanguage)) PdfOcrService.DefaultLanguageTag = st.OcrLanguage;
-        PdfViewControl.PageCacheBudget = st.PageCacheBudget;
+        // Hardware-adaptive default budget: respect user override, but clamp gently on low-RAM laptops
+        int effBudget = HardwareProfile.Current.Tier == HardwareTier.Low
+            ? Math.Min(st.PageCacheBudget, 10)
+            : st.PageCacheBudget;
+        PdfViewControl.PageCacheBudget = effBudget;
         SessionRecoveryStore.Enabled = st.EnableCrashRecovery;
         _defaultSaveAsCopy = st.DefaultSaveAsCopy;
+        _backupBeforeOverwrite = st.BackupBeforeOverwrite;
         OpenEachPdfInNewWindow = st.OpenEachPdfInNewWindow;
         PdfViewControl.ShowSidebarByDefault = st.ShowSidebarByDefault;
         MotionEffects.ReducedMotion = st.ReducedMotion;
@@ -192,6 +211,7 @@ public partial class MainWindow : FluentWindow
         AppUpdaterService.IncludePreReleases = st.IncludePreReleaseUpdates;
         AppUpdaterService.SkippedVersion = st.SkippedAppVersion ?? string.Empty;
         AppUpdaterService.LastCheckedUtc = st.LastAppUpdateCheckUtc;
+        AppUpdaterService.LoadPersistedFeedCache(st.CachedUpdateFeedUrl, st.CachedUpdateFeedETag);
         Width = st.Width;
         Height = st.Height;
         if (!double.IsNaN(st.Left) && !double.IsNaN(st.Top))
@@ -238,9 +258,117 @@ public partial class MainWindow : FluentWindow
     public void OpenPdfFile(string filePath, bool intoSplit = false)
     {
         if (!File.Exists(filePath)) return;
+        if (MotionEffects.SuppressForAudit)
+        {
+            OpenPdfFileSync(filePath, intoSplit);
+            return;
+        }
+        _ = OpenPdfFilesAsync([filePath], intoSplit);
+    }
 
-        // Content-hash deduplication: same path + same SHA-256 focuses the existing tab;
-        // same path overwritten on disk with DIFFERENT content (e.g. tax software temp PDFs) opens cleanly in a new detached tab!
+    public async Task OpenPdfFilesAsync(IReadOnlyList<string> filePaths, bool intoSplit = false)
+    {
+        var valid = filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
+        if (valid.Count == 0) return;
+
+        bool multi = valid.Count > 1;
+        BeginTaskProgress(multi ? $"Opening {valid.Count} PDF files..." : $"Opening {Path.GetFileName(valid[0])}...");
+        int lastOpenedIdx = -1;
+        bool addedAny = false;
+        try
+        {
+            for (int i = 0; i < valid.Count; i++)
+            {
+                if (_isClosed) break;
+                string filePath = valid[i];
+                if (multi)
+                    UpdateTaskProgress($"Opening {Path.GetFileName(filePath)} ({i + 1}/{valid.Count})...", (i * 100.0) / valid.Count);
+
+                bool pathOpenLocally = _tabs.Any(t => string.Equals(t.Engine.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+                bool pathOpenElsewhere = Application.Current?.Windows.OfType<MainWindow>()
+                    .Any(w => !ReferenceEquals(w, this) && w.IsLoaded && w._tabs.Any(t => string.Equals(t.Engine.FilePath, filePath, StringComparison.OrdinalIgnoreCase))) == true;
+
+                string? diskHash = null;
+                if (pathOpenLocally || pathOpenElsewhere)
+                {
+                    diskHash = await Task.Run(() =>
+                    {
+                        try { return PdfEngine.ComputeFileSha256(filePath); }
+                        catch { return (string?)null; }
+                    });
+                }
+
+                int exactLocal = _tabs.FindIndex(t =>
+                    string.Equals(t.Engine.FilePath, filePath, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(diskHash) || string.Equals(t.Engine.ContentHash, diskHash, StringComparison.Ordinal)));
+                if (exactLocal >= 0)
+                {
+                    lastOpenedIdx = exactLocal;
+                    continue;
+                }
+
+                if (IsFileOpenInOtherWindow(filePath, diskHash, out MainWindow? otherWin, out int otherIdx) && otherWin is not null)
+                {
+                    if (!multi)
+                    {
+                        SingleInstanceBus.BringWindowToForeground(otherWin);
+                        otherWin.ActivateTab(otherIdx);
+                    }
+                    continue;
+                }
+
+                PdfEngine? engine;
+                if ((pathOpenLocally || pathOpenElsewhere) && !string.IsNullOrEmpty(diskHash))
+                {
+                    string disamb = MakeDisambiguatedDisplayName(Path.GetFileName(filePath));
+                    engine = await TryOpenDetachedSnapshotAsync(filePath, disamb);
+                }
+                else
+                {
+                    engine = await TryOpenWithPasswordPromptAsync(filePath);
+                }
+
+                if (engine is null || _isClosed)
+                {
+                    engine?.Dispose();
+                    continue;
+                }
+
+                AppLogger.Action("Open", $"Opened '{engine.FileName}' ({engine.PageCount} pages, {engine.FileLength / 1024} KB, encrypted={engine.IsEncrypted}, tier={HardwareProfile.Current.Tier})");
+                ReadingPositionSnapshot? savedPos = _persistWindowState ? RecentFilesStore.TryGetReadingPosition(engine.FilePath) : null;
+                RecentFilesStore.Record(engine.FilePath, engine.PageCount, engine.FileLength);
+                var newTab = new TabDoc(engine, null);
+                if (savedPos is not null && engine.PageCount > 0)
+                    newTab.SavedState = BuildReadingRestoreState(savedPos, engine.PageCount);
+                _tabs.Add(newTab);
+                lastOpenedIdx = _tabs.Count - 1;
+                addedAny = true;
+            }
+        }
+        finally
+        {
+            EndTaskProgress();
+        }
+
+        if (_isClosed) return;
+        if (addedAny)
+        {
+            RebuildRecentList();
+            RebuildHomeQuickCards();
+        }
+        if (lastOpenedIdx >= 0 && lastOpenedIdx < _tabs.Count)
+        {
+            if (intoSplit)
+                OpenTabInSplitPane(lastOpenedIdx);
+            else
+                ActivateTab(lastOpenedIdx);
+        }
+    }
+
+    internal void OpenPdfFileSync(string filePath, bool intoSplit = false)
+    {
+        if (!File.Exists(filePath)) return;
+
         bool pathOpenLocally = _tabs.Any(t => string.Equals(t.Engine.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
         bool pathOpenElsewhere = Application.Current?.Windows.OfType<MainWindow>()
             .Any(w => !ReferenceEquals(w, this) && w.IsLoaded && w._tabs.Any(t => string.Equals(t.Engine.FilePath, filePath, StringComparison.OrdinalIgnoreCase))) == true;
@@ -263,7 +391,7 @@ public partial class MainWindow : FluentWindow
 
         if (IsFileOpenInOtherWindow(filePath, diskHash, out MainWindow? otherWin, out int otherIdx) && otherWin is not null)
         {
-            otherWin.Activate();
+            SingleInstanceBus.BringWindowToForeground(otherWin);
             otherWin.ActivateTab(otherIdx);
             return;
         }
@@ -280,6 +408,64 @@ public partial class MainWindow : FluentWindow
         if (engine is null) return;
 
         OpenEngine(engine, intoSplit);
+    }
+
+    private async Task<PdfEngine?> TryOpenWithPasswordPromptAsync(string filePath)
+    {
+        string? password = null;
+        while (true)
+        {
+            try
+            {
+                string? p = password;
+                return await Task.Run(() => PdfEngine.OpenFile(filePath, p));
+            }
+            catch (PdfPasswordRequiredException)
+            {
+                var dlg = new PasswordDialog(Path.GetFileName(filePath)) { Owner = this };
+                if (dlg.ShowDialog() != true) return null;
+                password = dlg.EnteredPassword;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Open", $"Failed to open '{filePath}'", ex);
+                MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+                return null;
+            }
+        }
+    }
+
+    private async Task<PdfEngine?> TryOpenDetachedSnapshotAsync(string filePath, string displayName)
+    {
+        byte[] bytes;
+        try { bytes = await Task.Run(() => File.ReadAllBytes(filePath)); }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Open", $"Failed to read snapshot '{filePath}'", ex);
+            MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+            return null;
+        }
+        string? password = null;
+        while (true)
+        {
+            try
+            {
+                string? p = password;
+                return await Task.Run(() => PdfEngine.OpenBytes(bytes, filePath, displayName, p));
+            }
+            catch (PdfPasswordRequiredException)
+            {
+                var dlg = new PasswordDialog(displayName) { Owner = this };
+                if (dlg.ShowDialog() != true) return null;
+                password = dlg.EnteredPassword;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Open", $"Failed to open snapshot '{displayName}'", ex);
+                MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+                return null;
+            }
+        }
     }
 
     private PdfEngine? TryOpenDetachedSnapshot(string filePath, string displayName)
@@ -459,10 +645,14 @@ public partial class MainWindow : FluentWindow
     internal void OpenEngine(PdfEngine engine, bool intoSplit = false, string? existingRecoveryId = null)
     {
         AppLogger.Action("Open", $"Opened '{engine.FileName}' ({engine.PageCount} pages, {engine.FileLength / 1024} KB, encrypted={engine.IsEncrypted})");
+        ReadingPositionSnapshot? savedPos = _persistWindowState ? RecentFilesStore.TryGetReadingPosition(engine.FilePath) : null;
         RecentFilesStore.Record(engine.FilePath, engine.PageCount, engine.FileLength);
         RebuildRecentList();
         RebuildHomeQuickCards();
-        _tabs.Add(new TabDoc(engine, existingRecoveryId));
+        var newTab = new TabDoc(engine, existingRecoveryId);
+        if (savedPos is not null && engine.PageCount > 0)
+            newTab.SavedState = BuildReadingRestoreState(savedPos, engine.PageCount);
+        _tabs.Add(newTab);
         int newIdx = _tabs.Count - 1;
         if (intoSplit)
             OpenTabInSplitPane(newIdx);
@@ -470,6 +660,51 @@ public partial class MainWindow : FluentWindow
             ActivateTab(newIdx);
         if (_persistWindowState)
             DocumentOcrIndexService.SchedulePreIndex(engine, focusPageIndex: 0, forcePriority: false);
+    }
+
+    private static PdfViewState BuildReadingRestoreState(ReadingPositionSnapshot pos, int pageCount)
+    {
+        int pg = Math.Clamp(pos.Page, 1, Math.Max(1, pageCount));
+        return new PdfViewState(
+            Zoom: pos.Zoom,
+            FitMode: pos.FitMode,
+            LayoutMode: pos.LayoutMode,
+            NightPages: false,
+            RotationSteps: 0,
+            SidebarVisible: PdfViewControl.ShowSidebarByDefault,
+            VerticalOffset: -1.0, // Sentinel: jump cleanly to CurrentPage after layout
+            HorizontalOffset: 0,
+            CurrentPage: pg,
+            SearchQuery: string.Empty,
+            SearchMatchCase: false,
+            SearchOpen: false);
+    }
+
+    private void PersistTabReadingPosition(TabDoc tab)
+    {
+        if (!_persistWindowState || IsSyntheticOrTempPath(tab.Engine.FilePath)) return;
+        PdfViewState? st = ReferenceEquals(PrimaryView.Engine, tab.Engine)
+            ? PrimaryView.CaptureState()
+            : ReferenceEquals(SplitView.Engine, tab.Engine)
+                ? SplitView.CaptureState()
+                : tab.SavedState;
+        if (st is null) return;
+        RecentFilesStore.SaveReadingPosition(tab.Engine.FilePath, st.CurrentPage, st.Zoom, st.FitMode, st.LayoutMode);
+    }
+
+    private IReadOnlyList<(string FilePath, string FileName, PdfEngine Engine)> GetOpenTabsForSearch()
+        => _tabs.Select(t => (t.Engine.FilePath, t.Engine.FileName, t.Engine)).ToList();
+
+    private void HandleCrossTabSearchMatch(string targetFilePath, SearchMatch match)
+    {
+        int idx = _tabs.FindIndex(t => string.Equals(t.Engine.FilePath, targetFilePath, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0) return;
+        ActivateTab(idx, forcePrimary: true);
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (_activeTabIndex == idx)
+                PrimaryView.FocusExternalSearchMatch(match);
+        });
     }
 
     private PdfEngine? TryOpenWithPasswordPrompt(string filePath)
@@ -519,7 +754,7 @@ public partial class MainWindow : FluentWindow
             Title = "KoraKagaz";
     }
 
-    private bool ApplyEditToView(PdfViewControl view, byte[] updatedBytes, int affectedPageIndex = -1, PdfEngine? expectedEngine = null)
+    private bool ApplyEditToView(PdfViewControl view, byte[] updatedBytes, int affectedPageIndex = -1, PdfEngine? expectedEngine = null, string? actionLabel = null)
     {
         TabDoc? tab = expectedEngine is not null ? FindTabForEngine(expectedEngine) : FindTabForEngine(view.Engine);
         PdfEngine? oldEngine = expectedEngine ?? view.Engine;
@@ -568,7 +803,8 @@ public partial class MainWindow : FluentWindow
                     tab.OriginalPassword = oldEngine.OpenedPassword;
             }
             bool wasModified = tab.IsModified;
-            tab.UndoStack.Add(new UndoEntry(oldEngine.RawBytes, affectedPageIndex, tab.CurrentRevision));
+            string cleanLabel = string.IsNullOrWhiteSpace(actionLabel) ? "Edit" : actionLabel.Trim();
+            tab.UndoStack.Add(new UndoEntry(oldEngine.RawBytes, affectedPageIndex, tab.CurrentRevision, cleanLabel));
             TrimUndoStackToBudget(tab.UndoStack);
             tab.RedoStack.Clear();
             tab.Engine = nextEngine;
@@ -628,7 +864,7 @@ public partial class MainWindow : FluentWindow
         }
 
         fromStack.RemoveAt(fromStack.Count - 1);
-        toStack.Add(new UndoEntry(oldEngine.RawBytes, pageHint, tab.CurrentRevision));
+        toStack.Add(new UndoEntry(oldEngine.RawBytes, pageHint, tab.CurrentRevision, entry.ActionLabel));
         TrimUndoStackToBudget(toStack);
 
         bool wasModified = tab.IsModified;
@@ -653,7 +889,9 @@ public partial class MainWindow : FluentWindow
         if (ReferenceEquals(SplitView.Engine, oldEngine)) SplitView.ReloadDocumentPreservingView(restored, pageHint);
 
         oldEngine.Dispose();
-        AppLogger.Action("History", isRedo ? "Redo applied" : "Undo applied");
+        string opLabel = string.IsNullOrWhiteSpace(entry.ActionLabel) ? "Edit" : entry.ActionLabel;
+        AppLogger.Action("History", isRedo ? $"Redo applied: {opLabel}" : $"Undo applied: {opLabel}");
+        _activeView.ShowToast(isRedo ? $"Redid: {opLabel}" : $"Undid: {opLabel}");
         if (dirtyChanged) RebuildTabStrip();
         SyncToolbar();
     }
@@ -709,17 +947,17 @@ public partial class MainWindow : FluentWindow
 
         if (chooseCustomLocation)
         {
-            string? initDir = !isSyntheticPath ? Path.GetDirectoryName(targetPath) : null;
+            string? fallbackDir = !isSyntheticPath ? Path.GetDirectoryName(targetPath) : null;
             var dlg = new SaveFileDialog
             {
                 Filter = "PDF Documents (*.pdf)|*.pdf",
                 FileName = engine.FileName,
                 DefaultExt = ".pdf"
             };
-            if (!string.IsNullOrEmpty(initDir) && Directory.Exists(initDir))
-                dlg.InitialDirectory = initDir;
+            DialogPathMemory.ApplySaveDirectory(dlg, fallbackDir);
             if (dlg.ShowDialog(this) != true) return false;
             targetPath = dlg.FileName;
+            DialogPathMemory.RememberSavePath(targetPath);
         }
 
         bool conflictsWithOtherTab = _tabs.Any(t => !ReferenceEquals(t, tab) && string.Equals(t.Engine.FilePath, targetPath, StringComparison.OrdinalIgnoreCase));
@@ -763,7 +1001,8 @@ public partial class MainWindow : FluentWindow
                 savedPassword = tab.OriginalPassword;
             }
 
-            PdfOperations.SaveAtomic(targetPath, bytesToSave);
+            bool isInPlaceOverwrite = string.Equals(targetPath, engine.FilePath, StringComparison.OrdinalIgnoreCase) && File.Exists(targetPath);
+            PdfOperations.SaveAtomic(targetPath, bytesToSave, createBackup: _backupBeforeOverwrite && isInPlaceOverwrite);
             if (tab is not null)
             {
                 bool pathChanged = !string.Equals(targetPath, engine.FilePath, StringComparison.OrdinalIgnoreCase);
@@ -1291,6 +1530,7 @@ public partial class MainWindow : FluentWindow
 
         if (index == _activeTabIndex)
             SaveCurrentTabState();
+        PersistTabReadingPosition(_tabs[index]);
 
         PdfEngine closing = _tabs[index].Engine;
         bool closedWasSplit = _splitTabIndex == index || ReferenceEquals(SplitView.Engine, closing);
@@ -2252,6 +2492,8 @@ public partial class MainWindow : FluentWindow
         TabDoc? tab = FindTabForEngine(_activeView.Engine);
         UndoBtn.IsEnabled = tab is not null && tab.UndoStack.Count > 0;
         RedoBtn.IsEnabled = tab is not null && tab.RedoStack.Count > 0;
+        UndoBtn.ToolTip = tab is { UndoStack.Count: > 0 } ? $"Undo {tab.UndoStack[^1].ActionLabel} (Ctrl+Z)" : "Undo (Ctrl+Z)";
+        RedoBtn.ToolTip = tab is { RedoStack.Count: > 0 } ? $"Redo {tab.RedoStack[^1].ActionLabel} (Ctrl+Y)" : "Redo (Ctrl+Y)";
         SaveBtn.IsEnabled = _activeView.Engine is not null;
         bool isDirty = tab?.IsModified == true;
         SaveDot.Visibility = isDirty ? Visibility.Visible : Visibility.Collapsed;
@@ -2481,6 +2723,9 @@ public partial class MainWindow : FluentWindow
 
         if (_persistWindowState)
         {
+            foreach (TabDoc tab in _tabs)
+                PersistTabReadingPosition(tab);
+
             bool isMax = WindowState == WindowState.Maximized;
             Rect b = (WindowState != WindowState.Normal && !RestoreBounds.IsEmpty)
                 ? RestoreBounds
@@ -2505,7 +2750,13 @@ public partial class MainWindow : FluentWindow
             AutoCheckAppUpdates: AppUpdaterService.AutoCheckEnabled,
             IncludePreReleaseUpdates: AppUpdaterService.IncludePreReleases,
             SkippedAppVersion: AppUpdaterService.SkippedVersion,
-            LastAppUpdateCheckUtc: AppUpdaterService.LastCheckedUtc));
+            LastAppUpdateCheckUtc: AppUpdaterService.LastCheckedUtc,
+            CachedUpdateFeedUrl: AppUpdaterService.GetPersistedFeedCacheState().Url,
+            CachedUpdateFeedETag: AppUpdaterService.GetPersistedFeedCacheState().ETag,
+            LastOpenDirectory: DialogPathMemory.LastOpenDirectory,
+            LastSaveDirectory: DialogPathMemory.LastSaveDirectory,
+            LastOutputDirectory: DialogPathMemory.LastOutputDirectory,
+            BackupBeforeOverwrite: _backupBeforeOverwrite));
             SessionRecoveryStore.RemoveSnapshots(_tabs.Select(t => t.RecoveryId));
         }
         // Deterministically release all file-backed streams before window teardown so external apps never see a lingering lock
@@ -2767,7 +3018,12 @@ public partial class MainWindow : FluentWindow
                 else Open_Click(this, new RoutedEventArgs());
                 break;
             case Key.S:
-                if (_activeView.Engine is not null)
+                if (alt && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    QuickSumSnip_Click(this, new RoutedEventArgs());
+                }
+                else if (_activeView.Engine is not null)
                 {
                     e.Handled = true;
                     SaveDocument(_activeView.Engine, FindTabForEngine(_activeView.Engine), saveAs: shift || _defaultSaveAsCopy, promptSaveChoice: !(shift || _defaultSaveAsCopy));
@@ -2783,7 +3039,12 @@ public partial class MainWindow : FluentWindow
                 if (!inText) { e.Handled = true; Highlight_Click(this, new RoutedEventArgs()); }
                 break;
             case Key.F:
-                if (EnsureViewerActive()) { e.Handled = true; _activeView.OpenSearchBar(); } break;
+                if (IsActive && EnsureViewerActive())
+                {
+                    e.Handled = true;
+                    _activeView.OpenSearchBar(allTabs: shift, showResultsPanel: shift);
+                }
+                break;
             case Key.G:
                 if (_activeView.Engine is not null)
                 {

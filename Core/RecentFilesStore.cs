@@ -8,7 +8,11 @@ public sealed record RecentFileItem(
     string FileName,
     int PageCount,
     long FileSizeBytes,
-    DateTime LastOpenedUtc)
+    DateTime LastOpenedUtc,
+    int LastPage = 1,
+    double LastZoom = 0,
+    PdfFitMode LastFitMode = PdfFitMode.FitWidth,
+    PdfPageLayoutMode LastLayoutMode = PdfPageLayoutMode.Continuous)
 {
     public string FolderPath => Path.GetDirectoryName(FilePath) ?? string.Empty;
     public string SizeLabel => FileSizeBytes >= 1024 * 1024
@@ -17,6 +21,12 @@ public sealed record RecentFileItem(
     public string MetaLine => $"{PageCount} page{(PageCount == 1 ? "" : "s")}  •  {SizeLabel}  •  {WindowsDateTime.FormatDateTime(LastOpenedUtc.ToLocalTime())}";
 }
 
+public sealed record ReadingPositionSnapshot(
+    int Page,
+    double Zoom,
+    PdfFitMode FitMode,
+    PdfPageLayoutMode LayoutMode);
+
 public static class RecentFilesStore
 {
     private const int MaxEntries = 16;
@@ -24,8 +34,7 @@ public static class RecentFilesStore
     private static readonly object Sync = new();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
-    private static string StorePath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoraKagaz", "recent.json");
+    private static string StorePath => AppDataPaths.GetPath("recent.json");
 
     private static void WithCrossProcessLock(Action action)
     {
@@ -54,15 +63,16 @@ public static class RecentFilesStore
 
     public static List<RecentFileItem> Load() => LoadCore(out _);
 
-    private static List<RecentFileItem> LoadCore(out bool ioFailed)
+    private static List<RecentFileItem> LoadCore(out bool ioFailed, string? customStorePath = null)
     {
         ioFailed = false;
+        string path = customStorePath ?? StorePath;
         for (int attempt = 0; attempt < 3; attempt++)
         {
             try
             {
-                if (!File.Exists(StorePath)) return [];
-                string json = File.ReadAllText(StorePath);
+                if (!File.Exists(path)) return [];
+                string json = File.ReadAllText(path);
                 var list = JsonSerializer.Deserialize<List<RecentFileItem>>(json, JsonOpts) ?? [];
                 return list
                     .Where(x => x is not null && !string.IsNullOrWhiteSpace(x.FilePath))
@@ -91,12 +101,61 @@ public static class RecentFilesStore
         {
             List<RecentFileItem> list = LoadCore(out bool ioFailed);
             if (ioFailed) return;
+            RecentFileItem? prev = list.FirstOrDefault(x => string.Equals(x.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
             list.RemoveAll(x => string.Equals(x.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
-            list.Insert(0, new RecentFileItem(filePath, Path.GetFileName(filePath), pageCount, fileSizeBytes, DateTime.UtcNow));
+            int preservedPage = prev is not null ? Math.Clamp(prev.LastPage, 1, Math.Max(1, pageCount)) : 1;
+            double preservedZoom = prev is not null && double.IsFinite(prev.LastZoom) && prev.LastZoom >= 0.25 && prev.LastZoom <= 6.0 ? prev.LastZoom : 0;
+            PdfFitMode preservedFit = prev?.LastFitMode ?? PdfFitMode.FitWidth;
+            PdfPageLayoutMode preservedLayout = prev?.LastLayoutMode ?? PdfPageLayoutMode.Continuous;
+            list.Insert(0, new RecentFileItem(filePath, Path.GetFileName(filePath), pageCount, fileSizeBytes, DateTime.UtcNow, preservedPage, preservedZoom, preservedFit, preservedLayout));
             if (list.Count > MaxEntries)
                 list = list.Take(MaxEntries).ToList();
             SaveUnlocked(list);
         });
+    }
+
+    public static void SaveReadingPosition(string filePath, int page, double zoom, PdfFitMode fitMode, PdfPageLayoutMode layoutMode, string? customStorePath = null)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !Path.IsPathRooted(filePath)) return;
+        int safePage = Math.Max(1, page);
+        double safeZoom = double.IsFinite(zoom) && zoom >= 0.25 && zoom <= 6.0 ? Math.Round(zoom, 4) : 0;
+        WithCrossProcessLock(() =>
+        {
+            List<RecentFileItem> list = LoadCore(out bool ioFailed, customStorePath);
+            if (ioFailed) return;
+            int idx = list.FindIndex(x => string.Equals(x.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                RecentFileItem cur = list[idx];
+                int clampedPage = cur.PageCount > 0 ? Math.Clamp(safePage, 1, cur.PageCount) : safePage;
+                list[idx] = cur with
+                {
+                    LastPage = clampedPage,
+                    LastZoom = safeZoom,
+                    LastFitMode = fitMode,
+                    LastLayoutMode = layoutMode
+                };
+                SaveUnlocked(list, customStorePath);
+            }
+        });
+    }
+
+    public static ReadingPositionSnapshot? TryGetReadingPosition(string filePath, string? customStorePath = null)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !Path.IsPathRooted(filePath)) return null;
+        List<RecentFileItem> list = LoadCore(out _, customStorePath);
+        RecentFileItem? item = list.FirstOrDefault(x => string.Equals(x.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+        if (item is null) return null;
+        bool hasMeaningful = item.LastPage > 1
+            || (item.LastZoom >= 0.25 && item.LastZoom <= 6.0 && item.LastFitMode == PdfFitMode.None)
+            || item.LastFitMode == PdfFitMode.FitPage
+            || item.LastLayoutMode == PdfPageLayoutMode.TwoPageSpread;
+        if (!hasMeaningful) return null;
+        return new ReadingPositionSnapshot(
+            Math.Max(1, item.LastPage),
+            item.LastZoom >= 0.25 && item.LastZoom <= 6.0 ? item.LastZoom : 1.0,
+            item.LastFitMode,
+            item.LastLayoutMode);
     }
 
     public static void Remove(string filePath)
@@ -113,15 +172,16 @@ public static class RecentFilesStore
 
     public static void Clear() => WithCrossProcessLock(() => SaveUnlocked([]));
 
-    private static void SaveUnlocked(List<RecentFileItem> items)
+    private static void SaveUnlocked(List<RecentFileItem> items, string? customStorePath = null)
     {
-        string tmp = StorePath + $".{Guid.NewGuid():N}.tmp";
+        string path = customStorePath ?? StorePath;
+        string tmp = path + $".{Guid.NewGuid():N}.tmp";
         try
         {
-            string? dir = Path.GetDirectoryName(StorePath);
+            string? dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             File.WriteAllText(tmp, JsonSerializer.Serialize(items, JsonOpts));
-            File.Move(tmp, StorePath, overwrite: true);
+            File.Move(tmp, path, overwrite: true);
         }
         catch (Exception ex)
         {
@@ -131,5 +191,17 @@ public static class RecentFilesStore
         {
             if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ } }
         }
+    }
+
+    internal static void RecordForTest(string filePath, int pageCount, long fileSizeBytes, string customStorePath)
+    {
+        WithCrossProcessLock(() =>
+        {
+            List<RecentFileItem> list = LoadCore(out bool ioFailed, customStorePath);
+            if (ioFailed) return;
+            list.RemoveAll(x => string.Equals(x.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+            list.Insert(0, new RecentFileItem(filePath, Path.GetFileName(filePath), pageCount, fileSizeBytes, DateTime.UtcNow));
+            SaveUnlocked(list, customStorePath);
+        });
     }
 }

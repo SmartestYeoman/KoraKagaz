@@ -6,15 +6,9 @@ namespace KoraKagaz;
 /// <summary>Lightweight local usage counter that surfaces your most frequently used tools on the Home dashboard.</summary>
 public static class ToolUsageStore
 {
-    private static readonly string StorePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KoraKagaz",
-        "tool_usage.json");
+    private static readonly string StorePath = AppDataPaths.GetPath("tool_usage.json");
 
-    private static readonly string PinnedPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KoraKagaz",
-        "pinned_tools.json");
+    private static readonly string PinnedPath = AppDataPaths.GetPath("pinned_tools.json");
 
     private static readonly object Sync = new();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };

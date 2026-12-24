@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using Microsoft.Win32;
@@ -65,6 +66,84 @@ public sealed class SingleInstanceBus : IDisposable
 {
     private const string MutexName = @"Local\KoraKagaz_SingleInstance_v1";
     private const string PipeName = "KoraKagaz_OpenFilePipe_v1";
+    private const int AsfwAny = -1;
+    private const int SwRestore = 9;
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    /// <summary>
+    /// Grants Win32 foreground activation permission from this secondary launcher process (which holds Explorer's
+    /// foreground token) to the running primary KoraKagaz process before sending paths over IPC.
+    /// </summary>
+    internal static void GrantForegroundToRunningInstance()
+    {
+        try
+        {
+            int myPid = Environment.ProcessId;
+            string myName = Process.GetCurrentProcess().ProcessName;
+            bool grantedSpecific = false;
+            foreach (Process p in Process.GetProcessesByName(myName))
+            {
+                try
+                {
+                    if (p.Id != myPid)
+                    {
+                        AllowSetForegroundWindow(p.Id);
+                        grantedSpecific = true;
+                    }
+                }
+                catch (Exception) { /* Process may have exited concurrently */ }
+                finally { p.Dispose(); }
+            }
+            if (!grantedSpecific)
+                AllowSetForegroundWindow(AsfwAny);
+        }
+        catch (Exception)
+        {
+            try { AllowSetForegroundWindow(AsfwAny); } catch (Exception) { /* Best-effort Win32 foreground handoff */ }
+        }
+    }
+
+    /// <summary>
+    /// Cleanly restores and brings a KoraKagaz window to the foreground with real keyboard focus (no Topmost pulse hack
+    /// that leaves keyboard focus trapped in File Explorer or triggers taskbar flashing).
+    /// </summary>
+    public static void BringWindowToForeground(Window? win)
+    {
+        if (win is null) return;
+        try
+        {
+            if (win.WindowState == WindowState.Minimized)
+                win.WindowState = WindowState.Normal;
+            IntPtr hwnd = new WindowInteropHelper(win).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                if (IsIconic(hwnd))
+                    ShowWindow(hwnd, SwRestore);
+                SetForegroundWindow(hwnd);
+            }
+            win.Activate();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Shell", "BringWindowToForeground fallback", ex.Message);
+            try { win.Activate(); } catch (Exception) { /* Best-effort activation */ }
+        }
+    }
     private const int MaxConcurrentClients = 8;
     internal const int MaxPathsPerRequest = 64;
     internal const int MaxLineChars = 4096;
@@ -103,6 +182,7 @@ public sealed class SingleInstanceBus : IDisposable
             int remaining = (int)Math.Max(250, Math.Min(1500, timeoutMs - sw.ElapsedMilliseconds));
             try
             {
+                GrantForegroundToRunningInstance();
                 using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
                 client.Connect(remaining);
                 using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };

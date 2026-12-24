@@ -178,9 +178,6 @@ public sealed class ToolHubDialog : FluentWindow
         };
     }
 
-    internal static string? GetLastSelectedKey(string hubId)
-        => LastSelectedByHub.TryGetValue(hubId, out string? v) ? v : null;
-
     internal void Choose(string key)
     {
         SelectedKey = key;

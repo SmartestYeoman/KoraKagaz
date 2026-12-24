@@ -31,8 +31,9 @@ public partial class PdfViewControl
         bool hasImgPreviewHere = _pendingImagePreview is not null && _pendingImagePageIndex == pageIdx;
         bool hasStampGhostHere = _toolMode == PdfToolMode.AddStamp && _stampGhostPageIndex == pageIdx;
         bool hasFormsHere = _highlightFormFields && _formFields.Any(f => f.PageIndex == pageIdx);
+        bool hasUnsignedSigsHere = _unsignedSigFields.Any(u => u.PageIndex == pageIdx);
         bool hasHoveredLinkHere = _hoveredLink is not null && _hoveredLinkPage == pageIdx;
-        if (_stickyNotes.Count == 0 && _pendingRedactions.Count == 0 && !hasSelectedHere && !hasLiveDrawHere && !hasSigPreviewHere && !hasImgPreviewHere && !hasStampGhostHere && !hasFormsHere && !hasHoveredLinkHere) return;
+        if (_stickyNotes.Count == 0 && _pendingRedactions.Count == 0 && !hasSelectedHere && !hasLiveDrawHere && !hasSigPreviewHere && !hasImgPreviewHere && !hasStampGhostHere && !hasFormsHere && !hasUnsignedSigsHere && !hasHoveredLinkHere) return;
 
         PageCoordMap map = GetOrBuildCoordMap(slot);
         if (!map.IsValid) return;
@@ -82,6 +83,61 @@ public partial class PdfViewControl
                 Canvas.SetLeft(box, fr.Left);
                 Canvas.SetTop(box, fr.Top);
                 slot.AnnotLayer.Children.Add(box);
+            }
+        }
+
+        if (hasUnsignedSigsHere)
+        {
+            foreach (UnsignedSigFieldInfo uf in _unsignedSigFields)
+            {
+                if (uf.PageIndex != pageIdx) continue;
+                Rect ur = map.PdfRectToDip(uf.Rect);
+                if (ur.IsEmpty || ur.Width < 10 || ur.Height < 8) continue;
+
+                string uKey = $"{uf.PageIndex}:{uf.FieldName}";
+                bool isHovered = string.Equals(_hoveredUnsignedSigKey, uKey, StringComparison.Ordinal);
+
+                var boxFrame = new Rectangle
+                {
+                    Width = ur.Width,
+                    Height = ur.Height,
+                    Fill = new SolidColorBrush(isHovered ? Color.FromArgb(46, 220, 38, 56) : Color.FromArgb(24, 220, 38, 56)),
+                    Stroke = new SolidColorBrush(isHovered ? Color.FromRgb(220, 38, 56) : Color.FromArgb(200, 185, 28, 44)),
+                    StrokeThickness = isHovered ? 1.8 : 1.35,
+                    StrokeDashArray = [4.0, 2.5],
+                    RadiusX = 3.5,
+                    RadiusY = 3.5,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(boxFrame, ur.Left);
+                Canvas.SetTop(boxFrame, ur.Top);
+                slot.AnnotLayer.Children.Add(boxFrame);
+
+                if (ur.Width >= 56 && ur.Height >= 18)
+                {
+                    string lbl = uf.DisplayLabel.Length > 26 ? uf.DisplayLabel[..25] + "…" : uf.DisplayLabel;
+                    var pill = new Border
+                    {
+                        MaxWidth = Math.Max(40, ur.Width - 6),
+                        MaxHeight = Math.Max(14, ur.Height - 4),
+                        CornerRadius = new CornerRadius(3),
+                        Padding = new Thickness(5, 1.5, 5, 1.5),
+                        Background = new SolidColorBrush(isHovered ? Color.FromArgb(235, 185, 28, 44) : Color.FromArgb(215, 24, 24, 27)),
+                        IsHitTestVisible = false,
+                        ClipToBounds = true,
+                        Child = new TextBlock
+                        {
+                            Text = $"Sign Here · {lbl}",
+                            FontSize = ur.Height < 28 ? 9.2 : 10.2,
+                            FontWeight = FontWeights.SemiBold,
+                            Foreground = Brushes.White,
+                            TextTrimming = TextTrimming.CharacterEllipsis
+                        }
+                    };
+                    Canvas.SetLeft(pill, ur.Left + 3);
+                    Canvas.SetTop(pill, ur.Top + 3);
+                    slot.AnnotLayer.Children.Add(pill);
+                }
             }
         }
 
@@ -431,7 +487,115 @@ public partial class PdfViewControl
     private void MarkupText_Click(object sender, RoutedEventArgs e) => SetToolMode(_toolMode == PdfToolMode.AddTypewriter ? PdfToolMode.Select : PdfToolMode.AddTypewriter);
     private void MarkupImage_Click(object sender, RoutedEventArgs e) => ImageInsertRequested?.Invoke();
     private void CloseMarkupBar_Click(object sender, RoutedEventArgs e) => SetMarkupBarVisible(false);
+    private enum CopyTableTargetMode { Both, Word, Excel }
+    private CopyTableTargetMode _copyTableTarget = CopyTableTargetMode.Both;
+    private TableSnipResult? _lastTableSnip;
+    private int _lastTableSnipPageIndex = -1;
+    private PdfRect _lastTableSnipRect;
+    private PdfEngine? _lastTableSnipEngine;
+
     private void ExitEditTextMode_Click(object sender, RoutedEventArgs e) => SetToolMode(PdfToolMode.Select);
+    private void ExitCopyTableMode_Click(object sender, RoutedEventArgs e) => SetToolMode(PdfToolMode.Select);
+    private void ExitQuickSumMode_Click(object sender, RoutedEventArgs e) => SetToolMode(PdfToolMode.Select);
+
+    private void QuickSumCopyValue_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastQuickSum is null || _lastQuickSum.Count == 0) return;
+        string txt = QuickSumService.FormatPlainNumber(_lastQuickSum.Sum);
+        ShowToast(TrySetClipboardText(txt) ? $"Copied Sum: {QuickSumService.FormatNumber(_lastQuickSum.Sum)}" : "Clipboard is busy — try again");
+    }
+
+    private void QuickSumCopyAll_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastQuickSum is null || _lastQuickSum.Count == 0) return;
+        string txt = QuickSumService.FormatClipboardSummary(_lastQuickSum);
+        ShowToast(TrySetClipboardText(txt) ? $"Copied Quick-Sum stats ({_lastQuickSum.Count} values)" : "Clipboard is busy — try again");
+    }
+
+    private void QuickSumClose_Click(object sender, RoutedEventArgs e)
+    {
+        QuickSumPill.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task RunQuickSumRegionAsync(int pageIndex, PdfRect pdfRect)
+    {
+        if (_engine is null) return;
+        PdfEngine eng = _engine;
+        CancellationToken ct = _docCts?.Token ?? CancellationToken.None;
+        ShowToast("Tallying numbers in selection...");
+        try
+        {
+            QuickSumResult res = await QuickSumService.ExtractRegionSumAsync(eng, pageIndex, pdfRect, useOcrForScanned: true, ct: ct);
+            if (ct.IsCancellationRequested || !ReferenceEquals(_engine, eng)) return;
+
+            if (res.Count == 0)
+            {
+                QuickSumPill.Visibility = Visibility.Collapsed;
+                ShowToast("No numbers detected in selection — drag over a numeric column.");
+                return;
+            }
+
+            _lastQuickSum = res;
+            string ocrBadge = res.UsedOcr ? " [OCR]" : "";
+            QuickSumSummaryText.Text =
+                $"Sum: {QuickSumService.FormatNumber(res.Sum)}   •   Count: {res.Count}   •   Avg: {QuickSumService.FormatNumber(res.Average)}   •   Min: {QuickSumService.FormatNumber(res.Min)}   •   Max: {QuickSumService.FormatNumber(res.Max)}{ocrBadge}";
+            QuickSumPill.Visibility = Visibility.Visible;
+            HideToast();
+            AppLogger.Action("QuickSum", $"Tallied {res.Count} value(s) on page {pageIndex + 1}: Sum={QuickSumService.FormatPlainNumber(res.Sum)} (OCR={res.UsedOcr})");
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Error("QuickSum", "Quick-Sum region tally failed", ex);
+            ShowToast($"Quick-Sum failed: {ex.Message}");
+        }
+    }
+
+    internal void SetCopyTableMode(bool wordPreferred, bool openPreview = true)
+    {
+        _copyTableTarget = wordPreferred ? CopyTableTargetMode.Word : CopyTableTargetMode.Both;
+        SyncCopyTableTargetButtons();
+        if (CopyTablePreviewCheck is not null) CopyTablePreviewCheck.IsChecked = openPreview;
+        SyncReopenPreviewButton();
+        SetToolMode(PdfToolMode.CopyTable);
+    }
+
+    private void SyncReopenPreviewButton()
+    {
+        if (CopyTableReopenPreviewBtn is null) return;
+        bool available = _lastTableSnip is not null && ReferenceEquals(_lastTableSnipEngine, _engine) && _lastTableSnipPageIndex >= 0;
+        CopyTableReopenPreviewBtn.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ReopenTableSnipPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastTableSnip is null || _engine is null || !ReferenceEquals(_lastTableSnipEngine, _engine) || _lastTableSnipPageIndex < 0)
+        {
+            ShowToast("Drag a box over a table first to open Table Snip Studio.");
+            return;
+        }
+        var dlg = new TableSnipPreviewDialog(_lastTableSnip, _lastTableSnipPageIndex + 1, _engine, _lastTableSnipPageIndex, _lastTableSnipRect)
+        {
+            Owner = Window.GetWindow(this)
+        };
+        bool? ok = dlg.ShowDialog();
+        if (dlg.EditedResult is not null)
+            _lastTableSnip = dlg.EditedResult;
+        if (ok == true && !string.IsNullOrEmpty(dlg.LastActionToast))
+            ShowToast(dlg.LastActionToast);
+    }
+
+    private void SyncCopyTableTargetButtons()
+    {
+        if (CopyTableBothBtn is not null) CopyTableBothBtn.IsChecked = _copyTableTarget == CopyTableTargetMode.Both;
+        if (CopyTableWordBtn is not null) CopyTableWordBtn.IsChecked = _copyTableTarget == CopyTableTargetMode.Word;
+        if (CopyTableExcelBtn is not null) CopyTableExcelBtn.IsChecked = _copyTableTarget == CopyTableTargetMode.Excel;
+    }
+
+    private void CopyTableTargetBoth_Click(object sender, RoutedEventArgs e) { _copyTableTarget = CopyTableTargetMode.Both; SyncCopyTableTargetButtons(); }
+    private void CopyTableTargetWord_Click(object sender, RoutedEventArgs e) { _copyTableTarget = CopyTableTargetMode.Word; SyncCopyTableTargetButtons(); }
+    private void CopyTableTargetExcel_Click(object sender, RoutedEventArgs e) { _copyTableTarget = CopyTableTargetMode.Excel; SyncCopyTableTargetButtons(); }
     private void EditBookmarks_Click(object sender, RoutedEventArgs e) => ManageBookmarksRequested?.Invoke();
     private void CloseCommentsSidebar_Click(object sender, RoutedEventArgs e) => SetCommentsSidebarVisible(false);
 
@@ -1382,23 +1546,51 @@ public partial class PdfViewControl
         if (_engine is null) return;
         PdfEngine eng = _engine;
         CancellationToken ct = _docCts?.Token ?? CancellationToken.None;
-        ShowToast("Extracting table cells for Excel...");
+        bool openPreview = CopyTablePreviewCheck?.IsChecked == true;
+        CopyTableTargetMode target = _copyTableTarget;
+        ShowToast("Extracting table structure for Word & Excel...");
         try
         {
-            var (tsv, rows, cols) = await PdfConverterService.ExtractRegionAsTsvAsync(eng, pageIndex, pdfRect, useOcrForScanned: true, ct: ct);
+            TableSnipResult snip = await PdfConverterService.ExtractRegionTableAsync(eng, pageIndex, pdfRect, useOcrForScanned: true, mergeWrappedRows: true, ct: ct);
             if (ct.IsCancellationRequested || !ReferenceEquals(_engine, eng)) return;
-            if (string.IsNullOrWhiteSpace(tsv) || rows == 0)
+            if (snip.RowCount == 0 || string.IsNullOrWhiteSpace(snip.Tsv))
             {
                 ShowToast("No table text found inside selection — drag a slightly wider box.");
                 return;
             }
-            if (!TrySetClipboardText(tsv))
+
+            _lastTableSnip = snip;
+            _lastTableSnipPageIndex = pageIndex;
+            _lastTableSnipRect = pdfRect;
+            _lastTableSnipEngine = eng;
+            SyncReopenPreviewButton();
+
+            if (openPreview)
+            {
+                var dlg = new TableSnipPreviewDialog(snip, pageIndex + 1, eng, pageIndex, pdfRect) { Owner = Window.GetWindow(this) };
+                bool? ok = dlg.ShowDialog();
+                if (dlg.EditedResult is not null)
+                    _lastTableSnip = dlg.EditedResult;
+                if (ok == true && !string.IsNullOrEmpty(dlg.LastActionToast))
+                    ShowToast(dlg.LastActionToast);
+                return;
+            }
+
+            bool includeHtml = target != CopyTableTargetMode.Excel;
+            if (!TrySetClipboardTable(snip.Tsv, snip.CfHtmlClipboard, includeHtml: includeHtml))
             {
                 ShowToast("Clipboard is busy — please try copying the table again.");
                 return;
             }
-            AppLogger.Action("Convert", $"Copied table region ({rows}x{cols}) from page {pageIndex + 1} to clipboard (TSV)");
-            ShowToast($"Copied {rows} row(s) × {cols} col(s) — paste directly into Excel (Ctrl+V)");
+
+            string targetLabel = target switch
+            {
+                CopyTableTargetMode.Word => "Word (formatted table)",
+                CopyTableTargetMode.Excel => "Excel (plain TSV)",
+                _ => "Word & Excel (HTML + TSV)"
+            };
+            AppLogger.Action("Convert", $"Copied table region ({snip.RowCount}x{snip.ColCount}, {snip.DetectionMode}) from page {pageIndex + 1} for {targetLabel}");
+            ShowToast($"Copied {snip.RowCount} × {snip.ColCount} ({snip.DetectionMode}) — Ctrl+V into {targetLabel}");
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
@@ -1659,7 +1851,10 @@ public partial class PdfViewControl
         {
             FormHighlightToggle.IsChecked = _highlightFormFields;
             int editable = _formFields.Count(f => !f.IsReadOnly);
-            FormBannerText.Text = $"Interactive Form ({editable} fillable field{(editable == 1 ? "" : "s")}) — click any highlighted field to fill (Tab = next field)";
+            string dscPart = _unsignedSigFields.Count > 0
+                ? $" + {_unsignedSigFields.Count} DSC box{(_unsignedSigFields.Count == 1 ? "" : "es")} (click to sign)"
+                : string.Empty;
+            FormBannerText.Text = $"Interactive Form ({editable} fillable field{(editable == 1 ? "" : "s")}{dscPart}) — click any highlighted field to fill (Tab = next field)";
         }
         if (visChanged) StateChanged?.Invoke();
     }
@@ -2086,12 +2281,112 @@ public partial class PdfViewControl
         MotionEffects.FadeSlideIn(DscHoverCard, fromY: 4.0, durationMs: 95);
     }
 
+    private async Task LoadUnsignedSignatureFieldsAsync(PdfEngine engine, CancellationToken ct)
+    {
+        try
+        {
+            string? pwd = engine.OpenedPassword;
+            List<UnsignedSigFieldInfo> unsigned = await Task.Run(() =>
+                PdfSignatureService.ListUnsignedSignatureFields(engine.RawBytes, pwd), ct);
+            if (ct.IsCancellationRequested || _engine != engine) return;
+            _unsignedSigFields = unsigned;
+            if (_unsignedSigFields.Count > 0)
+            {
+                UpdateFormBanner();
+                RedrawAllAnnotOverlays();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("DSC", "Background unsigned DSC box scan skipped", ex.Message);
+        }
+    }
+
+    private void ScheduleUnsignedDscHoverTip(UnsignedSigFieldInfo uf, PageSlot slot)
+    {
+        string key = $"{uf.PageIndex}:{uf.FieldName}";
+        bool changed = !string.Equals(_hoveredUnsignedSigKey, key, StringComparison.Ordinal);
+        if (!changed && (DscHoverCard.Visibility == Visibility.Visible || _dscHoverTimer.IsEnabled))
+            return;
+
+        int prevPage = _pendingHoverUnsignedSig?.PageIndex ?? -1;
+        _hoveredSigKey = null;
+        _pendingHoverSig = null;
+        _hoveredUnsignedSigKey = key;
+        _pendingHoverUnsignedSig = uf;
+        _pendingHoverSlot = slot;
+        if (changed)
+        {
+            if (prevPage >= 0 && prevPage != slot.PageIndex && prevPage < _slots.Count)
+                RedrawAnnotOverlayForPage(prevPage);
+            RedrawAnnotOverlayForPage(slot.PageIndex);
+        }
+        if (DscHoverCard.Visibility == Visibility.Visible)
+            DscHoverCard.Visibility = Visibility.Collapsed;
+        _dscHoverTimer.Stop();
+        _dscHoverTimer.Start();
+    }
+
+    private void ShowUnsignedDscHoverTipAnchored(UnsignedSigFieldInfo uf, PageSlot slot)
+    {
+        if (_engine is null || !slot.Surface.IsDescendantOf(ViewportHost))
+        {
+            HideDscHoverTip();
+            return;
+        }
+        PageCoordMap map = GetOrBuildCoordMap(slot);
+        if (!map.IsValid) { HideDscHoverTip(); return; }
+        Rect dipR = map.PdfRectToDip(uf.Rect);
+        if (dipR.IsEmpty) { HideDscHoverTip(); return; }
+
+        string fieldLine = string.Equals(uf.DisplayLabel, uf.FieldName, StringComparison.OrdinalIgnoreCase)
+            ? $"Embedded DSC Box (Page {uf.PageIndex + 1})"
+            : $"Field: {uf.FieldName}  •  Page {uf.PageIndex + 1}";
+        DscHoverText.Text = $"Sign Here — {uf.DisplayLabel}\n{fieldLine}\nClick to select certificate & sign into this box";
+
+        DscHoverCard.Margin = new Thickness(0);
+        DscHoverCard.Visibility = Visibility.Visible;
+        DscHoverCard.Measure(new Size(340, 200));
+
+        double cardW = Math.Ceiling(DscHoverCard.DesiredSize.Width > 10 ? DscHoverCard.DesiredSize.Width : 230.0) + 2.0;
+        double cardH = Math.Ceiling(DscHoverCard.DesiredSize.Height > 10 ? DscHoverCard.DesiredSize.Height : 64.0) + 2.0;
+        (double vpW, double vpH) = GetVisibleViewportSize();
+
+        Point topCenter = slot.Surface.TransformToAncestor(ViewportHost)
+            .Transform(new Point(dipR.Left + dipR.Width * 0.5, dipR.Top));
+        Point pos = ClampFloatingOverlayPosition(topCenter.X, topCenter.Y, dipR.Height, cardW, cardH, vpW, vpH, edgePad: 10.0, gap: 8.0);
+        DscHoverCard.Margin = new Thickness(pos.X, pos.Y, 0, 0);
+        MotionEffects.FadeSlideIn(DscHoverCard, fromY: 4.0, durationMs: 110);
+    }
+
+    private UnsignedSigFieldInfo? FindUnsignedSignatureAt(int pageIndex, Point pdfPt)
+    {
+        const double pad = 3.0;
+        for (int i = _unsignedSigFields.Count - 1; i >= 0; i--)
+        {
+            UnsignedSigFieldInfo u = _unsignedSigFields[i];
+            if (u.PageIndex != pageIndex) continue;
+            if (pdfPt.X >= u.Rect.Left - pad && pdfPt.X <= u.Rect.Right + pad &&
+                pdfPt.Y >= u.Rect.Bottom - pad && pdfPt.Y <= u.Rect.Top + pad)
+                return u;
+        }
+        return null;
+    }
+
     private void HideDscHoverTip()
     {
         _dscHoverTimer.Stop();
+        int prevUnsignedPg = _pendingHoverUnsignedSig?.PageIndex ?? -1;
+        bool hadUnsignedHover = _hoveredUnsignedSigKey is not null;
         _hoveredSigKey = null;
         _pendingHoverSig = null;
+        _hoveredUnsignedSigKey = null;
+        _pendingHoverUnsignedSig = null;
         _pendingHoverSlot = null;
+        if (hadUnsignedHover && prevUnsignedPg >= 0 && prevUnsignedPg < _slots.Count)
+            RedrawAnnotOverlayForPage(prevUnsignedPg);
         if (DscHoverCard.Visibility != Visibility.Collapsed)
             DscHoverCard.Visibility = Visibility.Collapsed;
     }
@@ -2153,6 +2448,7 @@ public partial class PdfViewControl
         SignatureBanner.Visibility == Visibility.Visible ||
         ImageBanner.Visibility == Visibility.Visible ||
         EditTextBanner.Visibility == Visibility.Visible ||
+        CopyTableBanner.Visibility == Visibility.Visible ||
         FormBanner.Visibility == Visibility.Visible ||
         XfaBanner.Visibility == Visibility.Visible;
 

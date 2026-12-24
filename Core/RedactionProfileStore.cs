@@ -48,10 +48,7 @@ public sealed record RedactionProfile(
 public static class RedactionProfileStore
 {
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
-    private static readonly string StorePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KoraKagaz",
-        "redaction_profiles.json");
+    private static readonly string StorePath = AppDataPaths.GetPath("redaction_profiles.json");
 
     public static readonly RedactionProfile[] BuiltInPresets =
     [

@@ -12,9 +12,9 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>KoraKagaz.ico</ApplicationIcon>
-    <Version>2.1.0</Version>
-    <AssemblyVersion>2.1.0.0</AssemblyVersion>
-    <FileVersion>2.1.0.0</FileVersion>
+    <Version>2.2.0</Version>
+    <AssemblyVersion>2.2.0.0</AssemblyVersion>
+    <FileVersion>2.2.0.0</FileVersion>
     <Product>KoraKagaz</Product>
     <Authors>SmartestYeoman</Authors>
     <Company>SmartestYeoman</Company>
@@ -40,6 +40,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="QPdf.RuntimeLibraries" Version="11.9.1" />
     <PackageReference Include="WPF-UI" Version="4.3.0" />
     <PackageReference Include="bblanchon.PDFium.Win32" Version="161.0.8206" />
     <!-- Pinned to 6.2.4 (last MIT release; 6.5+ switched to AGPL-3.0 / commercial) -->

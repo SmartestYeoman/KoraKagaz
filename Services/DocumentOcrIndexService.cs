@@ -44,8 +44,8 @@ public static class DocumentOcrIndexService
         }
     }
 
-    /// <summary>When true, scanned/hybrid pages pre-index silently in the background when opened or when Redact Mode activates.</summary>
-    public static bool BackgroundPreIndexEnabled { get; set; } = true;
+    /// <summary>When true, scanned/hybrid pages pre-index silently in the background. Default false so opening files never stalls low/mid devices (OCR runs on demand).</summary>
+    public static bool BackgroundPreIndexEnabled { get; set; } = false;
 
     /// <summary>Raised when a page finishes pre-indexing: (ContentHash, IndexedScannedPages, TotalDocPages).</summary>
     public static event Action<string, int, int>? DocumentIndexProgress;

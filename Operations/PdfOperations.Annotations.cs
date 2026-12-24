@@ -6,9 +6,6 @@ using System.Text;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using PdfSharp.Drawing;
-using PdfSharp.Pdf;
-using PdfSharp.Pdf.IO;
 
 namespace KoraKagaz;
 
@@ -1535,7 +1532,7 @@ public static partial class PdfOperations
         return Encoding.Unicode.GetString(buf, 0, (int)written - 2);
     }
 
-    public static void SaveAtomic(string filePath, byte[] bytes)
+    public static void SaveAtomic(string filePath, byte[] bytes, bool createBackup = false)
     {
         // An atomic replace is only a safety feature if the payload is valid: refuse to swap an
         // existing file for zero bytes (an upstream bug must never become silent data loss).
@@ -1553,6 +1550,24 @@ public static partial class PdfOperations
                 fs.Write(bytes, 0, bytes.Length);
                 fs.Flush(flushToDisk: true);
             }
+
+            if (createBackup && File.Exists(filePath))
+            {
+                string bakPath = filePath + ".bak";
+                string bakTmp = Path.Combine(dir, $".{Path.GetFileName(filePath)}.{Guid.NewGuid():N}.bak.tmp");
+                try
+                {
+                    File.Copy(filePath, bakTmp, overwrite: true);
+                    File.Move(bakTmp, bakPath, overwrite: true);
+                    AppLogger.Info("File", $"Created safety backup '{bakPath}'");
+                }
+                catch (Exception bakEx)
+                {
+                    AppLogger.Warn("File", $"Pre-overwrite backup skipped for '{filePath}'", bakEx.Message);
+                    if (File.Exists(bakTmp)) { try { File.Delete(bakTmp); } catch { } }
+                }
+            }
+
             File.Move(tmp, filePath, overwrite: true);
             AppLogger.Action("File", $"Saved '{filePath}' ({bytes.Length / 1024} KB)");
         }

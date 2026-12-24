@@ -103,8 +103,8 @@ public static class PdfArchivalService
                 DateTime utcNow = DateTime.UtcNow;
                 string title = !string.IsNullOrWhiteSpace(titleOverride) ? titleOverride.Trim() : (doc.Info.Title ?? string.Empty).Trim();
                 string author = !string.IsNullOrWhiteSpace(authorOverride) ? authorOverride.Trim() : (doc.Info.Author ?? string.Empty).Trim();
-                const string producer = "KoraKagaz v2.1.0 (ISO 19005 Offline Archival Engine)";
-                const string creatorTool = "KoraKagaz v2.1.0";
+                string producer = $"KoraKagaz v{AppUpdaterService.CurrentVersion} (ISO 19005 Offline Archival Engine)";
+                string creatorTool = $"KoraKagaz v{AppUpdaterService.CurrentVersion}";
 
                 if (!string.IsNullOrEmpty(title)) doc.Info.Title = title;
                 if (!string.IsNullOrEmpty(author)) doc.Info.Author = author;

@@ -27,14 +27,17 @@ public sealed record PersistedWindowState(
     bool AutoCheckAppUpdates = true,
     bool IncludePreReleaseUpdates = true,
     string SkippedAppVersion = "",
-    DateTime? LastAppUpdateCheckUtc = null);
+    DateTime? LastAppUpdateCheckUtc = null,
+    string CachedUpdateFeedUrl = "",
+    string CachedUpdateFeedETag = "",
+    string LastOpenDirectory = "",
+    string LastSaveDirectory = "",
+    string LastOutputDirectory = "",
+    bool BackupBeforeOverwrite = false);
 
 public static class WindowStateStore
 {
-    private static readonly string StorePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KoraKagaz",
-        "window_state.json");
+    private static readonly string StorePath = AppDataPaths.GetPath("window_state.json");
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -188,6 +191,14 @@ public static class KoraKagazTheme
         res["KoraKagazIconDuotoneFillBrush"] = Br(isDark ? (byte)0x24 : (byte)0x16, acc.R, acc.G, acc.B);
         res["KoraKagazFocusRingBrush"] = BrC(acc);
         res["KoraKagazSuccessBrush"] = isDark ? Br(0xFF, 0x34, 0xC7, 0x96) : Br(0xFF, 0x13, 0x85, 0x5D);
+        res["KoraKagazSuccessSoftBgBrush"] = isDark ? Br(0x22, 0x34, 0xC7, 0x96) : Br(0x18, 0x13, 0x85, 0x5D);
+        res["KoraKagazSuccessSoftBorderBrush"] = isDark ? Br(0x66, 0x34, 0xC7, 0x96) : Br(0x55, 0x13, 0x85, 0x5D);
+        res["KoraKagazWarningFgBrush"] = isDark ? Br(0xFF, 0xFB, 0xBF, 0x24) : Br(0xFF, 0xA1, 0x5C, 0x07);
+        res["KoraKagazWarningSoftBgBrush"] = isDark ? Br(0x22, 0xF5, 0x9E, 0x0B) : Br(0x1A, 0xD9, 0x77, 0x06);
+        res["KoraKagazWarningSoftBorderBrush"] = isDark ? Br(0x66, 0xF5, 0x9E, 0x0B) : Br(0x5A, 0xD9, 0x77, 0x06);
+        res["KoraKagazDangerFgBrush"] = isDark ? Br(0xFF, 0xFF, 0x75, 0x82) : Br(0xFF, 0xB9, 0x1C, 0x2C);
+        res["KoraKagazDangerSoftBgBrush"] = isDark ? Br(0x26, 0xDC, 0x26, 0x38) : Br(0x18, 0xDC, 0x26, 0x38);
+        res["KoraKagazDangerSoftBorderBrush"] = isDark ? Br(0x78, 0xDC, 0x26, 0x38) : Br(0x60, 0xDC, 0x26, 0x38);
         var heroGlow = new RadialGradientBrush
         {
             Center = new Point(0.5, 0.5),

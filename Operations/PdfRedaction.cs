@@ -20,6 +20,7 @@ public sealed class PiiCandidate
     public required string MatchedText { get; init; }
     public required List<PdfRect> Rects { get; init; }
     public string Source { get; init; } = "Auto-ID";
+    public string PageBadge => $"p.{PageIndex + 1}";
     public string DisplayLine => $"Page {PageIndex + 1}  •  [{Category}]  {MatchedText}";
     public override string ToString() => DisplayLine;
 }
@@ -1380,51 +1381,6 @@ public static partial class PdfRedaction
         double scaleX = pageSize.WidthPt / Math.Max(1, imgW);
         double scaleY = pageSize.HeightPt / Math.Max(1, imgH);
         return new PdfRect(x0 * scaleX, pageSize.HeightPt - (y0 * scaleY), x1 * scaleX, pageSize.HeightPt - (y1 * scaleY));
-    }
-
-    private static (TextStream Space, TextStream Bridge) BuildOcrTextStreams(OcrPageResult ocr)
-    {
-        var sbSpace = new StringBuilder();
-        var spStart = new List<int>();
-        var spEnd = new List<int>();
-        var sbBridge = new StringBuilder();
-        var brStart = new List<int>();
-        var brEnd = new List<int>();
-
-        for (int wi = 0; wi < ocr.Words.Count; wi++)
-        {
-            OcrWordBox w = ocr.Words[wi];
-            if (wi > 0)
-            {
-                OcrWordBox prev = ocr.Words[wi - 1];
-                bool newLine = w.Y > prev.Y + Math.Max(4.0, prev.Height * 0.55) || w.X + 4.0 < prev.X;
-                bool closeLine = newLine && (w.Y - (prev.Y + prev.Height)) <= Math.Max(8.0, prev.Height * 1.5);
-                bool bridgeToken = closeLine && EndsWithIdChar(prev.Text) && StartsWithIdChar(w.Text);
-
-                sbSpace.Append(' '); spStart.Add(wi - 1); spEnd.Add(wi);
-                if (!bridgeToken) { sbBridge.Append(' '); brStart.Add(wi - 1); brEnd.Add(wi); }
-            }
-
-            foreach (char rawCh in w.Text)
-            {
-                char ch = MapDevanagariDigit(rawCh);
-                sbSpace.Append(ch); spStart.Add(wi); spEnd.Add(wi);
-                sbBridge.Append(ch); brStart.Add(wi); brEnd.Add(wi);
-            }
-        }
-        return (new TextStream(sbSpace.ToString(), spStart.ToArray(), spEnd.ToArray()),
-                new TextStream(sbBridge.ToString(), brStart.ToArray(), brEnd.ToArray()));
-    }
-
-    private static List<PdfRect> BuildOcrWordRangeRects(OcrPageResult ocr, PdfPageSize pageSize, int wFrom, int wTo, PageCoordMap? coordMap)
-    {
-        var raw = new List<PdfRect>();
-        for (int i = Math.Max(0, wFrom); i <= Math.Min(ocr.Words.Count - 1, wTo); i++)
-        {
-            OcrWordBox wb = ocr.Words[i];
-            raw.Add(MapImageBoxToPdfRect(wb.X, wb.Y, wb.X + wb.Width, wb.Y + wb.Height, pageSize, ocr.ImageWidth, ocr.ImageHeight, coordMap));
-        }
-        return MergeAdjacentLineRects(raw);
     }
 
     private static void CollectOcrCandidates(

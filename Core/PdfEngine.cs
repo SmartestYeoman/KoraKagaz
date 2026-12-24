@@ -74,7 +74,8 @@ public sealed record StyledTextSpan(
     bool IsItalic,
     bool IsUnderline,
     string ColorHex,
-    double BaselineY = double.NaN)
+    double BaselineY = double.NaN,
+    double BaselineX = double.NaN)
 {
     public double EffectiveBaselineY => double.IsNaN(BaselineY) ? Bottom : BaselineY;
 }
@@ -85,7 +86,13 @@ public readonly record struct VectorFillRect(double Left, double Bottom, double 
 public sealed record PageVectorGraphics(List<VectorHLine> HLines, List<VectorVLine> VLines, List<VectorFillRect> FillRects);
 public sealed record PageEmbeddedImage(double Left, double Right, double Bottom, double Top, int PixelWidth, int PixelHeight, byte[] PngBytes);
 
-public sealed record SearchMatch(int PageIndex, string Query, List<PdfRect> Rects);
+public sealed record SearchMatch(
+    int PageIndex,
+    string Query,
+    List<PdfRect> Rects,
+    string Snippet = "",
+    string? TabFileName = null,
+    string? TabFilePath = null);
 
 public sealed class BookmarkItem
 {
@@ -183,15 +190,31 @@ public sealed record TextLineSpan(
 public sealed class PageTextLayout
 {
     public int PageIndex { get; }
+    public int PageRotation { get; }
+    public bool IsVerticalLines { get; }
     public int CharCount => Chars.Length;
     public TextCharBox[] Chars { get; }
     public List<TextLineSpan> Lines { get; }
 
-    public PageTextLayout(int pageIndex, TextCharBox[] chars, List<TextLineSpan> lines)
+    public PageTextLayout(int pageIndex, TextCharBox[] chars, List<TextLineSpan> lines, int pageRotation = 0)
     {
         PageIndex = pageIndex;
         Chars = chars;
         Lines = lines;
+        PageRotation = ((pageRotation % 4) + 4) % 4;
+
+        // Determine line axis from actual PDF user-space line geometry rather than /Rotate metadata alone,
+        // because FPDFText_GetCharBox returns coordinates in unrotated PDF user space even on /Rotate 90/270 pages.
+        int vertLines = 0, horizLines = 0;
+        foreach (TextLineSpan ln in lines)
+        {
+            if (ln.VisibleCharIndices.Count < 2) continue;
+            double w = ln.Right - ln.Left;
+            double h = ln.Top - ln.Bottom;
+            if (h > w * 1.15) vertLines++;
+            else if (w > h * 1.15) horizLines++;
+        }
+        IsVerticalLines = vertLines > horizLines;
     }
 
     public bool IsOverText(Point pdfPt, double padPt = 5.0)
@@ -230,8 +253,8 @@ public sealed class PageTextLayout
                 if (dy > 6.0 || dx > 6.0) continue;
             }
 
-            // Strongly prioritize the line vertically matching the cursor, then closest horizontally (handles multi-column).
-            double score = dy * 4.0 + dx;
+            // Strongly prioritize the line matching the cursor along the line cross-axis (Y on 0/180°, X on 90/270°).
+            double score = IsVerticalLines ? (dx * 4.0 + dy) : (dy * 4.0 + dx);
             if (score < bestLineDist)
             {
                 bestLineDist = score;
@@ -253,7 +276,7 @@ public sealed class PageTextLayout
             double dy = pdfPt.Y < c.Bottom ? c.Bottom - pdfPt.Y
                       : pdfPt.Y > c.Top ? pdfPt.Y - c.Top
                       : 0.0;
-            double dist = dx + dy * 0.5;
+            double dist = IsVerticalLines ? (dy + dx * 0.5) : (dx + dy * 0.5);
             if (dist < bestCharDist)
             {
                 bestCharDist = dist;
@@ -316,12 +339,20 @@ public sealed class PageTextLayout
         void Flush()
         {
             if (!hasBand) return;
-            // Use the full line's consistent vertical metrics so highlights never look jagged across ascenders/punctuation.
+            // Use the full line's consistent cross-axis metrics so highlights never look jagged across ascenders/punctuation.
             if (activeLine >= 0 && activeLine < Lines.Count)
             {
                 TextLineSpan ln = Lines[activeLine];
-                minB = Math.Min(minB, ln.Bottom);
-                maxT = Math.Max(maxT, ln.Top);
+                if (IsVerticalLines)
+                {
+                    minL = Math.Min(minL, ln.Left);
+                    maxR = Math.Max(maxR, ln.Right);
+                }
+                else
+                {
+                    minB = Math.Min(minB, ln.Bottom);
+                    maxT = Math.Max(maxT, ln.Top);
+                }
             }
             rects.Add(new PdfRect(minL, maxT, maxR, minB));
             hasBand = false;
@@ -332,6 +363,21 @@ public sealed class PageTextLayout
             ref readonly TextCharBox c = ref Chars[i];
             if (!c.HasBox) continue;
 
+            bool extendsBand = false;
+            if (hasBand && c.LineId == activeLine)
+            {
+                if (IsVerticalLines)
+                {
+                    double advTol = Math.Max(c.Right - c.Left, 8.0) * 5.5;
+                    extendsBand = c.Bottom <= maxT + advTol && c.Top >= minB - advTol;
+                }
+                else
+                {
+                    double advTol = Math.Max(c.Height, 8.0) * 5.5;
+                    extendsBand = c.Left <= maxR + advTol && c.Right >= minL - advTol;
+                }
+            }
+
             if (!hasBand)
             {
                 activeLine = c.LineId;
@@ -341,7 +387,7 @@ public sealed class PageTextLayout
                 maxT = c.Top;
                 hasBand = true;
             }
-            else if (c.LineId == activeLine && c.Left <= maxR + Math.Max(c.Height, 8.0) * 5.5)
+            else if (extendsBand)
             {
                 if (c.Left < minL) minL = c.Left;
                 if (c.Right > maxR) maxR = c.Right;
@@ -744,7 +790,7 @@ public sealed partial class PdfEngine : IDisposable
         }
     }
 
-    public static PdfEngine OpenFile(string filePath, string? password = null, long streamThresholdBytes = DefaultStreamThresholdBytes)
+    public static PdfEngine OpenFile(string filePath, string? password = null, long streamThresholdBytes = -1)
     {
         var fi = new FileInfo(filePath);
         if (!fi.Exists)
@@ -752,8 +798,12 @@ public sealed partial class PdfEngine : IDisposable
         if (fi.Length == 0)
             throw new InvalidDataException("PDF file is empty.");
 
+        long effectiveThreshold = streamThresholdBytes >= 0
+            ? streamThresholdBytes
+            : HardwareProfile.Current.StreamThresholdBytes;
+
         // Stream large PDFs directly from disk via FPDF_LoadCustomDocument (avoids 2x managed+unmanaged RAM duplication!)
-        if (fi.Length >= streamThresholdBytes && fi.Length <= uint.MaxValue)
+        if (fi.Length >= effectiveThreshold && fi.Length <= uint.MaxValue)
             return OpenStreamingFile(filePath, fi.Length, password);
 
         byte[] bytes = File.ReadAllBytes(filePath);
@@ -948,16 +998,20 @@ public sealed partial class PdfEngine : IDisposable
         IntPtr textPage = IntPtr.Zero;
         try
         {
+            int pageRot = ((PdfiumNative.FPDFPage_GetRotation(page) % 4) + 4) % 4;
+            bool verticalLines = pageRot is 1 or 3;
+
             textPage = PdfiumNative.FPDFText_LoadPage(page);
-            if (textPage == IntPtr.Zero) return new PageTextLayout(pageIndex, [], []);
+            if (textPage == IntPtr.Zero) return new PageTextLayout(pageIndex, [], [], pageRot);
 
             int count = PdfiumNative.FPDFText_CountChars(textPage);
-            if (count <= 0) return new PageTextLayout(pageIndex, [], []);
+            if (count <= 0) return new PageTextLayout(pageIndex, [], [], pageRot);
 
             var chars = new TextCharBox[count];
             var lines = new List<TextLineSpan>();
 
             int curLineId = -1;
+            int curLineAxis = 0; // 0 = undetermined (1 char), 1 = horizontal (X-stepping), 2 = vertical (Y-stepping)
             double curMinL = 0, curMaxR = 0, curMinB = 0, curMaxT = 0;
             int curFirst = -1, curLast = -1;
             List<int>? curIndices = null;
@@ -981,31 +1035,77 @@ public sealed partial class PdfEngine : IDisposable
                     {
                         CommitLine();
                         curLineId = -1;
+                        curLineAxis = 0;
                         curIndices = null;
                     }
                     chars[i] = new TextCharBox(i, cp, false, 0, 0, 0, 0, curLineId);
                     continue;
                 }
 
-                double midY = (b + t) * 0.5;
-                double chH = Math.Max(1.0, t - b);
                 bool sameLine = false;
-
                 if (curLineId >= 0 && curIndices is not null)
                 {
+                    // Horizontal candidate (X-stepping in PDF user space — standard for 0/90/180/270 /Rotate pages)
+                    double midY = (b + t) * 0.5;
+                    double chH = Math.Max(1.0, t - b);
                     double lineMidY = (curMinB + curMaxT) * 0.5;
                     double lineH = Math.Max(1.0, curMaxT - curMinB);
                     double tolY = Math.Max(lineH, chH) * 0.65;
                     bool yMatches = Math.Abs(midY - lineMidY) <= tolY
                         || (b >= curMinB - lineH * 0.35 && t <= curMaxT + lineH * 0.25);
-                    bool notBigColumnJump = l >= curMaxR - Math.Max(lineH, chH) * 2.0 && l <= curMaxR + Math.Max(lineH, chH) * 5.0;
-                    sameLine = yMatches && notBigColumnJump;
+                    double stepTolH = Math.Max(lineH, chH);
+                    bool notBigJumpH = pageRot == 2
+                        ? (r >= curMinL - stepTolH * 5.0 && l <= curMaxR + stepTolH * 5.0)
+                        : (l >= curMaxR - stepTolH * 2.0 && l <= curMaxR + stepTolH * 5.0);
+                    bool horizMatch = yMatches && notBigJumpH;
+
+                    // Vertical candidate (Y-stepping in PDF user space — rotated text matrices / vertical labels)
+                    double midX = (l + r) * 0.5;
+                    double chW = Math.Max(1.0, r - l);
+                    double lineMidX = (curMinL + curMaxR) * 0.5;
+                    double lineW = Math.Max(1.0, curMaxR - curMinL);
+                    double tolX = Math.Max(lineW, chW) * 0.65;
+                    bool xMatches = Math.Abs(midX - lineMidX) <= tolX
+                        || (l >= curMinL - lineW * 0.35 && r <= curMaxR + lineW * 0.25);
+                    double stepTolV = Math.Max(lineW, chW);
+                    bool notBigJumpV = b <= curMaxT + stepTolV * 5.0 && t >= curMinB - stepTolV * 5.0;
+                    bool vertMatch = xMatches && notBigJumpV;
+
+                    if (curLineAxis == 1)
+                    {
+                        sameLine = horizMatch;
+                    }
+                    else if (curLineAxis == 2)
+                    {
+                        sameLine = vertMatch;
+                    }
+                    else
+                    {
+                        if (horizMatch && !vertMatch)
+                        {
+                            curLineAxis = 1;
+                            sameLine = true;
+                        }
+                        else if (vertMatch && !horizMatch)
+                        {
+                            curLineAxis = 2;
+                            sameLine = true;
+                        }
+                        else if (horizMatch && vertMatch)
+                        {
+                            double dx = Math.Abs(midX - lineMidX);
+                            double dy = Math.Abs(midY - lineMidY);
+                            curLineAxis = dx > dy + 0.1 ? 1 : dy > dx + 0.1 ? 2 : (verticalLines ? 2 : 1);
+                            sameLine = true;
+                        }
+                    }
                 }
 
                 if (!sameLine)
                 {
                     CommitLine();
                     curLineId = lines.Count;
+                    curLineAxis = 0;
                     curMinL = l;
                     curMaxR = r;
                     curMinB = b;
@@ -1028,7 +1128,7 @@ public sealed partial class PdfEngine : IDisposable
             }
 
             CommitLine();
-            return new PageTextLayout(pageIndex, chars, lines);
+            return new PageTextLayout(pageIndex, chars, lines, pageRot);
         }
         finally
         {
@@ -1141,13 +1241,56 @@ public sealed partial class PdfEngine : IDisposable
                 int count = PdfiumNative.FPDFText_CountChars(textPage);
                 if (count <= 0) return spans;
 
+                int pageRot = ((PdfiumNative.FPDFPage_GetRotation(page) % 4) + 4) % 4;
+                bool useVisualMap = pageRot != 0;
+                double visW = Math.Max(1.0, PdfiumNative.FPDF_GetPageWidth(page));
+                double visH = Math.Max(1.0, PdfiumNative.FPDF_GetPageHeight(page));
+                PageCoordMap visMap = default;
+                List<VectorHLine>? visHLines = vectors?.HLines;
+                List<VectorVLine>? visVLines = vectors?.VLines;
+
+                if (useVisualMap)
+                {
+                    int sw = Math.Max(1, (int)Math.Round(visW * CoordScale));
+                    int sh = Math.Max(1, (int)Math.Round(visH * CoordScale));
+                    PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, 0, 0, 0, out double ox0, out double oy0);
+                    PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, 0, sw, 0, out double xx0, out double xy0);
+                    PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, 0, 0, sh, out double yx0, out double yy0);
+                    visMap = new PageCoordMap(visW, visH, new Point(ox0, oy0), new Point(xx0, xy0), new Point(yx0, yy0));
+                    useVisualMap = visMap.IsValid;
+                    if (useVisualMap && vectors is not null)
+                    {
+                        var vh = new List<VectorHLine>();
+                        var vv = new List<VectorVLine>();
+                        foreach (VectorHLine h in vectors.HLines)
+                        {
+                            Point a = visMap.PdfToDip(h.X1, h.Y);
+                            Point bPt = visMap.PdfToDip(h.X2, h.Y);
+                            double ay = visH - a.Y, by = visH - bPt.Y;
+                            if (Math.Abs(ay - by) <= 2.0) vh.Add(new VectorHLine(Math.Min(a.X, bPt.X), Math.Max(a.X, bPt.X), (ay + by) * 0.5, h.Thickness, h.ColorHex));
+                            else if (Math.Abs(a.X - bPt.X) <= 2.0) vv.Add(new VectorVLine((a.X + bPt.X) * 0.5, Math.Min(ay, by), Math.Max(ay, by), h.Thickness, h.ColorHex));
+                        }
+                        foreach (VectorVLine v in vectors.VLines)
+                        {
+                            Point a = visMap.PdfToDip(v.X, v.Y1);
+                            Point bPt = visMap.PdfToDip(v.X, v.Y2);
+                            double ay = visH - a.Y, by = visH - bPt.Y;
+                            if (Math.Abs(a.X - bPt.X) <= 2.0) vv.Add(new VectorVLine((a.X + bPt.X) * 0.5, Math.Min(ay, by), Math.Max(ay, by), v.Thickness, v.ColorHex));
+                            else if (Math.Abs(ay - by) <= 2.0) vh.Add(new VectorHLine(Math.Min(a.X, bPt.X), Math.Max(a.X, bPt.X), (ay + by) * 0.5, v.Thickness, v.ColorHex));
+                        }
+                        visHLines = vh;
+                        visVLines = vv;
+                    }
+                }
+
                 var sb = new StringBuilder();
-                double curL = 0, curR = 0, curB = 0, curT = 0, curBaseY = 0;
+                double curL = 0, curR = 0, curB = 0, curT = 0, curBaseX = 0, curBaseY = 0;
+                double curVL = 0, curVR = 0, curVB = 0, curVT = 0, curVBaseY = 0;
                 string curFont = "Calibri";
                 double curFontSize = 10.0;
                 bool curBold = false, curItalic = false;
                 string curColor = "1F1F1F";
-                double prevR = double.MinValue;
+                double prevVR = double.MinValue;
                 bool pendingSpace = false;
                 byte[] fontBuf = new byte[128];
 
@@ -1156,8 +1299,8 @@ public sealed partial class PdfEngine : IDisposable
                     string txt = sb.ToString().Trim();
                     if (txt.Length > 0 && curR > curL)
                     {
-                        bool isUnderline = vectors is not null && HasUnderlineSegment(vectors.HLines, curL, curR, curB, curT);
-                        spans.Add(new StyledTextSpan(curL, curR, curB, curT, txt, curFont, curFontSize, curBold, curItalic, isUnderline, curColor, curBaseY));
+                        bool isUnderline = visHLines is not null && HasUnderlineSegment(visHLines, curVL, curVR, curVB, curVT);
+                        spans.Add(new StyledTextSpan(curL, curR, curB, curT, txt, curFont, curFontSize, curBold, curItalic, isUnderline, curColor, curBaseY, curBaseX));
                     }
                     sb.Clear();
                     pendingSpace = false;
@@ -1169,7 +1312,7 @@ public sealed partial class PdfEngine : IDisposable
                     if (cp == '\r' || cp == '\n' || cp == 0)
                     {
                         Flush();
-                        prevR = double.MinValue;
+                        prevVR = double.MinValue;
                         continue;
                     }
                     if (cp == ' ' || cp == '\t' || cp == 0x00A0)
@@ -1180,9 +1323,28 @@ public sealed partial class PdfEngine : IDisposable
 
                     bool ok = PdfiumNative.FPDFText_GetCharBox(textPage, i, out double l, out double r, out double b, out double t);
                     if (!ok || r <= l + 0.02 || t <= b + 0.02) continue;
-                    double baseY = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out _, out double oy) ? oy : b;
+                    bool hasOrig = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double ox, out double oy);
+                    double baseX = hasOrig ? ox : l;
+                    double baseY = hasOrig ? oy : b;
+
+                    double vl = l, vr = r, vb = b, vt = t, vBaseY = baseY;
+                    if (useVisualMap)
+                    {
+                        Point p1 = visMap.PdfToDip(l, b);
+                        Point p2 = visMap.PdfToDip(r, t);
+                        Point p3 = visMap.PdfToDip(l, t);
+                        Point p4 = visMap.PdfToDip(r, b);
+                        vl = Math.Min(Math.Min(p1.X, p2.X), Math.Min(p3.X, p4.X));
+                        vr = Math.Max(Math.Max(p1.X, p2.X), Math.Max(p3.X, p4.X));
+                        double topDip = Math.Min(Math.Min(p1.Y, p2.Y), Math.Min(p3.Y, p4.Y));
+                        double botDip = Math.Max(Math.Max(p1.Y, p2.Y), Math.Max(p3.Y, p4.Y));
+                        vt = visH - topDip;
+                        vb = visH - botDip;
+                        vBaseY = hasOrig ? (visH - visMap.PdfToDip(baseX, baseY).Y) : vb;
+                    }
 
                     double fontSize = PdfiumNative.FPDFText_GetFontSize(textPage, i);
+                    double visualGlyphH = Math.Max(1.0, vt - vb);
                     try
                     {
                         if (PdfiumNative.FPDFText_GetMatrix(textPage, i, out var cm))
@@ -1191,14 +1353,13 @@ public sealed partial class PdfEngine : IDisposable
                             if (sy > 0.05 && sy < 200.0 && Math.Abs(sy - 1.0) > 0.03)
                             {
                                 double cand = fontSize * sy;
-                                double glyphH = Math.Max(1.0, t - b);
-                                if (Math.Abs(cand - glyphH * 1.15) < Math.Abs(fontSize - glyphH * 1.15))
+                                if (Math.Abs(cand - visualGlyphH * 1.15) < Math.Abs(fontSize - visualGlyphH * 1.15))
                                     fontSize = cand;
                             }
                         }
                     }
                     catch (EntryPointNotFoundException) { }
-                    if (fontSize < 3.0 || fontSize > 144.0) fontSize = Math.Max(6.0, (t - b) * 1.25);
+                    if (fontSize < 3.0 || fontSize > 144.0) fontSize = Math.Max(6.0, visualGlyphH * 1.25);
 
                     int charWeight = -1;
                     try { charWeight = PdfiumNative.FPDFText_GetFontWeight(textPage, i); }
@@ -1234,35 +1395,37 @@ public sealed partial class PdfEngine : IDisposable
 
                     if (sb.Length == 0)
                     {
-                        curL = l; curR = r; curB = b; curT = t; curBaseY = baseY;
+                        curL = l; curR = r; curB = b; curT = t; curBaseX = baseX; curBaseY = baseY;
+                        curVL = vl; curVR = vr; curVB = vb; curVT = vt; curVBaseY = vBaseY;
                         curFont = fontFamily; curFontSize = fontSize; curBold = isBold; curItalic = isItalic; curColor = colorHex;
                         sb.Append(glyphText);
-                        prevR = r;
+                        prevVR = vr;
                         pendingSpace = false;
                         continue;
                     }
 
-                    double lineH = Math.Max(curT - curB, t - b);
-                    double gap = l - prevR;
-                    double yOverlap = Math.Min(curT, t) - Math.Max(curB, b);
-                    double minH = Math.Max(1.0, Math.Min(curT - curB, t - b));
-                    bool sameLine = Math.Abs(baseY - curBaseY) <= Math.Max(curFontSize * 0.30, 2.8)
-                                 || (yOverlap / minH >= 0.48 && Math.Abs(baseY - curBaseY) <= Math.Max(curFontSize * 0.55, 4.5));
+                    double lineH = Math.Max(curVT - curVB, vt - vb);
+                    double gap = vl - prevVR;
+                    double yOverlap = Math.Min(curVT, vt) - Math.Max(curVB, vb);
+                    double minH = Math.Max(1.0, Math.Min(curVT - curVB, vt - vb));
+                    bool sameLine = Math.Abs(vBaseY - curVBaseY) <= Math.Max(curFontSize * 0.30, 2.8)
+                                 || (yOverlap / minH >= 0.48 && Math.Abs(vBaseY - curVBaseY) <= Math.Max(curFontSize * 0.55, 4.5));
                     double colGap = Math.Max(curFontSize * 1.45, 7.0);
                     bool styleChanged = isBold != curBold || isItalic != curItalic
                                      || !string.Equals(fontFamily, curFont, StringComparison.OrdinalIgnoreCase)
                                      || Math.Abs(fontSize - curFontSize) > 1.0
                                      || !string.Equals(colorHex, curColor, StringComparison.OrdinalIgnoreCase);
 
-                    bool crossesVBorder = vectors is not null && CrossesVerticalDivider(vectors.VLines, prevR, l, Math.Min(curB, b), Math.Max(curT, t));
+                    bool crossesVBorder = visVLines is not null && CrossesVerticalDivider(visVLines, prevVR, vl, Math.Min(curVB, vb), Math.Max(curVT, vt));
 
                     if (!sameLine || crossesVBorder || gap > colGap || gap < -Math.Max(lineH * 1.5, 8.0) || styleChanged)
                     {
                         Flush();
-                        curL = l; curR = r; curB = b; curT = t; curBaseY = baseY;
+                        curL = l; curR = r; curB = b; curT = t; curBaseX = baseX; curBaseY = baseY;
+                        curVL = vl; curVR = vr; curVB = vb; curVT = vt; curVBaseY = vBaseY;
                         curFont = fontFamily; curFontSize = fontSize; curBold = isBold; curItalic = isItalic; curColor = colorHex;
                         sb.Append(glyphText);
-                        prevR = r;
+                        prevVR = vr;
                         pendingSpace = false;
                         continue;
                     }
@@ -1278,7 +1441,11 @@ public sealed partial class PdfEngine : IDisposable
                     if (r > curR) curR = r;
                     if (b < curB) curB = b;
                     if (t > curT) curT = t;
-                    prevR = r;
+                    if (vl < curVL) curVL = vl;
+                    if (vr > curVR) curVR = vr;
+                    if (vb < curVB) curVB = vb;
+                    if (vt > curVT) curVT = vt;
+                    prevVR = vr;
                     pendingSpace = false;
                 }
 
@@ -1793,57 +1960,174 @@ public sealed partial class PdfEngine : IDisposable
     }
 
     public List<SearchMatch> Search(string query, bool matchCase = false, CancellationToken ct = default)
+        => SearchAdvanced(query, matchCase, wholeWord: false, useRegex: false, ct);
+
+    public List<SearchMatch> SearchAdvanced(
+        string query,
+        bool matchCase = false,
+        bool wholeWord = false,
+        bool useRegex = false,
+        CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var results = new List<SearchMatch>();
         if (string.IsNullOrWhiteSpace(query)) return results;
 
-        uint flags = matchCase ? 1u : 0u;
+        // Fast native PDFium path when plain substring search is requested (no regex/whole-word)
+        if (!useRegex && !wholeWord)
+        {
+            uint flags = matchCase ? 1u : 0u;
+            for (int i = 0; i < PageCount; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                lock (PdfiumNative.SyncRoot)
+                {
+                    if (_disposed) break;
+                    IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, i);
+                    if (page == IntPtr.Zero) continue;
+                    IntPtr textPage = IntPtr.Zero;
+                    IntPtr find = IntPtr.Zero;
+                    try
+                    {
+                        textPage = PdfiumNative.FPDFText_LoadPage(page);
+                        if (textPage == IntPtr.Zero) continue;
+
+                        find = PdfiumNative.FPDFText_FindStart(textPage, query, flags, 0);
+                        if (find == IntPtr.Zero) continue;
+
+                        int totalChars = -1;
+                        while (PdfiumNative.FPDFText_FindNext(find))
+                        {
+                            int idx = PdfiumNative.FPDFText_GetSchResultIndex(find);
+                            int len = PdfiumNative.FPDFText_GetSchCount(find);
+                            int rectCount = PdfiumNative.FPDFText_CountRects(textPage, idx, len);
+
+                            var rects = new List<PdfRect>(Math.Max(1, rectCount));
+                            for (int r = 0; r < rectCount; r++)
+                            {
+                                if (PdfiumNative.FPDFText_GetRect(textPage, r, out double l, out double t, out double ri, out double b))
+                                    rects.Add(new PdfRect(l, t, ri, b));
+                            }
+
+                            if (rects.Count > 0)
+                            {
+                                if (totalChars < 0) totalChars = PdfiumNative.FPDFText_CountChars(textPage);
+                                string snippet = ExtractSnippetFromTextPageLocked(textPage, totalChars, idx, len);
+                                results.Add(new SearchMatch(i, query, rects, snippet, FileName, FilePath));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (find != IntPtr.Zero) PdfiumNative.FPDFText_FindClose(find);
+                        if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
+                        PdfiumNative.FPDF_ClosePage(page);
+                    }
+                }
+            }
+            return results;
+        }
+
+        // Power Search path: Whole-Word and/or Regex search with exact PDF character quad mapping
+        string pattern = useRegex ? query : System.Text.RegularExpressions.Regex.Escape(query);
+        if (wholeWord)
+            pattern = $@"(?<!\w)(?:{pattern})(?!\w)";
+
+        var rxOpts = System.Text.RegularExpressions.RegexOptions.CultureInvariant;
+        if (!matchCase) rxOpts |= System.Text.RegularExpressions.RegexOptions.IgnoreCase;
+        var rx = new System.Text.RegularExpressions.Regex(pattern, rxOpts, TimeSpan.FromMilliseconds(1500));
 
         for (int i = 0; i < PageCount; i++)
         {
             ct.ThrowIfCancellationRequested();
-            lock (PdfiumNative.SyncRoot)
+            PageTextLayout layout = GetTextLayout(i);
+            if (layout.CharCount == 0) continue;
+
+            var sb = new StringBuilder(layout.CharCount);
+            var charIdxMap = new List<int>(layout.CharCount);
+            for (int c = 0; c < layout.CharCount; c++)
             {
-                if (_disposed) break;
-                IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, i);
-                if (page == IntPtr.Zero) continue;
-                IntPtr textPage = IntPtr.Zero;
-                IntPtr find = IntPtr.Zero;
-                try
+                uint u = layout.Chars[c].Unicode;
+                if (u == 0) continue;
+                char ch = u <= char.MaxValue ? (char)u : ' ';
+                if (ch is '\r' or '\n' or '\t') ch = ' ';
+                sb.Append(ch);
+                charIdxMap.Add(c);
+            }
+            string pageText = sb.ToString();
+            if (string.IsNullOrWhiteSpace(pageText)) continue;
+
+            try
+            {
+                foreach (System.Text.RegularExpressions.Match m in rx.Matches(pageText))
                 {
-                    textPage = PdfiumNative.FPDFText_LoadPage(page);
-                    if (textPage == IntPtr.Zero) continue;
+                    ct.ThrowIfCancellationRequested();
+                    if (m.Length == 0) continue;
+                    int startLayoutIdx = charIdxMap[m.Index];
+                    int endLayoutIdx = charIdxMap[Math.Min(charIdxMap.Count - 1, m.Index + m.Length - 1)];
+                    List<PdfRect> rects = layout.BuildMergedSelectionRects(startLayoutIdx, endLayoutIdx);
+                    if (rects.Count == 0) continue;
 
-                    find = PdfiumNative.FPDFText_FindStart(textPage, query, flags, 0);
-                    if (find == IntPtr.Zero) continue;
-
-                    while (PdfiumNative.FPDFText_FindNext(find))
-                    {
-                        int idx = PdfiumNative.FPDFText_GetSchResultIndex(find);
-                        int len = PdfiumNative.FPDFText_GetSchCount(find);
-                        int rectCount = PdfiumNative.FPDFText_CountRects(textPage, idx, len);
-
-                        var rects = new List<PdfRect>(Math.Max(1, rectCount));
-                        for (int r = 0; r < rectCount; r++)
-                        {
-                            if (PdfiumNative.FPDFText_GetRect(textPage, r, out double l, out double t, out double ri, out double b))
-                                rects.Add(new PdfRect(l, t, ri, b));
-                        }
-
-                        if (rects.Count > 0)
-                            results.Add(new SearchMatch(i, query, rects));
-                    }
+                    string snippet = BuildCleanSnippet(pageText, m.Index, m.Length);
+                    results.Add(new SearchMatch(i, m.Value, rects, snippet, FileName, FilePath));
+                    if (results.Count >= 2000) return results;
                 }
-                finally
-                {
-                    if (find != IntPtr.Zero) PdfiumNative.FPDFText_FindClose(find);
-                    if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
-                    PdfiumNative.FPDF_ClosePage(page);
-                }
+            }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+            {
+                AppLogger.Warn("Search", $"Regex search timed out on page {i + 1}");
             }
         }
         return results;
+    }
+
+    private static string ExtractSnippetFromTextPageLocked(IntPtr textPage, int totalChars, int matchIndex, int matchLen)
+    {
+        if (totalChars <= 0) return string.Empty;
+        int start = Math.Max(0, matchIndex - 32);
+        int end = Math.Min(totalChars, matchIndex + Math.Max(1, matchLen) + 40);
+        int count = end - start;
+        if (count <= 0) return string.Empty;
+
+        var buf = new ushort[count + 1];
+        int written = PdfiumNative.FPDFText_GetText(textPage, start, count, buf);
+        if (written <= 1) return string.Empty;
+        var chars = new char[written - 1];
+        for (int k = 0; k < chars.Length; k++) chars[k] = (char)buf[k];
+        string raw = new string(chars);
+        string compact = CollapseSnippetWhitespace(raw);
+        if (start > 0) compact = "…" + compact;
+        if (end < totalChars) compact += "…";
+        return compact;
+    }
+
+    private static string BuildCleanSnippet(string pageText, int index, int length)
+    {
+        int start = Math.Max(0, index - 32);
+        int end = Math.Min(pageText.Length, index + length + 40);
+        string compact = CollapseSnippetWhitespace(pageText[start..end]);
+        if (start > 0) compact = "…" + compact;
+        if (end < pageText.Length) compact += "…";
+        return compact;
+    }
+
+    private static string CollapseSnippetWhitespace(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        bool prevWs = false;
+        foreach (char c in text)
+        {
+            if (char.IsWhiteSpace(c))
+            {
+                if (!prevWs && sb.Length > 0) { sb.Append(' '); prevWs = true; }
+            }
+            else
+            {
+                sb.Append(c);
+                prevWs = false;
+            }
+        }
+        return sb.ToString().Trim();
     }
 
     public List<BookmarkItem> GetBookmarks()

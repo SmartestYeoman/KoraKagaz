@@ -10,18 +10,18 @@ Fast, offline-first, and built for the complete PDF workflow — zero cloud uplo
 [![Latest Release](https://img.shields.io/github/v/release/SmartestYeoman/KoraKagaz?include_prereleases&style=for-the-badge&color=DC2638&labelColor=1A181B)](https://github.com/SmartestYeoman/KoraKagaz/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=for-the-badge&labelColor=1A181B)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11-x64-0078D6?style=for-the-badge&labelColor=1A181B)](#system-requirements)
-[![.NET 10](https://img.shields.io/badge/.NET%2010-WPF%20%2B%20PDFium-512BD4?style=for-the-badge&labelColor=1A181B)](#building-from-source)
+[![.NET 10](https://img.shields.io/badge/.NET%2010-WPF%20%2B%20PDFium%20%2B%20QPDF-512BD4?style=for-the-badge&labelColor=1A181B)](#building-from-source)
 
 <br />
 
-**[Download Latest Installer (.exe)](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)** &nbsp;·&nbsp; **[All Releases](https://github.com/SmartestYeoman/KoraKagaz/releases)** &nbsp;·&nbsp; **[What's New in v2.1.0](#whats-new-in-v210)** &nbsp;·&nbsp; **[Screenshots](#screenshots)** &nbsp;·&nbsp; **[Capabilities](#capabilities)** &nbsp;·&nbsp; **[Privacy](#privacy--network-transparency)** &nbsp;·&nbsp; **[Build from Source](#building-from-source)**
+**[Download Latest Installer (.exe)](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)** &nbsp;·&nbsp; **[All Releases](https://github.com/SmartestYeoman/KoraKagaz/releases)** &nbsp;·&nbsp; **[What's New in v2.2.0](#whats-new-in-v220)** &nbsp;·&nbsp; **[Screenshots](#screenshots)** &nbsp;·&nbsp; **[Capabilities](#capabilities)** &nbsp;·&nbsp; **[Privacy](#privacy--network-transparency)** &nbsp;·&nbsp; **[Build from Source](#building-from-source)**
 
 <br />
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.png" />
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png" />
-  <img src="docs/screenshots/hero-dark.png" alt="KoraKagaz v2.1.0 PDF Studio Workspace" width="100%" />
+  <img src="docs/screenshots/hero-dark.png" alt="KoraKagaz v2.2.0 PDF Studio Workspace" width="100%" />
 </picture>
 
 </div>
@@ -30,25 +30,27 @@ Fast, offline-first, and built for the complete PDF workflow — zero cloud uplo
 
 ## Why KoraKagaz?
 
-Most desktop PDF suites are locked behind recurring subscriptions, weighed down by mandatory cloud upsells, or force you to upload confidential client files to third-party servers. KoraKagaz is engineered natively for Windows on **.NET 10 (WPF)** and **PDFium** so everything runs locally at native speed — from quick reading to heavy audit, tax, legal, and document production workflows.
+Most desktop PDF suites are locked behind recurring subscriptions, weighed down by mandatory cloud upsells, or force you to upload confidential client files to third-party servers. KoraKagaz is engineered natively for Windows on **.NET 10 (WPF)**, **PDFium**, and **QPDF** so everything runs locally at native speed — from quick reading to heavy audit, tax, legal, and document production workflows.
 
 | | |
 | :--- | :--- |
-| **Local-First by Design** | Every document stays on your machine. No accounts, no cloud uploads, no bundled AI models, no telemetry. |
-| **Native Windows Performance** | Hardware-accelerated WPF chrome, zero-copy streaming PDFium core (`>50 MB` files), and per-monitor DPI crispness. |
+| **Local-First by Design** | Every document stays on your machine. No accounts, no cloud uploads, no bundled AI models, no telemetry. Supports both per-user install and zero-trace Portable Mode (`portable.flag`). |
+| **Hardware-Aware Native Performance** | Auto-tunes zero-copy streaming thresholds (`6 MB` / `14 MB` / `32 MB`), page cache budgets, and render caps to your host RAM & CPU cores, paired with precision touchpad scrolling and per-monitor DPI crispness. |
 | **One Unified Studio** | 34 consolidated studios (and 50+ direct `Ctrl+K` actions) covering reading, editing, forms, organization, comparison, reconciliation, pro printing, DSC signing, permanent redaction, bilingual OCR, bidirectional conversion, PDF/A archival, and batch automation. |
 | **Opt-In Privacy-First AI & MCP** | 100% dormant until configured. Includes a **Dual-View Privacy Firewall**, token-efficient Compact Markdown extraction, and a local loopback JSON-RPC 2.0 MCP server. |
 | **Permissively Open Source** | MIT-licensed codebase built strictly on MIT / Apache-2.0 / BSD libraries (`PDFsharp-WPF` pinned to `6.2.4`, the last MIT release). |
 
 ---
 
-## What's New in v2.1.0
+## What's New in v2.2.0
 
-- **Extreme Color-Agnostic OCR, Broken-Font Rescue & Text Sanitizer (`TextQualitySanitizer`):** Chromatic ink/paper rescue, inverted-banner OCR, glued-token splitting, multilingual Unicode digit normalization, Hindi-to-English label translation, background outward-priority OCR pre-indexing, and system-wide broken `/ToUnicode` CMap / garbled-font auto-OCR fallback across Redaction, Bulk Redaction, OCR, Converters, Reconciliation, and AI/MCP.
-- **Bidirectional Converters & ISO 19005 PDF/A Archival:** Native offline **PDF ↔ PowerPoint (`.pptx`)**, **PDF ↔ HTML5 (`.html`)**, **PDF ↔ Markdown (`.md`)**, **PDF ↔ Word (`.docx`) / Excel (`.xlsx`)**, and **PDF/A-1b / PDF/A-2b** archival conversion & compliance verification (sRGB v2.1 ICC OutputIntent + uncompressed XMP `pdfaid`) — including **Batch Convert to PDF/A-2b** and post-export quick-open prompts.
-- **Universal Document Reconciliation Studio:** Cross-match any pair of **PDF**, **Excel (`.xlsx`)**, or **CSV/TSV** ledgers offline with configurable amount tolerance, date drift, fuzzy text matching, Jump-to-PDF-Page, and live-formula 3-sheet Excel variance reports.
-- **Opt-In AI Sidebar, Token-Efficient Markdown & Local MCP Server:** Zero network traffic until explicitly enabled (API keys encrypted locally with Windows DPAPI). Converts permitted pages into token-saving Compact Markdown (deduplicating repeated running headers/footers with explicit budget notices), protects client PII through the **Dual-View Privacy Firewall**, and exposes a local `127.0.0.1` HTTP / `--mcp-server` stdio JSON-RPC 2.0 MCP server with **`get_document_outline`**, `read_pages`, `search_document`, `extract_tables`, `reconcile_documents`, and `stage_redaction_terms`.
-- **Effortless Workspace, Consolidated Sidebar & Drag-to-Split Symmetry:** Universal multi-format drag-and-drop (PDF, Office, Web, Images, ZIP), symmetrical Left/Right drag-to-split for tabs and external files, independent `[L]`/`[R]` Split View tab progress tracks, `+ Blank` vector page insertion in Organize Grid, streamlined 34-studio All-Tools sidebar with 5 unified hubs and customizable right-click Pinned Tools, non-stacking contextual banners, and an ETag-cached GitHub Releases updater with SHA-256 verification.
+- **Hybrid QPDF v11.9.1 + PDFium Compression Engine:** Native in-memory **QPDF** lossless structural compaction (Object Streams, XRef Streams, Flate recompression, orphaned-object GC) combined with PDFium placed-DPI in-place image optimization — preserving vector text, bookmarks, forms, links, and encryption intact while guarding digitally signed PDFs against accidental signature invalidation.
+- **Hardware-Aware Zero-Copy Streaming & Precision UX:** Automatically scales disk-streaming thresholds (`6 MB` on low-RAM devices, `14 MB` mid-range, `32 MB` high-end), bitmap cache budgets, and multi-open concurrency to your machine, paired with refined high-precision touchpad/wheel scrolling, official Win32 single-instance focus handoff (zero taskbar blinking or focus traps), and global Open/Save folder memory.
+- **Power Search (`Ctrl+Shift+F`), Reading Continuity & Quick-Sum Snip (`Ctrl+Alt+S`):** Collapsible search results sidebar with Whole-Word, Regex, context snippets, and **"Search Across All Open Tabs"**; per-document last page/zoom/layout memory on reopen; drag-select **Quick-Sum Instant Tally Snip** (Count, Sum, Average, Min, Max across digital & scanned PDFs with 1-click copy); and descriptive Undo/Redo action labels.
+- **Pro Table Snip (Word + Excel), Direct Click-to-Sign DSC & Annexure Compiler v2:** Upgraded `Ctrl+Alt+T` table engine with header-anchored columns, wrapped-cell merging, live preview, and dual `CF_HTML` + TSV clipboard (**Copy Table to Word** & **Copy Table to Excel**); direct on-page clickable empty DSC boxes on MCA/statutory forms; flexible Annexure Compiler output modes (Separate Cleaned Files, Consolidated Pack, Portal-Cap ZIP) with interactive side-by-side Duplicate Review; and a modern card-based dialog design system (`DialogChrome` v2).
+- **Zero-Trace Portable Mode, WinGet Manifest & Pre-Overwrite `.bak` Safety:** Ship or run from any folder/USB via `publish_portable.bat` (`portable.flag` stores all settings, logs, stamps, and recovery snapshots cleanly inside `.\Data\`), optional pre-overwrite `.bak` backup on in-place saves, and WinGet 1.6 manifest templates under `packaging/winget/`.
+
+*(Builds on **v2.1.0**'s Extreme color-agnostic bilingual OCR & broken-font rescue, bidirectional Office/HTML/Markdown/PDF-A archival converters, Universal Document Reconciliation Studio, and Opt-In Privacy-Firewall AI & local MCP server.)*
 
 ---
 
@@ -69,6 +71,10 @@ Most desktop PDF suites are locked behind recurring subscriptions, weighed down 
 | Opt-In AI Assistant & Privacy Firewall Sidebar | Interactive AcroForms & Form Designer |
 | :---: | :---: |
 | <img src="docs/screenshots/ai-sidebar.png" alt="Opt-In AI Assistant and Privacy Firewall Sidebar" width="100%" /> | <img src="docs/screenshots/forms-studio.png" alt="Interactive AcroForm Viewer" width="100%" /> |
+
+| Pro Table Snip Preview (Copy to Word & Excel) | Annexure Compiler — Interactive Duplicate Review |
+| :---: | :---: |
+| <img src="docs/screenshots/table-snip.png" alt="Pro Table Snip Preview for Word and Excel" width="100%" /> | <img src="docs/screenshots/duplicate-review.png" alt="Annexure Compiler Side-by-Side Duplicate Review" width="100%" /> |
 
 ---
 
@@ -133,8 +139,8 @@ Unsaved crash-recovery snapshots are encrypted locally via Windows DPAPI and pur
 - **Runtime:** Self-contained installer — no separate .NET runtime required. *(Offline Hindi OCR uses the Microsoft Visual C++ x64 Redistributable, which KoraKagaz detects and can update via WinGet if needed.)*
 
 ### Installing
-1. Download `KoraKagaz_Setup_2.1.0_x64.exe` from the **[Releases](https://github.com/SmartestYeoman/KoraKagaz/releases)** page.
-2. Run the installer (per-user install, no Administrator rights required by default).
+1. **Standard Installer:** Download `KoraKagaz_Setup_2.2.0_x64.exe` from the **[Releases](https://github.com/SmartestYeoman/KoraKagaz/releases)** page and run it (per-user install, no Administrator rights required).
+2. **Zero-Install Portable ZIP:** Download `KoraKagaz_v2.2.0_Portable_win-x64.zip`, extract anywhere, and run `KoraKagaz.exe` directly. Because `portable.flag` sits beside the executable, all settings, recent files, stamps, and logs stay inside `.\Data\` with zero trace on the host PC.
 3. **Note on Windows SmartScreen:** Release binaries are currently signed with a self-signed Authenticode certificate rather than a commercial EV certificate, so Windows Defender SmartScreen may show an *"Unknown publisher"* prompt on first run. Click **More info → Run anyway**, or build directly from source below.
 
 ---
@@ -170,7 +176,10 @@ run.bat
 :: Publish standalone win-x64 release (dist\KoraKagaz_win-x64\)
 publish_release.bat
 
-:: Build Windows installer (dist\installer\KoraKagaz_Setup_2.1.0_x64.exe)
+:: Build zero-install Portable ZIP (dist\KoraKagaz_v2.2.0_Portable_win-x64.zip)
+publish_portable.bat
+
+:: Build Windows installer (dist\installer\KoraKagaz_Setup_2.2.0_x64.exe)
 build_installer.bat
 ```
 
@@ -185,10 +194,12 @@ build_installer.bat
 | `F2` / `Ctrl + B` | Toggle All Tools sidebar / Pages & Bookmarks sidebar |
 | `Ctrl + Shift + A` | Toggle Opt-In AI Assistant & Privacy Firewall sidebar |
 | `Ctrl + F` / `F3` | Find in document / Next match |
+| `Ctrl + Shift + F` | Power Search panel (Whole-Word, Regex, Snippets & All Open Tabs) |
 | `Ctrl + P` | Pro Print Studio |
 | `Ctrl + Shift + E` | In-place PDF Text Editor |
 | `Ctrl + Shift + O` | Organize Pages Grid |
-| `Ctrl + Alt + T` | Copy Table to Excel (Drag-Select Snip) |
+| `Ctrl + Alt + T` | Copy Table to Word / Excel (Drag-Select Snip) |
+| `Ctrl + Alt + S` | Quick-Sum Instant Tally Snip (Count, Sum, Avg, Min, Max) |
 | `Ctrl + Shift + N` / `Ctrl + Shift + T` | New KoraKagaz Window / Reopen last closed tab |
 | `Esc` | Cancel active tool, search, selection, sidebar, or dialog |
 | `F1` | Full Keyboard Shortcuts reference |
@@ -201,6 +212,7 @@ build_installer.bat
 | :--- | :--- | :--- |
 | [.NET / WPF](https://github.com/dotnet/wpf) | 10.0 | MIT |
 | [PDFium (`bblanchon.PDFium.Win32`)](https://github.com/bblanchon/pdfium-binaries) | 161.0.8206 | Apache-2.0 / BSD |
+| [QPDF (`QPdf.RuntimeLibraries`)](https://github.com/qpdf/qpdf) | 11.9.1 | Apache-2.0 |
 | [WPF-UI](https://github.com/lepoco/wpfui) | 4.3.0 | MIT |
 | [PDFsharp-WPF](https://github.com/empira/PDFsharp) | 6.2.4 *(pinned to last MIT release)* | MIT |
 | [Open XML SDK (`DocumentFormat.OpenXml`)](https://github.com/dotnet/Open-XML-SDK) | 3.5.1 | MIT |

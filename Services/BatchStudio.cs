@@ -102,7 +102,7 @@ public static class BatchProcessorService
                 byte[] updated = options.Operation switch
                 {
                     BatchOperationKind.CompressLossless => await Task.Run(() => PdfOperations.CompressLossless(raw, null).Bytes, ct).ConfigureAwait(false),
-                    BatchOperationKind.CompressBalanced150 => await Task.Run(() => PdfOperations.CompressSmart(raw, null, 150, 78, ct).Bytes, ct).ConfigureAwait(false),
+                    BatchOperationKind.CompressBalanced150 => await Task.Run(() => PdfOperations.CompressSmart(raw, null, 150, 72, ct).Bytes, ct).ConfigureAwait(false),
                     BatchOperationKind.AddWatermark => await Task.Run(() => PdfOperations.AddWatermark(raw, null, new WatermarkOptions(string.IsNullOrWhiteSpace(options.WatermarkText) ? "CONFIDENTIAL" : options.WatermarkText, [])), ct).ConfigureAwait(false),
                     BatchOperationKind.AddBatesFooter => await Task.Run(() =>
                     {
@@ -250,18 +250,25 @@ public sealed class BatchStudioDialog : FluentWindow
 
     public BatchStudioDialog()
     {
-        Grid body = DialogChrome.CreateShell(this, "Batch Processing Studio — Multi-File PDF Queue", 720, 560, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid body = DialogChrome.CreateShell(this, "Batch Processing Studio — Multi-File PDF Queue", 740, 580, resizable: true);
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        _fileList = new ListBox { Margin = new Thickness(0, 0, 0, 10) };
+        // Card 1: Queued PDF Files
+        var queueGrid = new Grid();
+        queueGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        queueGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        _fileList = new ListBox
+        {
+            MinHeight = 120,
+            Tag = "Add PDF files or a folder above to queue them for batch processing",
+            ItemTemplate = BuildBatchFileTemplate()
+        };
         _fileList.KeyDown += (_, e) => { if (!_isRunning && e.Key == System.Windows.Input.Key.Delete && _fileList.SelectedIndex >= 0 && _fileList.SelectedIndex < _files.Count) { e.Handled = true; _files.RemoveAt(_fileList.SelectedIndex); RefreshList(); } };
 
-        var topBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-        topBar.Children.Add(DialogChrome.CreateBetaBadge(compact: false, margin: new Thickness(0, 0, 8, 4)));
+        var topBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         _addFilesBtn = new Button { Content = "+ Add PDFs...", Padding = new Thickness(12, 5, 12, 5), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 6, 4) };
         _addFilesBtn.Click += (_, _) => AddFiles();
         _addFolderBtn = new Button { Content = "+ Add Folder...", Padding = new Thickness(11, 5, 11, 5), Margin = new Thickness(0, 0, 6, 4) };
@@ -280,22 +287,19 @@ public sealed class BatchStudioDialog : FluentWindow
         topBar.Children.Add(_removeBtn);
         topBar.Children.Add(_clearBtn);
         Grid.SetRow(topBar, 0);
-        body.Children.Add(topBar);
+        queueGrid.Children.Add(topBar);
         Grid.SetRow(_fileList, 1);
-        body.Children.Add(_fileList);
+        queueGrid.Children.Add(_fileList);
 
-        var cfgCard = new Border
-        {
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 10, 12, 10),
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        cfgCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        cfgCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        Border queueCard = DialogChrome.SectionCard(
+            "1. PDF File Queue",
+            "Add multiple PDFs or a folder to run one operation across all files",
+            queueGrid);
+        Grid.SetRow(queueCard, 0);
+        body.Children.Add(queueCard);
 
+        // Card 2: Operation & Progress
         var cfgStack = new StackPanel();
-        cfgStack.Children.Add(DialogChrome.SectionLabel("Batch Operation:"));
         _opCombo = new ComboBox { FontSize = 12.2, Margin = new Thickness(0, 0, 0, 8) };
         _opCombo.Items.Add("Compress PDFs (Lossless 100% Vector)");
         _opCombo.Items.Add("Compress PDFs (Balanced 150 DPI Portal-Ready)");
@@ -309,14 +313,14 @@ public sealed class BatchStudioDialog : FluentWindow
         _opCombo.SelectedIndex = 0;
         cfgStack.Children.Add(_opCombo);
 
-        _paramWrap = new StackPanel { Visibility = Visibility.Collapsed };
+        _paramWrap = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 8) };
         _paramLbl = new TextBlock { Text = "Watermark Text:", FontSize = 11.5, Opacity = 0.80, Margin = new Thickness(0, 0, 0, 3) };
         _paramBox = new TextBox { Text = "CONFIDENTIAL", FontSize = 12 };
         _paramWrap.Children.Add(_paramLbl);
         _paramWrap.Children.Add(_paramBox);
         cfgStack.Children.Add(_paramWrap);
 
-        _profileWrap = new StackPanel { Visibility = Visibility.Collapsed };
+        _profileWrap = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 8) };
         _profileWrap.Children.Add(new TextBlock { Text = "Redaction Profile:", FontSize = 11.5, Opacity = 0.80, Margin = new Thickness(0, 0, 0, 3) });
         _profileCombo = new ComboBox { FontSize = 12, ItemsSource = RedactionProfileStore.LoadAll() };
         if (_profileCombo.Items.Count > 0) _profileCombo.SelectedIndex = 0;
@@ -324,34 +328,27 @@ public sealed class BatchStudioDialog : FluentWindow
         cfgStack.Children.Add(_profileWrap);
 
         _opCombo.SelectionChanged += (_, _) => SyncOpFields();
-        cfgCard.Child = cfgStack;
-        Grid.SetRow(cfgCard, 2);
+
+        _progressBar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(0, 2, 0, 5) };
+        _statusText = new TextBlock { Text = "Queue PDF files or a folder, choose an operation, then click 'Choose Output Folder & Run...'", FontSize = 11.5, TextTrimming = TextTrimming.CharacterEllipsis };
+        _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        cfgStack.Children.Add(_progressBar);
+        cfgStack.Children.Add(_statusText);
+
+        Border cfgCard = DialogChrome.SectionCard("2. Batch Operation & Progress", null, cfgStack, margin: new Thickness(0, 0, 0, 2));
+        Grid.SetRow(cfgCard, 1);
         body.Children.Add(cfgCard);
 
-        var progStack = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
-        _progressBar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(0, 0, 0, 4) };
-        _statusText = new TextBlock { Text = "Queue PDF files or a folder, choose an operation, then click 'Choose Output Folder & Run...'", FontSize = 11.5, Opacity = 0.78, TextTrimming = TextTrimming.CharacterEllipsis };
-        progStack.Children.Add(_progressBar);
-        progStack.Children.Add(_statusText);
-        Grid.SetRow(progStack, 3);
-        body.Children.Add(progStack);
-
-        var footer = new DockPanel { LastChildFill = false };
+        // Sticky Action Bar
         _cancelRunBtn = new Button { Content = "Stop Batch", Padding = new Thickness(12, 6, 12, 6), IsEnabled = false };
         _cancelRunBtn.Click += (_, _) => _cts?.Cancel();
-        DockPanel.SetDock(_cancelRunBtn, Dock.Left);
-
-        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        rightBtns.Children.Add(new Button { Content = "Close", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) });
+        var closeBtn = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
         _runBtn = new Button { Content = "Choose Output Folder & Run...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
         _runBtn.Click += async (_, _) => await RunBatchUiAsync();
-        rightBtns.Children.Add(_runBtn);
-        DockPanel.SetDock(rightBtns, Dock.Right);
 
-        footer.Children.Add(_cancelRunBtn);
-        footer.Children.Add(rightBtns);
-        Grid.SetRow(footer, 4);
-        body.Children.Add(footer);
+        Border actionBar = DialogChrome.CreateActionBar([_cancelRunBtn], [closeBtn, _runBtn]);
+        Grid.SetRow(actionBar, 2);
+        body.Children.Add(actionBar);
         Closed += (_, _) => { _isClosed = true; try { _cts?.Cancel(); } catch (ObjectDisposedException) { } };
     }
 
@@ -367,7 +364,9 @@ public sealed class BatchStudioDialog : FluentWindow
     private void AddFiles()
     {
         var ofd = new OpenFileDialog { Multiselect = true, Filter = "PDF Documents (*.pdf)|*.pdf" };
+        DialogPathMemory.ApplyOpenDirectory(ofd);
         if (ofd.ShowDialog(this) != true) return;
+        if (ofd.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(ofd.FileNames[0]);
         foreach (string f in ofd.FileNames)
             if (!_files.Contains(f, StringComparer.OrdinalIgnoreCase)) _files.Add(f);
         RefreshList();
@@ -376,18 +375,80 @@ public sealed class BatchStudioDialog : FluentWindow
     private void AddFolder()
     {
         var fbd = new OpenFolderDialog { Title = "Select Folder Containing PDFs" };
+        DialogPathMemory.ApplyOutputFolder(fbd);
         if (fbd.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberOpenPath(fbd.FolderName);
         var enumOpts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
         foreach (string f in Directory.EnumerateFiles(fbd.FolderName, "*.pdf", enumOpts))
             if (!_files.Contains(f, StringComparer.OrdinalIgnoreCase)) _files.Add(f);
         RefreshList();
     }
 
+    private sealed record BatchFileRow(string FileName, string FolderPath, string SizeBadge);
+
+    private static DataTemplate BuildBatchFileTemplate()
+    {
+        var grid = new FrameworkElementFactory(typeof(Grid));
+        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c0.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        grid.AppendChild(c0);
+        grid.AppendChild(c1);
+
+        var st = new FrameworkElementFactory(typeof(StackPanel));
+        st.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        st.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 10, 0));
+        st.SetValue(Grid.ColumnProperty, 0);
+
+        var fn = new FrameworkElementFactory(typeof(TextBlock));
+        fn.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BatchFileRow.FileName)));
+        fn.SetValue(TextBlock.FontSizeProperty, 12.1);
+        fn.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        fn.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        st.AppendChild(fn);
+
+        var fp = new FrameworkElementFactory(typeof(TextBlock));
+        fp.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BatchFileRow.FolderPath)));
+        fp.SetValue(TextBlock.FontSizeProperty, 10.6);
+        fp.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        fp.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        st.AppendChild(fp);
+        grid.AppendChild(st);
+
+        var pill = new FrameworkElementFactory(typeof(Border));
+        pill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        pill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        pill.SetValue(Border.PaddingProperty, new Thickness(6, 2, 6, 2));
+        pill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        pill.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
+        pill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        pill.SetValue(Grid.ColumnProperty, 1);
+
+        var sz = new FrameworkElementFactory(typeof(TextBlock));
+        sz.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BatchFileRow.SizeBadge)));
+        sz.SetValue(TextBlock.FontSizeProperty, 10.5);
+        sz.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
+        pill.AppendChild(sz);
+        grid.AppendChild(pill);
+
+        return new DataTemplate { VisualTree = grid };
+    }
+
     private void RefreshList()
     {
         _fileList.Items.Clear();
         foreach (string f in _files)
-            _fileList.Items.Add($"{Path.GetFileName(f)}   —   {Path.GetDirectoryName(f)}");
+        {
+            string sz = "PDF";
+            try
+            {
+                long len = new FileInfo(f).Length;
+                sz = len >= 1024 * 1024 ? $"{len / (1024.0 * 1024.0):0.0} MB" : $"{Math.Max(1, len / 1024)} KB";
+            }
+            catch { }
+            _fileList.Items.Add(new BatchFileRow(Path.GetFileName(f), Path.GetDirectoryName(f) ?? "", sz));
+        }
         _runBtn.IsEnabled = _files.Count > 0;
         _statusText.Text = _files.Count == 0 ? "Queue PDFs or a folder to begin." : $"{_files.Count} PDF(s) queued.";
     }
@@ -396,7 +457,9 @@ public sealed class BatchStudioDialog : FluentWindow
     {
         if (_isRunning || _files.Count == 0) return;
         var fbd = new OpenFolderDialog { Title = "Choose Output Folder for Processed PDFs" };
+        DialogPathMemory.ApplyOutputFolder(fbd);
         if (fbd.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberOutputFolder(fbd.FolderName);
 
         var op = (BatchOperationKind)Math.Clamp(_opCombo.SelectedIndex, 0, 8);
         string prevBatchLang = PdfOcrService.DefaultLanguageTag;

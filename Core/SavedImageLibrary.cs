@@ -23,10 +23,7 @@ public sealed record SavedImageEntry(
 
 public static class SavedImageLibrary
 {
-    public static string DefaultDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KoraKagaz",
-        "saved_images");
+    public static string DefaultDirectory => AppDataPaths.GetPath("saved_images");
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static string IndexPath(string dir) => Path.Combine(dir, "index.json");

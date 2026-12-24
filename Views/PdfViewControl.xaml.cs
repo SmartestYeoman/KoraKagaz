@@ -14,7 +14,7 @@ public enum PdfFitMode { None, FitWidth, FitPage }
 
 public enum PdfPageLayoutMode { Continuous, TwoPageSpread }
 
-public enum PdfToolMode { Select, Hand, AddNote, AddStamp, Redact, CopyTable, DrawInk, DrawRect, DrawLine, DrawArrow, AddTypewriter, PlaceSignature, PlaceImage, EditText }
+public enum PdfToolMode { Select, Hand, AddNote, AddStamp, Redact, CopyTable, QuickSum, DrawInk, DrawRect, DrawLine, DrawArrow, AddTypewriter, PlaceSignature, PlaceImage, EditText }
 
 public sealed record PdfViewState(
     double Zoom,
@@ -112,9 +112,21 @@ public partial class PdfViewControl : UserControl
 
     // Search state
     private List<SearchMatch> _matches = [];
+    private List<SearchMatch> _allTabMatches = [];
     private int _activeMatchIndex = -1;
     private string _lastSearchQuery = string.Empty;
     private bool _lastSearchMatchCase;
+    private bool _lastSearchWholeWord;
+    private bool _lastSearchRegex;
+    private bool _lastSearchAllTabs;
+    private bool _suppressSearchListSelection;
+    private QuickSumResult? _lastQuickSum;
+
+    /// <summary>Optional provider returning all open tabs in the host window for D9 Cross-Tab Power Search.</summary>
+    public Func<IReadOnlyList<(string FilePath, string FileName, PdfEngine Engine)>>? OpenTabsSearchProvider { get; set; }
+
+    /// <summary>Raised when the user clicks a search result belonging to a different open tab.</summary>
+    public event Action<string, SearchMatch>? CrossTabSearchMatchRequested;
 
     // Smooth cross-page character-stream selection (+ Alt+drag box selection)
     private bool _isDraggingSelection;
@@ -140,9 +152,12 @@ public partial class PdfViewControl : UserControl
     private List<StickyNoteInfo> _stickyNotes = [];
     private List<PdfFormFieldInfo> _formFields = [];
     private List<SignatureVerificationResult> _verifiedSignatures = [];
+    private List<UnsignedSigFieldInfo> _unsignedSigFields = [];
     private readonly DispatcherTimer _dscHoverTimer;
     private string? _hoveredSigKey;
     private SignatureVerificationResult? _pendingHoverSig;
+    private string? _hoveredUnsignedSigKey;
+    private UnsignedSigFieldInfo? _pendingHoverUnsignedSig;
     private PageSlot? _pendingHoverSlot;
     private XfaFormInfo? _xfaForm;
     private bool _highlightFormFields = true;
@@ -224,6 +239,7 @@ public partial class PdfViewControl : UserControl
     public event Action<SignatureOptions>? SignaturePlacementConfirmed;
     public event Action<SignatureOptions>? EditSignatureOptionsRequested;
     public event Action<int>? SignatureClicked;
+    public event Action<UnsignedSigFieldInfo>? UnsignedSignatureClicked;
     public event Action? ManageBookmarksRequested;
     public event Action? ImageInsertRequested;
     public event Action? ScannedOcrRequested;
@@ -340,6 +356,8 @@ public partial class PdfViewControl : UserControl
             _dscHoverTimer.Stop();
             if (_pendingHoverSig is not null && _pendingHoverSlot is not null)
                 ShowDscHoverTipAnchored(_pendingHoverSig, _pendingHoverSlot);
+            else if (_pendingHoverUnsignedSig is not null && _pendingHoverSlot is not null)
+                ShowUnsignedDscHoverTipAnchored(_pendingHoverUnsignedSig, _pendingHoverSlot);
         };
 
         PagesPanel.ContextMenu = BuildPageContextMenu();
@@ -436,12 +454,17 @@ public partial class PdfViewControl : UserControl
             _stickyNotes.Clear();
             _formFields.Clear();
             _verifiedSignatures.Clear();
+            _unsignedSigFields.Clear();
             _xfaForm = null;
             UpdateFormBanner();
             UpdateXfaBanner();
             RebuildCommentsSidebar();
             SearchBar.Visibility = Visibility.Collapsed;
+            SearchResultsPanel.Visibility = Visibility.Collapsed;
             EditTextBanner.Visibility = Visibility.Collapsed;
+            CopyTableBanner.Visibility = Visibility.Collapsed;
+            QuickSumBanner.Visibility = Visibility.Collapsed;
+            QuickSumPill.Visibility = Visibility.Collapsed;
             BookmarkTree.ItemsSource = null;
             StateChanged?.Invoke();
             return;
@@ -450,22 +473,26 @@ public partial class PdfViewControl : UserControl
         _docCts = new CancellationTokenSource();
         BuildPageSlots();
         BuildThumbSlots();
-        LoadBookmarks();
+        BookmarkTree.ItemsSource = null;
+        NoBookmarksText.Visibility = Visibility.Visible;
         _annotations = [];
         _stickyNotes = [];
-        _formFields = _engine.HasInteractiveForm ? _engine.ReadFormFields() : [];
+        _formFields = [];
         _pageLinksCache.Clear();
         ClearHoveredLink();
         _verifiedSignatures = [];
+        _unsignedSigFields = [];
         HideDscHoverTip();
-        _xfaForm = _engine.HasXfaForm ? PdfXfaService.ParseXfa(_engine.RawBytes, _engine.OpenedPassword) : null;
+        _xfaForm = null;
         UpdateFormBanner();
         UpdateXfaBanner();
         RebuildCommentsSidebar();
+        _ = LoadDocumentMetadataAsync(_engine, _docCts.Token);
         _ = LoadStickyNotesAsync(_engine, _docCts.Token);
         if (_engine.SignatureCount > 0)
             _ = LoadSignatureOverlaysAsync(_engine, _docCts.Token);
-        if (_formFields.Count > 0) RedrawAllAnnotOverlays();
+        if (_engine.HasInteractiveForm || _engine.HasXfaForm || _engine.SignatureCount > 0)
+            _ = LoadUnsignedSignatureFieldsAsync(_engine, _docCts.Token);
         HighlightActiveThumb(_currentPage - 1, scrollSidebar: false);
 
         if (restoreState is not null)
@@ -488,10 +515,19 @@ public partial class PdfViewControl : UserControl
                 PagesPanel.UpdateLayout();
                 if (!skipRefitOnRestore && _fitMode != PdfFitMode.None)
                     ApplyActiveFitMode();
-                PageScroller.ScrollToVerticalOffset(restoreState.VerticalOffset);
-                PageScroller.ScrollToHorizontalOffset(restoreState.HorizontalOffset);
-                UpdateCurrentPageFromScroll();
-                ScrollThumbIntoView(_currentPage - 1);
+                if (restoreState.VerticalOffset < 0)
+                {
+                    // Reading Continuity restore: jump directly to saved page number cleanly
+                    ScrollToPage(Math.Clamp(restoreState.CurrentPage, 1, Math.Max(1, _slots.Count)));
+                    CenterViewportHorizontally();
+                }
+                else
+                {
+                    PageScroller.ScrollToVerticalOffset(restoreState.VerticalOffset);
+                    PageScroller.ScrollToHorizontalOffset(restoreState.HorizontalOffset);
+                    UpdateCurrentPageFromScroll();
+                    ScrollThumbIntoView(_currentPage - 1);
+                }
                 if (restoreState.SearchOpen && !string.IsNullOrWhiteSpace(restoreState.SearchQuery))
                     _ = RunSearchAsync(jumpToFirst: false);
             }
@@ -736,6 +772,9 @@ public partial class PdfViewControl : UserControl
             DocumentOcrIndexService.SchedulePreIndex(_engine, Math.Max(0, _currentPage - 1), forcePriority: true);
         UpdateRedactBanner();
         if (EditTextBanner is not null) EditTextBanner.Visibility = mode == PdfToolMode.EditText ? Visibility.Visible : Visibility.Collapsed;
+        if (CopyTableBanner is not null) CopyTableBanner.Visibility = mode == PdfToolMode.CopyTable ? Visibility.Visible : Visibility.Collapsed;
+        if (QuickSumBanner is not null) QuickSumBanner.Visibility = mode == PdfToolMode.QuickSum ? Visibility.Visible : Visibility.Collapsed;
+        if (mode != PdfToolMode.QuickSum && QuickSumPill is not null) QuickSumPill.Visibility = Visibility.Collapsed;
         if (IsDrawingTool(mode))
             SetMarkupBarVisible(true);
 
@@ -750,7 +789,8 @@ public partial class PdfViewControl : UserControl
                 {
                     PdfToolMode.AddNote => "Click anywhere on a page to place a Sticky Note (Esc to exit)",
                     PdfToolMode.Redact => "Click a redaction box to move/resize/delete, or drag to add more (Esc to exit)",
-                    PdfToolMode.CopyTable => "Drag a box around any table to copy clean cells for Excel (Esc to exit)",
+                    PdfToolMode.CopyTable => "Drag a box around any table to copy formatted cells for Word & Excel (Esc to exit)",
+                    PdfToolMode.QuickSum => "Drag a box over any column of numbers for instant Count, Sum, Avg, Min & Max (Esc to exit)",
                     PdfToolMode.DrawInk => "Drag to draw freehand ink stroke (Esc to exit)",
                     PdfToolMode.DrawRect => "Drag to draw a rectangle box (Esc to exit)",
                     PdfToolMode.DrawLine => "Drag to draw a straight line (Esc to exit)",
@@ -1115,12 +1155,42 @@ public partial class PdfViewControl : UserControl
         SchedulePageRender();
     }
 
-    public void OpenSearchBar()
+    public void OpenSearchBar(bool allTabs = false, bool showResultsPanel = false)
     {
         if (_engine is null) return;
         SearchBar.Visibility = Visibility.Visible;
+        if (allTabs)
+            AllTabsSearchToggle.IsChecked = true;
+        if (showResultsPanel || allTabs)
+        {
+            SearchResultsToggle.IsChecked = true;
+            SearchResultsPanel.Visibility = Visibility.Visible;
+        }
         SearchInput.Focus();
+        Keyboard.Focus(SearchInput);
         SearchInput.SelectAll();
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_engine is not null && SearchBar.Visibility == Visibility.Visible)
+            {
+                SearchInput.Focus();
+                Keyboard.Focus(SearchInput);
+                SearchInput.SelectAll();
+            }
+        });
+        if (!string.IsNullOrWhiteSpace(SearchInput.Text))
+            _ = RunSearchAsync(jumpToFirst: false);
+    }
+
+    public void FocusExternalSearchMatch(SearchMatch match)
+    {
+        if (_engine is null) return;
+        SearchBar.Visibility = Visibility.Visible;
+        if (!string.IsNullOrWhiteSpace(match.Query) && string.IsNullOrWhiteSpace(SearchInput.Text))
+            SearchInput.Text = match.Query;
+        _matches = [match];
+        _activeMatchIndex = 0;
+        UpdateSearchDisplay(jumpToActive: true);
     }
 
     public void FindNextOrPrevious(bool backwards)
@@ -1198,6 +1268,38 @@ public partial class PdfViewControl : UserControl
             catch (Exception ex)
             {
                 AppLogger.Warn("Clipboard", "Could not write to clipboard", ex.Message);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    internal static bool TrySetClipboardTable(string tsv, string cfHtml, bool includeHtml = true)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                if (!includeHtml || string.IsNullOrEmpty(cfHtml))
+                {
+                    Clipboard.SetText(tsv);
+                    return true;
+                }
+                var data = new DataObject();
+                data.SetData(DataFormats.UnicodeText, tsv);
+                data.SetData(DataFormats.Text, tsv);
+                data.SetData(DataFormats.Html, cfHtml);
+                Clipboard.SetDataObject(data, true);
+                return true;
+            }
+            catch (System.Runtime.InteropServices.ExternalException ex) when (attempt < 4)
+            {
+                AppLogger.Warn("Clipboard", "Clipboard busy, retrying table copy", ex.Message);
+                Thread.Sleep(35 * (attempt + 1));
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Clipboard", "Could not write table to clipboard", ex.Message);
                 return false;
             }
         }
@@ -1483,6 +1585,11 @@ public partial class PdfViewControl : UserControl
         }
         if (CancelActiveDrag())
             return true;
+        if (QuickSumPill is not null && QuickSumPill.Visibility == Visibility.Visible)
+        {
+            QuickSumPill.Visibility = Visibility.Collapsed;
+            return true;
+        }
         if (_toolMode != PdfToolMode.Select)
         {
             SetToolMode(PdfToolMode.Select);

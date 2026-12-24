@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: SmartestYeoman.KoraKagaz
+PackageVersion: 2.2.0
+PackageLocale: en-US
+Publisher: SmartestYeoman
+Author: SmartestYeoman
+PackageName: KoraKagaz
+License: MIT
+Copyright: Copyright (c) 2026 SmartestYeoman
+ShortDescription: Open-source, local-first native PDF studio for Windows.
+Description: >-
+  KoraKagaz is a fast, local-first native PDF studio for Windows built on .NET 10 (WPF),
+  PDFium, and QPDF. Includes viewing, split view, page organization, hybrid lossless/smart
+  compression, permanent PII redaction, digital signatures (DSC/LTV), offline bilingual OCR,
+  Word/Excel/PowerPoint/HTML/Markdown conversion, PDF/A archival, Annexure Compiler,
+  Document Reconciliation, and opt-in Privacy-Firewall AI & local MCP server support.
+Moniker: korakagaz
+Tags:
+  - pdf
+  - pdf-editor
+  - pdf-viewer
+  - ocr
+  - redaction
+  - digital-signature
+  - offline
+  - open-source
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

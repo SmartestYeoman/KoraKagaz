@@ -483,13 +483,33 @@ internal static class PdfiumNative
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FORM_OnLButtonUp(IntPtr hHandle, IntPtr page, int modifier, double page_x, double page_y);
 
-    // --- Embedded Image Extraction ---
+    // --- Embedded Image Extraction & In-Place Optimization ---
+
+    public const int FPDFBitmap_Gray = 1;
+    public const int FPDFBitmap_BGR = 2;
+    public const int FPDFBitmap_BGRx = 3;
+    public const int FPDFBitmap_BGRA = 4;
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFImageObj_GetRenderedBitmap(IntPtr document, IntPtr page, IntPtr image_object);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFImageObj_GetBitmap(IntPtr image_object);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFImageObj_GetImagePixelSize(IntPtr image_object, out uint width, out uint height);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint FPDFImageObj_GetImageDataRaw(IntPtr image_object, [Out] byte[]? buffer, uint buflen);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFImageObj_LoadJpegFileInline(IntPtr[]? pages, int count, IntPtr image_object, ref FPDF_FILEACCESS file_access);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFPageObj_HasTransparency(IntPtr page_object);
 
     // --- Native Annotations (fpdf_annot.h) ---
 
