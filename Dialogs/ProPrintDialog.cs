@@ -437,6 +437,7 @@ public sealed class PrintPreviewDialog : FluentWindow
                 Padding = new Thickness(6, 5, 6, 5),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
+            System.Windows.Automation.AutomationProperties.SetName(tb, $"{title}, {sub}");
             if (segStyle is not null) tb.Style = segStyle;
             Grid.SetColumn(tb, col);
             dupGrid.Children.Add(tb);

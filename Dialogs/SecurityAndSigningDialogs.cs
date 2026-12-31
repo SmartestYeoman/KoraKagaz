@@ -766,7 +766,7 @@ public sealed class SignPdfDialog : FluentWindow
 
         _certInfoText = new TextBlock { FontSize = 11.2, TextWrapping = TextWrapping.Wrap };
         _certInfoText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
-        var certInfoCard = new Border { CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), Padding = new Thickness(10, 7, 10, 7), Child = _certInfoText };
+        var certInfoCard = new Border { CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), Padding = new Thickness(12, 8, 12, 8), Child = _certInfoText };
         certInfoCard.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
         certInfoCard.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         _storePanel.Children.Add(certInfoCard);

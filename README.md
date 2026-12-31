@@ -14,7 +14,7 @@ No account, no upload, no subscription, no ads.
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563EB)](LICENSE)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)](#install)
 
-**[Download for Windows](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)** · [Tools](#38-tools-in-one-app) · [Pictures](#pictures) · [Install](#install) · [Privacy](#privacy) · [Questions](#questions)
+**[Download for Windows](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)** · [Website](https://smartestyeoman.github.io/KoraKagaz/) · [Tools](#38-tools-in-one-app) · [Pictures](#pictures) · [Install](#install) · [Privacy](#privacy) · [Questions](#questions)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/viewer-dark.png" />

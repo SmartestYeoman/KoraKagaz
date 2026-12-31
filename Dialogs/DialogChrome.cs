@@ -430,6 +430,7 @@ internal static class DialogChrome
             }
             try { win.DialogResult = false; } catch { /* DialogResult throws when the window was not opened with ShowDialog. */ win.Close(); }
         }
+        System.Windows.Automation.AutomationProperties.SetName(closeBtn, "Close");
         closeBtn.Click += (_, _) => TryCloseDialog();
 
         var rightHost = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };

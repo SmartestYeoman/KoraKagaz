@@ -121,7 +121,7 @@ public sealed class FirstRunSetupDialog : FluentWindow
         {
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(14, 11, 14, 11),
+            Padding = new Thickness(16, 12, 16, 12),
             Margin = new Thickness(0, 0, 0, 12),
             Child = themeDock
         };
@@ -175,7 +175,7 @@ public sealed class FirstRunSetupDialog : FluentWindow
         {
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(14, 11, 14, 11),
+            Padding = new Thickness(16, 12, 16, 12),
             Child = nameDock
         };
         nameBar.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
@@ -195,7 +195,7 @@ public sealed class FirstRunSetupDialog : FluentWindow
         };
         updatesText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
         updates.Children.Add(updatesText);
-        var updatesBar = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(14, 11, 14, 11), Child = updates };
+        var updatesBar = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(16, 12, 16, 12), Child = updates };
         updatesBar.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
         updatesBar.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         bodyStack.Children.Add(updatesBar);
@@ -312,6 +312,7 @@ public sealed class FirstRunSetupDialog : FluentWindow
                 VisualTree = new FrameworkElementFactory(typeof(ContentPresenter))
             }
         };
+        System.Windows.Automation.AutomationProperties.SetName(tb, label);
         tb.Click += (_, _) => onClick();
         return new ThemeOptionRefs(tb, frame, title, chk);
     }
