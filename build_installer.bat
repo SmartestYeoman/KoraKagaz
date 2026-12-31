@@ -19,6 +19,31 @@ if not defined ISCC if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC=%P
 if not defined ISCC if exist "%LocalAppData%\Programs\Inno Setup 6\ISCC.exe" set "ISCC=%LocalAppData%\Programs\Inno Setup 6\ISCC.exe"
 
 if not defined ISCC goto :no_iscc
+
+echo.
+echo ============================================================================
+echo  Compiling Windows Installer with Inno Setup 6...
+echo ============================================================================
+"%ISCC%" "%~dp0KoraKagaz_Setup.iss"
+set "RC=%errorlevel%"
+echo.
+if not "%RC%"=="0" (
+    echo [ERROR] Inno Setup failed with exit code %RC%.
+    pause
+    exit /b %RC%
+)
+
+set "SETUP=%~dp0dist\installer\KoraKagaz_Setup_2.3.0_x64.exe"
+if defined KORAKAGAZ_SIGN_THUMBPRINT (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%SETUP%" -Thumbprint "%KORAKAGAZ_SIGN_THUMBPRINT%"
+    if errorlevel 1 exit /b 1
+) else (
+    echo Not signed: KORAKAGAZ_SIGN_THUMBPRINT is not set.
+)
+echo [OK] Installer ready: %SETUP%
+exit /b 0
+
+:no_iscc
 echo.
 echo [ERROR] Inno Setup 6 (ISCC.exe) was not found.
 echo Install it in PowerShell with:
