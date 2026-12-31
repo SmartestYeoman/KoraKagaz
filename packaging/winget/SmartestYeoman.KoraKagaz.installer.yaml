@@ -16,6 +16,6 @@ FileExtensions:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/SmartestYeoman/KoraKagaz/releases/download/v2.3.0/KoraKagaz_Setup_2.3.0_x64.exe
-    InstallerSha256: 82D3CEFF77BE2B361BBC55051599F99B69BFD5D1622CBA79D1B2CCEE49B1548A
+    InstallerSha256: 33B2AD4C7FEA4913464ACCD93F3CEA78050AD34B1631ACA0DF16B3CCCAD158FD
 ManifestType: installer
 ManifestVersion: 1.6.0
