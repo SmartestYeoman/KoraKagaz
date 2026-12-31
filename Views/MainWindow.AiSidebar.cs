@@ -14,6 +14,7 @@ public partial class MainWindow
     private AiConnectionSettings _aiSettings = new();
     private KoraKagazMcpServer? _mcpServer;
     private bool _aiBusy;
+    private CancellationTokenSource? _aiCts;
     private bool _aiSessionRedact = true;
 
     internal bool IsAiSidebarVisible => _aiSidebarVisible;
@@ -28,13 +29,14 @@ public partial class MainWindow
             getActiveEngine: () => _activeView?.Engine,
             getCurrentPageIndex: () => Math.Max(0, (_activeView?.CurrentPage ?? 1) - 1),
             getPolicy: BuildCurrentAiPolicy,
-            onStageRedactions: regions =>
+            getReadableFiles: () => Dispatcher.Invoke(() => _tabs.Select(t => t.Engine.FilePath).ToList()),
+            onStageRedactions: (scanned, regions) =>
             {
                 Dispatcher.BeginInvoke(() =>
                 {
-                    if (_isClosed || _activeView.Engine is null || regions.Count == 0) return;
-                    if (_showingHome || _showingOrganizeGrid) SetHomeVisible(false);
-                    _activeView.StagePendingRedactions(regions);
+                    if (_isClosed || regions.Count == 0) return;
+                    if (!TryStageAiRedactions(scanned, regions))
+                        _activeView.ShowToast($"AI redaction boxes were not placed: '{scanned.FileName}' is no longer the document on screen.");
                 });
             });
 
@@ -44,9 +46,20 @@ public partial class MainWindow
         SyncAiSidebarState();
     }
 
+    /// <summary>Places boxes only on the document they were found in; the user may have switched tabs or edited meanwhile.</summary>
+    private bool TryStageAiRedactions(PdfEngine scanned, List<RedactionRegion> regions)
+    {
+        if (!ReferenceEquals(_activeView.Engine, scanned)) return false;
+        ShowPages();
+        _activeView.StagePendingRedactions(regions);
+        return true;
+    }
+
     private void ShutdownAiAndMcpSubsystem()
     {
-        try { _mcpServer?.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ }
+        _aiCts?.Cancel();
+        try { _mcpServer?.Dispose(); }
+        catch (Exception ex) { AppLogger.Warn("MCP", "MCP server shutdown warning", ex.Message); }
         _mcpServer = null;
     }
 
@@ -85,18 +98,13 @@ public partial class MainWindow
         if (visible)
         {
             if (_toolsSidebarVisible) SetToolsSidebarVisible(false, refitAfter: false);
-            if (_activeView?.CommentsSidebarOpen == true) _activeView.SetCommentsSidebarVisible(false);
-            if (_activeView?.Engine is not null && _aiSessionRedact)
-                DocumentOcrIndexService.SchedulePreIndex(_activeView.Engine, Math.Max(0, _activeView.CurrentPage - 1), forcePriority: true);
+            if (_activeView.CommentsSidebarOpen) _activeView.SetCommentsSidebarVisible(false);
         }
 
-        if (AiSidebarBorder is not null)
-            AiSidebarBorder.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        if (AiSidebarCol is not null)
-            AiSidebarCol.Width = visible ? new GridLength(320) : new GridLength(0);
-        if (AiSidebarToggle is not null)
-            AiSidebarToggle.IsChecked = visible;
-
+        AiSidebarBorder.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        AiSidebarCol.Width = visible ? new GridLength(320) : new GridLength(0);
+        if (visible) MotionEffects.PopInFromRight(AiSidebarBorder, fromX: 24.0, durationMs: 120);
+        if (AiSidebarToggle is not null) AiSidebarToggle.IsChecked = visible;
         SyncAiSidebarState();
 
         if (refitAfter && !_showingHome && !_showingOrganizeGrid)
@@ -111,19 +119,20 @@ public partial class MainWindow
 
     private void SyncAiSidebarState()
     {
-        if (AiConnStatusText is null || AiSendBtn is null || AiTranslateBtn is null || AiAuditFlagsBtn is null || AiExtractExcelBtn is null || AiRedactSuggestBtn is null || AiScopeCombo is null) return;
-        bool connected = AiClientService.CanExecuteAi(_aiSettings, out _);
+        if (AiConnStatusText is null || AiSendBtn is null || AiTranslateBtn is null || AiAuditFlagsBtn is null || AiExtractExcelBtn is null || AiRedactSuggestBtn is null) return;
+        bool connected = _aiSettings.IsAiModelConfigured;
         bool hasDoc = _activeView?.Engine is not null;
 
         AiConnStatusText.Text = _aiSettings.StatusLabel;
-        AiConnDot.Fill = new SolidColorBrush(connected ? Color.FromRgb(22, 163, 74) : Color.FromRgb(148, 163, 184));
+        AiConnDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, connected ? "KoraKagazSuccessBrush" : "KoraKagazInk3Brush");
 
-        AiPrivacyToggleBtn.Content = _aiSessionRedact ? "🔒 Firewall: Redacted" : "⚠ Full Unredacted";
+        AiPrivacyToggleBtn.Content = _aiSessionRedact ? "Private details masked" : "Nothing masked";
         AiPrivacyToggleBtn.ToolTip = _aiSessionRedact
-            ? "Client PII is replaced with [PAN_1], [NAME_1] before sending to AI while you view the original PDF. Click to toggle."
-            : "WARNING: Full unredacted text from permitted pages will be sent to the connected AI. Click to re-enable Privacy Firewall.";
+            ? "The AI gets [NAME_1], [GOV_ID_1] instead of the real values. Click to change."
+            : "The AI gets the text as it is, private details included. Click to mask them again.";
 
-        AiSendBtn.IsEnabled = connected && hasDoc && !_aiBusy;
+        AiSendBtn.Content = _aiBusy ? "Stop" : "Ask AI";
+        AiSendBtn.IsEnabled = _aiBusy || (connected && hasDoc);
         AiTranslateBtn.IsEnabled = connected && hasDoc && !_aiBusy;
         AiAuditFlagsBtn.IsEnabled = connected && hasDoc && !_aiBusy;
         AiExtractExcelBtn.IsEnabled = connected && hasDoc && !_aiBusy;
@@ -135,6 +144,7 @@ public partial class MainWindow
 
     private void AiConfigure_Click(object sender, RoutedEventArgs e)
     {
+        ToolUsageStore.Record("ai");
         var dlg = new AiSettingsDialog(_aiSettings, _mcpServer?.SessionBearerToken ?? string.Empty, _mcpServer?.IsHttpRunning == true) { Owner = this };
         if (dlg.ShowDialog() != true) return;
 
@@ -156,8 +166,8 @@ public partial class MainWindow
         {
             MessageBoxResult res = MessageBox.Show(
                 this,
-                "Switch to Full Unredacted Context for this AI session?\n\nWith the Privacy Firewall disabled, unredacted text from your selected page range will be sent directly to the connected AI model.",
-                "Disable AI Privacy Firewall?",
+                "Send private details to the AI in this chat?\n\nNames, tax numbers, bank accounts and addresses on the chosen pages will then go to the AI as they are.",
+                "Stop masking?",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
             if (res != MessageBoxResult.Yes) return;
@@ -171,133 +181,204 @@ public partial class MainWindow
     private void AiClearChat_Click(object sender, RoutedEventArgs e)
     {
         AiChatMessagesPanel.Children.Clear();
-        AppendAiMessage("System", "Conversation cleared. Your original PDF stays unredacted on screen while the Privacy Firewall guards AI context.", []);
+        AppendAiMessage("System", "Conversation cleared.", []);
     }
 
     private void AiPromptBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+        if (e.Key == Key.Enter && (e.KeyboardDevice.Modifiers & ModifierKeys.Shift) == 0)
         {
             e.Handled = true;
-            AiSend_Click(this, new RoutedEventArgs());
+            if (!_aiBusy) AiSend_Click(this, new RoutedEventArgs());
         }
     }
 
     private async void AiSend_Click(object sender, RoutedEventArgs e)
     {
-        string q = AiPromptBox.Text.Trim();
-        if (string.IsNullOrEmpty(q) || _aiBusy || _activeView.Engine is null) return;
-        AiPromptBox.Clear();
-        AppendAiMessage("You", q, []);
-        await ExecuteAiSidebarTaskAsync("Thinking...", async (eng, pol, prog, ct) =>
-            await AiClientService.AskDocumentAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), q, prog, ct));
+        try
+        {
+            if (_aiBusy) { _aiCts?.Cancel(); return; }
+            string q = AiPromptBox.Text.Trim();
+            if (string.IsNullOrEmpty(q) || _activeView.Engine is null) return;
+            AiPromptBox.Clear();
+            AppendAiMessage("You", q, []);
+            await ExecuteAiSidebarTaskAsync("Thinking...", async (eng, pol, prog, ct) =>
+                await AiClientService.AskDocumentAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), q, prog, ct));
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("AI", "AI prompt failed", ex);
+            if (!_isClosed) AppendAiMessage("Error", ex.Plain(), []);
+        }
     }
 
     private async void AiTranslate_Click(object sender, RoutedEventArgs e)
     {
-        if (_aiBusy || _activeView.Engine is null) return;
-        string lang = "Hindi";
-        AppendAiMessage("Action", $"Translate permitted pages to {lang} (layout-preserving Markdown)", []);
-        AiFeatureResult? res = await ExecuteAiSidebarTaskAsync($"Translating to {lang}...", async (eng, pol, prog, ct) =>
-            await AiClientService.TranslateDocumentAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), lang, prog, ct));
-        if (res is not null)
+        try
         {
-            MessageBoxResult savePdf = MessageBox.Show(this, "Translation complete in the AI Sidebar. Save translated layout as a new PDF?", "AI Translator", MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (savePdf == MessageBoxResult.Yes)
+            PdfEngine? sourceEngine = Settled(_activeView);
+            if (_aiBusy || sourceEngine is null) return;
+            string sourceFileName = sourceEngine.FileName;
+            string? sourceDir = Path.GetDirectoryName(sourceEngine.FilePath);
+            const string lang = "Hindi";
+            AppendAiMessage("Action", $"Translate permitted pages to {lang} (layout-preserving Markdown)", []);
+            AiFeatureResult? res = await ExecuteAiSidebarTaskAsync($"Translating to {lang}...", async (eng, pol, prog, ct) =>
+                await AiClientService.TranslateDocumentAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), lang, prog, ct));
+            if (res is not null && !_isClosed)
             {
-                var sfd = new SaveFileDialog { Filter = "PDF Document (*.pdf)|*.pdf", FileName = Path.GetFileNameWithoutExtension(_activeView.Engine.FileName) + "_Translated.pdf" };
-                if (sfd.ShowDialog(this) == true)
+                string caveat = res.Caveats.Length > 0 ? res.Caveats + "\n\n" : string.Empty;
+                MessageBoxResult savePdf = MessageBox.Show(this, caveat + "Translation is in the AI Sidebar. Save translated layout as a new PDF?", "AI Translator", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (savePdf == MessageBoxResult.Yes)
                 {
-                    byte[] pdfBytes = OfficeToPdfService.ConvertMarkdownToPdf(res.ResponseText, "Translated Document");
-                    PdfOperations.SaveAtomic(sfd.FileName, pdfBytes);
-                    OpenPdfFile(sfd.FileName);
+                    var sfd = new SaveFileDialog { Filter = "PDF Document (*.pdf)|*.pdf", FileName = Path.GetFileNameWithoutExtension(sourceFileName) + "_Translated.pdf" };
+                    DialogPathMemory.ApplySaveDirectory(sfd, sourceDir);
+                    if (sfd.ShowDialog(this) == true)
+                    {
+                        DialogPathMemory.RememberSavePath(sfd.FileName);
+                        byte[] pdfBytes = OfficeToPdfService.ConvertMarkdownToPdf(res.ResponseText, "Translated Document");
+                        PdfOperations.SaveAtomic(sfd.FileName, pdfBytes);
+                        OpenPdfFile(sfd.FileName);
+                    }
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("AI", "AI translate export failed", ex);
+            if (!_isClosed)
+                AppendAiMessage("Error", $"Could not save translated PDF: {ex.Plain()}", []);
         }
     }
 
     private async void AiAuditFlags_Click(object sender, RoutedEventArgs e)
     {
-        if (_aiBusy || _activeView.Engine is null) return;
-        AppendAiMessage("Action", "Run Smart Clause, Date & Red-Flag Audit", []);
-        await ExecuteAiSidebarTaskAsync("Auditing document red flags...", async (eng, pol, prog, ct) =>
-            await AiClientService.AuditRedFlagsAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), prog, ct));
+        try
+        {
+            if (_aiBusy || _activeView.Engine is null) return;
+            AppendAiMessage("Action", "Review key clauses, dates & risk flags", []);
+            await ExecuteAiSidebarTaskAsync("Reviewing document...", async (eng, pol, prog, ct) =>
+                await AiClientService.AuditRedFlagsAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), prog, ct));
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("AI", "AI clause review failed", ex);
+            if (!_isClosed) AppendAiMessage("Error", ex.Plain(), []);
+        }
     }
 
     private async void AiExtractExcel_Click(object sender, RoutedEventArgs e)
     {
-        if (_aiBusy || _activeView.Engine is null) return;
-        var sfd = new SaveFileDialog
-        {
-            Filter = "Excel Workbook (*.xlsx)|*.xlsx",
-            FileName = Path.GetFileNameWithoutExtension(_activeView.Engine.FileName) + "_AI_Extracted.xlsx"
-        };
-        if (sfd.ShowDialog(this) != true) return;
-
-        string colsInput = string.IsNullOrWhiteSpace(AiPromptBox.Text) ? "Date, Reference, Description, Amount" : AiPromptBox.Text.Trim();
-        var cols = colsInput.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
-        if (cols.Count == 0) cols = ["Date", "Reference", "Description", "Amount"];
-
-        _aiBusy = true;
-        SyncAiSidebarState();
         try
         {
-            var prog = new Progress<string>(m => { if (!_isClosed) AiConnStatusText.Text = m; });
-            var (rows, red) = await AiClientService.ExtractStructuredToExcelAsync(_aiSettings, _activeView.Engine, BuildCurrentAiPolicy(), Math.Max(0, _activeView.CurrentPage - 1), cols, sfd.FileName, true, prog);
-            AppendAiMessage("AI Extractor", $"Extracted {rows} structured row(s) to '{Path.GetFileName(sfd.FileName)}' ({red} PII items guarded by firewall).", []);
+            if (_aiBusy || _activeView.Engine is null) return;
+            PdfEngine eng = Settled(_activeView)!;
+            var sfd = new SaveFileDialog
+            {
+                Title = "Save Extracted Table Workbook",
+                Filter = "Excel Workbook (*.xlsx)|*.xlsx",
+                FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_Extracted.xlsx"
+            };
+            DialogPathMemory.ApplySaveDirectory(sfd, Path.GetDirectoryName(eng.FilePath));
+            if (sfd.ShowDialog(this) != true) return;
+            DialogPathMemory.RememberSavePath(sfd.FileName);
+
+            AppendAiMessage("Action", "Extract structured tables to Excel (.xlsx)", []);
+            _aiBusy = true;
+            SyncAiSidebarState();
+            AiConnStatusText.Text = "Extracting structured rows to Excel...";
+            try
+            {
+                var prog = new Progress<string>(m => { if (!_isClosed) AiConnStatusText.Text = m; });
+                var cols = new[] { "Item / Description", "Date / Reference", "Quantity / Rate", "Amount", "Notes" };
+                AiListResult found = await AiClientService.ExtractStructuredToExcelAsync(
+                    _aiSettings, eng, BuildCurrentAiPolicy(), Math.Max(0, _activeView.CurrentPage - 1),
+                    cols, sfd.FileName, restorePlaceholdersInLocalExcel: true, progress: prog, ct: BeginAiWork());
+                AppendAiMessage(found.Count == 0 ? "Nothing exported" : "Exported", found.Count == 0
+                    ? $"The AI found no table rows, so no file was written.{found.Coverage}"
+                    : $"Extracted {Words.N(found.Count, "row")} ({Words.N(found.RedactedCount, "private detail")} masked for the AI) and saved locally to:\n{sfd.FileName}{(found.Coverage.Length > 0 ? "\n" + found.Coverage.Trim() : "")}", []);
+            }
+            finally
+            {
+                _aiBusy = false;
+                SyncAiSidebarState();
+            }
         }
+        catch (OperationCanceledException) { if (!_isClosed) AppendAiMessage("System", AiStopReason(), []); }
         catch (Exception ex)
         {
-            AppendAiMessage("Error", ex.Message, []);
-        }
-        finally
-        {
-            _aiBusy = false;
-            SyncAiSidebarState();
+            AppLogger.Error("AI", "AI extract to Excel failed", ex);
+            if (!_isClosed)
+            {
+                AppendAiMessage("Error", $"Could not extract to Excel: {ex.Plain()}", []);
+                _activeView.ShowToast($"AI Excel export failed: {ex.Plain()}");
+            }
         }
     }
 
     private async void AiRedactSuggest_Click(object sender, RoutedEventArgs e)
     {
-        if (_aiBusy || _activeView.Engine is null) return;
-        PdfEngine eng = _activeView.Engine;
-        AiAccessPolicy pol = BuildCurrentAiPolicy();
-        _aiBusy = true;
-        SyncAiSidebarState();
         try
         {
-            var prog = new Progress<string>(m => { if (!_isClosed) AiConnStatusText.Text = m; });
-            var (terms, alreadyRed) = await AiClientService.SuggestContextRedactionsAsync(_aiSettings, eng, pol, Math.Max(0, _activeView.CurrentPage - 1), prog);
-            if (terms.Count == 0)
+            if (_aiBusy || _activeView.Engine is null) return;
+            PdfEngine eng = Settled(_activeView)!;
+            _aiBusy = true;
+            SyncAiSidebarState();
+            AiConnStatusText.Text = "Scanning for indirect confidential terms...";
+            try
             {
-                AppendAiMessage("AI Redaction Review", $"No additional indirect confidential terms found ({alreadyRed} PII items already protected).", []);
+                var prog = new Progress<string>(m => { if (!_isClosed) AiConnStatusText.Text = m; });
+                AiListResult found = await AiClientService.SuggestContextRedactionsAsync(_aiSettings, eng, BuildCurrentAiPolicy(), Math.Max(0, _activeView.CurrentPage - 1), prog, BeginAiWork());
+                List<string> terms = found.Terms;
+                if (terms.Count == 0)
+                {
+                    AppendAiMessage("AI Redaction Review", $"No further confidential words found ({found.RedactedCount} private details were already masked).{found.Coverage}", []);
+                }
+                else
+                {
+                    var scanOpts = new PiiScanOptions(false, false, false, false, false, false, false, terms, Tan: false, BankPassport: false, AutoOcrScannedPages: true, ClientNamesAddresses: false, RedactQrCodes: false);
+                    var (cands, _) = await PdfRedaction.ScanForPiiAsync(eng, scanOpts);
+                    var regions = cands.SelectMany(c => c.Rects.Select(r => new RedactionRegion(c.PageIndex, r, $"AI Review: {c.MatchedText}"))).ToList();
+                    bool staged = regions.Count == 0 || TryStageAiRedactions(eng, regions);
+                    string list = $"Suggested {Words.N(terms.Count, "term")}: {string.Join(", ", terms.Take(8))}{(terms.Count > 8 ? ", ..." : "")}.";
+                    AppendAiMessage("AI Redaction Review", (staged
+                        ? $"{list} Placed {regions.Count} box(es) on the page for your approval."
+                        : $"{list} No boxes were placed, because '{eng.FileName}' changed or is no longer the document on screen. Go back to it and run the review again.") + found.Coverage, []);
+                }
             }
-            else
+            finally
             {
-                var scanOpts = new PiiScanOptions(false, false, false, false, false, false, false, terms, Tan: false, BankPassport: false, AutoOcrScannedPages: true, ClientNamesAddresses: false, RedactQrCodes: false);
-                var (cands, _) = await PdfRedaction.ScanForPiiAsync(eng, scanOpts);
-                var regions = cands.SelectMany(c => c.Rects.Select(r => new RedactionRegion(c.PageIndex, r, $"AI Review: {c.MatchedText}"))).ToList();
-                if (regions.Count > 0)
-                    _activeView.StagePendingRedactions(regions);
-                AppendAiMessage("AI Redaction Review", $"Suggested {terms.Count} term(s) ({string.Join(", ", terms.Take(8))}) and staged {regions.Count} box(es) on the page for your manual approval.", []);
+                _aiBusy = false;
+                SyncAiSidebarState();
             }
         }
+        catch (OperationCanceledException) { if (!_isClosed) AppendAiMessage("System", AiStopReason(), []); }
         catch (Exception ex)
         {
-            AppendAiMessage("Error", ex.Message, []);
-        }
-        finally
-        {
-            _aiBusy = false;
-            SyncAiSidebarState();
+            AppLogger.Error("AI", "AI redaction suggestion failed", ex);
+            if (!_isClosed)
+            {
+                AppendAiMessage("Error", ex.Plain(), []);
+                _activeView.ShowToast($"AI redaction review failed: {ex.Plain()}");
+            }
         }
     }
+
+    private CancellationToken BeginAiWork()
+    {
+        _aiCts?.Dispose();
+        _aiCts = new CancellationTokenSource();
+        return _aiCts.Token;
+    }
+
+    private string AiStopReason() => _aiCts?.IsCancellationRequested == true
+        ? "Stopped."
+        : "The AI did not answer in time. Nothing was changed. Try again, choose fewer pages or use a faster model.";
 
     private async Task<AiFeatureResult?> ExecuteAiSidebarTaskAsync(
         string statusMsg,
         Func<PdfEngine, AiAccessPolicy, IProgress<string>, CancellationToken, Task<AiFeatureResult>> run)
     {
-        PdfEngine? eng = _activeView.Engine;
+        PdfEngine? eng = Settled(_activeView);
         if (eng is null) return null;
         _aiBusy = true;
         SyncAiSidebarState();
@@ -305,17 +386,22 @@ public partial class MainWindow
         try
         {
             var prog = new Progress<string>(m => { if (!_isClosed) AiConnStatusText.Text = m; });
-            AiFeatureResult res = await run(eng, BuildCurrentAiPolicy(), prog, CancellationToken.None);
-            string privacyTag = res.WasRedacted ? $"🔒 {res.RedactedPiiCount} PII redacted" : "⚠ Full context";
+            AiFeatureResult res = await run(eng, BuildCurrentAiPolicy(), prog, BeginAiWork());
+            string privacyTag = res.WasRedacted ? $"{res.RedactedPiiCount} private details masked" : "Nothing masked";
             string tokTag = res.EstimatedTokens > 0 ? $" • ~{res.EstimatedTokens:N0} tok" : string.Empty;
             string ocrTag = res.PagesOcrd > 0 ? $" • {res.PagesOcrd} OCR" : string.Empty;
-            string truncTag = res.WasTruncated ? $" • ⚠ {res.OmittedPageCount} pg omitted (narrow Scope)" : string.Empty;
-            AppendAiMessage($"AI ({privacyTag}{tokTag}{ocrTag}{truncTag} • {res.ElapsedMs}ms)", res.ResponseText, res.CitedPages);
+            string truncTag = res.WasTruncated ? $" • {res.OmittedPageCount} pg omitted" : string.Empty;
+            AppendAiMessage($"AI ({privacyTag}{tokTag}{ocrTag}{truncTag} • {res.ElapsedMs}ms)", res.Caveats.Length > 0 ? $"{res.Caveats}\n\n{res.ResponseText}" : res.ResponseText, res.CitedPages, eng);
             return res;
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_isClosed) AppendAiMessage("System", AiStopReason(), []);
+            return null;
         }
         catch (Exception ex)
         {
-            AppendAiMessage("Error", ex.Message, []);
+            AppendAiMessage("Error", ex.Plain(), []);
             return null;
         }
         finally
@@ -325,40 +411,80 @@ public partial class MainWindow
         }
     }
 
-    private void AppendAiMessage(string role, string bodyText, List<int> citedPages)
+    private void AppendAiMessage(string role, string bodyText, List<int> citedPages, PdfEngine? source = null)
     {
-        var card = new Border
-        {
-            CornerRadius = new CornerRadius(7),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(9, 7, 9, 7),
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        card.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        bool isUser = string.Equals(role, "You", StringComparison.OrdinalIgnoreCase);
+        bool isError = string.Equals(role, "Error", StringComparison.OrdinalIgnoreCase);
 
-        var sp = new StackPanel();
-        sp.Children.Add(new TextBlock { Text = role, FontSize = 11, FontWeight = FontWeights.SemiBold, Opacity = 0.72, Margin = new Thickness(0, 0, 0, 3) });
-        sp.Children.Add(new TextBlock { Text = bodyText, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        var stack = new StackPanel();
+        var roleTb = new TextBlock
+        {
+            Text = role,
+            FontSize = 9.8,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 3)
+        };
+        roleTb.SetResourceReference(TextBlock.ForegroundProperty, isError ? "KoraKagazAccentTextBrush" : isUser ? "KoraKagazInfoBrush" : "KoraKagazInk3Brush");
+        stack.Children.Add(roleTb);
+
+        var bodyBox = new TextBox
+        {
+            Text = bodyText,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent,
+            Padding = new Thickness(0),
+            FontSize = 11.8
+        };
+        bodyBox.SetResourceReference(TextBox.ForegroundProperty, "KoraKagazInkBrush");
+        stack.Children.Add(bodyBox);
 
         if (citedPages.Count > 0)
         {
-            var cites = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-            foreach (int pg in citedPages.Take(10))
+            var citeWrap = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+            foreach (int pg in citedPages.Distinct().OrderBy(x => x).Take(10))
             {
                 int targetPg = pg;
-                var jumpBtn = new Button { Content = $"Jump p.{targetPg}", Padding = new Thickness(7, 2, 7, 2), Margin = new Thickness(0, 0, 5, 3), FontSize = 11 };
-                jumpBtn.Click += (_, _) =>
+                var chip = new Button
                 {
-                    if (EnsureViewerActive()) _activeView.ScrollToPage(targetPg);
+                    Content = $"p.{targetPg}",
+                    Height = 20,
+                    Padding = new Thickness(7, 0, 7, 0),
+                    FontSize = 10.5,
+                    Margin = new Thickness(0, 0, 4, 4)
                 };
-                cites.Children.Add(jumpBtn);
+                if (TryFindResource("AtelierSoftPillBtn") is Style s) chip.Style = s;
+                chip.Click += (_, _) =>
+                {
+                    // The page number belongs to the document that was asked about, not to whichever tab is open now.
+                    if (source is not null && !ReferenceEquals(_activeView.Engine, source))
+                    {
+                        int tab = _tabs.FindIndex(t => ReferenceEquals(t.Engine, source) || string.Equals(t.Engine.FilePath, source.FilePath, StringComparison.OrdinalIgnoreCase));
+                        if (tab < 0) { _activeView.ShowToast("That document is no longer open."); return; }
+                        ActivateTab(tab, forcePrimary: true);
+                    }
+                    ShowPages();
+                    _activeView.ScrollToPage(targetPg);
+                };
+                citeWrap.Children.Add(chip);
             }
-            sp.Children.Add(cites);
+            stack.Children.Add(citeWrap);
         }
 
-        card.Child = sp;
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 0, 0, 8),
+            Child = stack
+        };
+        card.SetResourceReference(Border.BackgroundProperty, isUser ? "KoraKagazSurfaceElevBrush" : "KoraKagazWellBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, isError ? "KoraKagazAccentBorderBrush" : "KoraKagazBorderBrush");
+
         AiChatMessagesPanel.Children.Add(card);
+        MotionEffects.FadeSlideIn(card, fromY: 6.0, durationMs: 160);
         AiChatScroll.ScrollToEnd();
     }
 }

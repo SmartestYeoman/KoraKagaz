@@ -1,0 +1,55 @@
+name: Something does not work
+description: Report a mistake in the app
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Issues are public. Never attach a private document**, and check pictures for names, numbers and folder names."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      placeholder: |
+        1. Open a PDF with ...
+        2. Press ...
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of PDF?
+      multiple: true
+      options: [With text, Scanned, Form, Signed, With a password, More than 500 pages, Not about a file]
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: At the lower left in Settings
+      placeholder: 2.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows
+      options: [Windows 11, Windows 10]
+    validations:
+      required: true
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Which download?
+      options: [Installer, Portable ZIP, Built from source]
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Private data
+      options:
+        - label: Nothing I wrote or attached contains private data.
+          required: true

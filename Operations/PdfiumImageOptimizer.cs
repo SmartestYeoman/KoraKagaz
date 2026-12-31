@@ -45,25 +45,25 @@ internal static class PdfiumImageOptimizer
         string? password,
         int targetDpi,
         int jpegQuality,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IProgress<string>? progress = null)
     {
         if (pdfBytes is null || pdfBytes.Length < 64) return null;
 
         var sw = Stopwatch.StartNew();
-        int dpi = Math.Clamp(targetDpi, 72, 300);
+        int dpi = Math.Clamp(targetDpi, 72, 600);
         int quality = Math.Clamp(jpegQuality, 35, 95);
 
-        IntPtr docMem = IntPtr.Zero;
+        SafeHGlobalBuffer? docMem = null;
         IntPtr doc = IntPtr.Zero;
         int pageCount = 0;
 
         try
         {
+            docMem = SafeHGlobalBuffer.FromBytes(pdfBytes);
             lock (PdfiumNative.SyncRoot)
             {
-                docMem = Marshal.AllocHGlobal(pdfBytes.Length);
-                Marshal.Copy(pdfBytes, 0, docMem, pdfBytes.Length);
-                doc = PdfiumNative.FPDF_LoadMemDocument(docMem, pdfBytes.Length, password);
+                doc = PdfiumNative.FPDF_LoadMemDocument(docMem.Pointer, pdfBytes.Length, password);
                 if (doc == IntPtr.Zero) return null;
                 pageCount = PdfiumNative.FPDF_GetPageCount(doc);
             }
@@ -81,6 +81,7 @@ internal static class PdfiumImageOptimizer
             for (int p = 0; p < pageCount; p++)
             {
                 ct.ThrowIfCancellationRequested();
+                progress?.Report($"Optimizing embedded images ({p + 1}/{pageCount})...");
 
                 IntPtr page = IntPtr.Zero;
                 var jobs = new List<ExtractedImageJob>();
@@ -161,7 +162,7 @@ internal static class PdfiumImageOptimizer
             byte[] saved;
             lock (PdfiumNative.SyncRoot)
             {
-                saved = SaveDocLocked(doc);
+                saved = QpdfGraphicsStates.Keep(pdfBytes, SaveDocLocked(doc), password);
             }
 
             // Finish with QPDF structural compaction (Object Streams + XRef Streams + dead-object GC)
@@ -201,8 +202,7 @@ internal static class PdfiumImageOptimizer
                     PdfiumNative.FPDF_CloseDocument(doc);
                 }
             }
-            if (docMem != IntPtr.Zero)
-                Marshal.FreeHGlobal(docMem);
+            docMem?.Dispose();
         }
     }
 
@@ -233,6 +233,10 @@ internal static class PdfiumImageOptimizer
 
         if (type != PdfiumNative.FPDF_PAGEOBJ_IMAGE) return;
         totalInspected++;
+
+        // Unconditionally skip images with PDF /SMask, /Mask, /ImageMask, alpha, or non-normal blend modes:
+        // JPEG cannot store transparency and FPDFImageObj_LoadJpegFileInline strips /SMask, turning transparent regions solid black.
+        if (PdfiumNative.FPDFPageObj_HasTransparency(obj)) return;
 
         if (!PdfiumNative.FPDFImageObj_GetImagePixelSize(obj, out uint uw, out uint uh)) return;
         if (uw <= 96 && uh <= 96) return;
@@ -280,9 +284,6 @@ internal static class PdfiumImageOptimizer
             int fmt = PdfiumNative.FPDFBitmap_GetFormat(bmp);
             IntPtr buf = PdfiumNative.FPDFBitmap_GetBuffer(bmp);
             if (buf == IntPtr.Zero || bw <= 0 || bh <= 0 || stride <= 0) return;
-            // Preserve separate PDF /SMask or non-BGRA alpha/blend transparency untouched
-            if (fmt != PdfiumNative.FPDFBitmap_BGRA && PdfiumNative.FPDFPageObj_HasTransparency(obj))
-                return;
             if (fmt != PdfiumNative.FPDFBitmap_Gray &&
                 fmt != PdfiumNative.FPDFBitmap_BGR &&
                 fmt != PdfiumNative.FPDFBitmap_BGRx &&
@@ -392,12 +393,43 @@ internal static class PdfiumImageOptimizer
         if (encoded.Length < 64) return false;
 
         // Require meaningful savings (>= 10% smaller than existing embedded stream) to avoid useless re-encoding
-        if (job.OrigRawBytes > 0 && encoded.LongLength >= (long)(job.OrigRawBytes * 0.90))
+        // A scan in pure black and white gets blurred by this, so there it has to be worth it
+        if (job.OrigRawBytes > 0 && encoded.LongLength >= (long)(job.OrigRawBytes * (alreadyGray && IsBlackAndWhite(job.Pixels) ? 0.70 : 0.90)))
             return false;
 
         jpegBytes = encoded;
         return true;
     }
+
+    /// <summary>The points of the first picture on the first page, as PDFium reads them.</summary>
+    internal static (int Width, int Height, int Stride, int Bytes, byte[] Pixels)? FirstImageSamples(byte[] pdf)
+    {
+        using SafeHGlobalBuffer memory = SafeHGlobalBuffer.FromBytes(pdf);
+        lock (PdfiumNative.SyncRoot)
+        {
+            IntPtr doc = PdfiumNative.FPDF_LoadMemDocument(memory.Pointer, pdf.Length, null), page = IntPtr.Zero, bmp = IntPtr.Zero;
+            if (doc == IntPtr.Zero) return null;
+            try
+            {
+                page = PdfiumNative.FPDF_LoadPage(doc, 0);
+                if (page == IntPtr.Zero || PdfiumNative.FPDFPage_CountObjects(page) == 0) return null;
+                bmp = PdfiumNative.FPDFImageObj_GetBitmap(PdfiumNative.FPDFPage_GetObject(page, 0));
+                if (bmp == IntPtr.Zero) return null;
+                int stride = PdfiumNative.FPDFBitmap_GetStride(bmp), h = PdfiumNative.FPDFBitmap_GetHeight(bmp), format = PdfiumNative.FPDFBitmap_GetFormat(bmp);
+                byte[] pixels = new byte[(long)stride * h];
+                Marshal.Copy(PdfiumNative.FPDFBitmap_GetBuffer(bmp), pixels, 0, pixels.Length);
+                return (PdfiumNative.FPDFBitmap_GetWidth(bmp), h, stride, format == PdfiumNative.FPDFBitmap_Gray ? 1 : format == PdfiumNative.FPDFBitmap_BGR ? 3 : 4, pixels);
+            }
+            finally
+            {
+                if (bmp != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(bmp);
+                if (page != IntPtr.Zero) PdfiumNative.FPDF_ClosePage(page);
+                PdfiumNative.FPDF_CloseDocument(doc);
+            }
+        }
+    }
+
+    private static bool IsBlackAndWhite(byte[] gray) => gray.AsSpan().IndexOfAnyExcept((byte)0, (byte)255) < 0;
 
     private static bool HasRealTransparency(byte[] bgra, int width, int height, int stride)
     {

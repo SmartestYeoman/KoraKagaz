@@ -135,6 +135,20 @@ public static partial class TextQualitySanitizer
         return new TextQualityReport(false, "Healthy digital text", nonWs, replCount, badPuaCount, ctrlCount);
     }
 
+    [GeneratedRegex(@"^[(\[""'“‘]*(?:\p{Lu}?\p{Ll}+(?:[-'’/]\p{L}+)*|\p{Lu}+(?:[-'’/&.]\p{Lu}+)*|(?:\p{L}\.)+|[₹$]?\d[\d,./:%-]*(?:st|nd|rd|th|Cr|Dr)?|[\u0900-\u097F]+)[)\]""'”’.,;:!?%*]*$", RegexOptions.None, 200)]
+    private static partial Regex PlainWordRegex();
+
+    /// <summary>
+    /// The share of words that look like words or numbers. In 160 real pages it was 0.80 and more for proper text, and 0.24 to 0.72
+    /// where a scanner had read Hindi with an English reader. Only meant for scans: forms with many signs can be low too.
+    /// </summary>
+    public static double PlainWordShare(string text)
+    {
+        string[] words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        try { return words.Length < 15 ? 1 : words.Count(w => PlainWordRegex().IsMatch(w)) / (double)words.Length; }
+        catch (RegexMatchTimeoutException) { return 1; }
+    }
+
     /// <summary>
     /// Cleans a single extracted PDF text span (expands ligatures, normalizes spaces/bullets, strips invalid control/PUA junk)
     /// while preserving Devanagari ZWJ/ZWNJ conjuncts and valid currency/punctuation.
@@ -262,8 +276,8 @@ public static partial class TextQualitySanitizer
     }
 
     /// <summary>
-    /// Strips repeated running headers/footers and "Page X of Y" lines on pages 2..N of a multi-page context
-    /// while preserving Page 1 intact so zero header/title information is lost and AI token usage drops significantly.
+    /// Strips repeated running headers/footers and "Page X of Y" lines on pages 2..N of a multi-page context.
+    /// Page 1 stays intact, and a line that page 1 lacks (a cover, for example) stays where it first appears, so nothing is lost.
     /// </summary>
     public static (List<string> CleanedPages, int StrippedLineCount) StripRepeatedHeaderFooterLines(IReadOnlyList<string> pageContents)
     {
@@ -301,18 +315,25 @@ public static partial class TextQualitySanitizer
         var repeatedFooters = lastCounts.Where(kv => kv.Value >= threshold).Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
 
         int stripped = 0;
-        for (int i = 1; i < splitPages.Count; i++) // Always keep Page 1 verbatim
+        var kept = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < splitPages.Count; i++)
         {
             List<string> lines = splitPages[i];
+            if (i == 0) // Always keep Page 1 verbatim
+            {
+                kept.UnionWith(lines.Select(NormalizeEdgeLine));
+                continue;
+            }
             int firstIdx = lines.FindIndex(l => !string.IsNullOrWhiteSpace(l));
-            if (firstIdx >= 0 && repeatedHeaders.Contains(NormalizeEdgeLine(lines[firstIdx])))
+            if (firstIdx >= 0 && repeatedHeaders.Contains(NormalizeEdgeLine(lines[firstIdx])) && !kept.Add(NormalizeEdgeLine(lines[firstIdx])))
             {
                 lines.RemoveAt(firstIdx);
                 stripped++;
             }
 
             int lastIdx = lines.FindLastIndex(l => !string.IsNullOrWhiteSpace(l));
-            if (lastIdx >= 0 && (repeatedFooters.Contains(NormalizeEdgeLine(lines[lastIdx])) || PageFooterBoilerplateRegex().IsMatch(lines[lastIdx])))
+            if (lastIdx >= 0 && ((repeatedFooters.Contains(NormalizeEdgeLine(lines[lastIdx])) && !kept.Add(NormalizeEdgeLine(lines[lastIdx])))
+                || PageFooterBoilerplateRegex().IsMatch(lines[lastIdx])))
             {
                 lines.RemoveAt(lastIdx);
                 stripped++;

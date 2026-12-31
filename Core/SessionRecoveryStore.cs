@@ -11,12 +11,16 @@ public sealed record RecoveryEntry(
     string OriginalFilePath,
     string FileName,
     string SnapshotPath,
-    DateTime SavedUtc);
+    DateTime SavedUtc,
+    int OwnerPid = 0,
+    long OwnerStartTicks = 0);
 
 public static class SessionRecoveryStore
 {
-    public const long MaxSnapshotBytes = 40L * 1024 * 1024;
+    public const long MaxSnapshotBytes = 200L * 1024 * 1024;
     private static readonly object SyncRoot = new();
+    private static readonly object SnapshotWriterGate = new();
+    private static readonly long OwnStartTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
     private static readonly ConcurrentDictionary<string, long> TabEpochs = new(StringComparer.OrdinalIgnoreCase);
     private static long _globalPurgeEpoch;
     private enum ManifestReadState { Ok, IoFailure, Corrupt }
@@ -28,17 +32,113 @@ public static class SessionRecoveryStore
 
     public static bool Enabled { get; set; } = true;
 
+    /// <summary>
+    /// Serializes manifest and snapshot changes with every other KoraKagaz process using the same folder, so two windows
+    /// running as separate processes cannot drop each other's entries. Always taken inside <see cref="SyncRoot"/>.
+    /// </summary>
+    private sealed class CrossProcessLock : IDisposable
+    {
+        private readonly Mutex _mutex;
+        private readonly bool _owned;
+
+        public CrossProcessLock(string dir)
+        {
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(dir).ToUpperInvariant()));
+            _mutex = new Mutex(false, @"Local\KoraKagaz_Recovery_" + Convert.ToHexString(hash, 0, 8));
+            try { _owned = _mutex.WaitOne(TimeSpan.FromSeconds(10)); }
+            catch (AbandonedMutexException) { _owned = true; /* The other process died holding it; every write inside is atomic, so the files are intact */ }
+            if (!_owned)
+            {
+                _mutex.Dispose();
+                throw new IOException("Another KoraKagaz window is still using the recovery folder.");
+            }
+        }
+
+        public void Dispose()
+        {
+            _mutex.ReleaseMutex();
+            _mutex.Dispose();
+        }
+    }
+
+    /// <summary>True while the process that wrote the entry is still running. Its unsaved work is not lost, so nobody else may offer or delete it.</summary>
+    private static bool IsOwnerAlive(RecoveryEntry e)
+    {
+        if (e.OwnerPid <= 0) return false;
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(e.OwnerPid);
+            return !p.HasExited && p.StartTime.ToUniversalTime().Ticks == e.OwnerStartTicks;
+        }
+        catch (ArgumentException) { return false; /* No such process */ }
+        catch (InvalidOperationException) { return false; /* It exited while we looked */ }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            AppLogger.Warn("Recovery", "Could not inspect the process that owns a snapshot; treating it as running", ex.Message);
+            return true;
+        }
+    }
+
+    /// <summary>Snapshots left behind by a process that is no longer running.</summary>
+    public static List<RecoveryEntry> LoadOrphanedEntries(string? customDir = null)
+        => LoadEntries(customDir).Where(e => !IsOwnerAlive(e)).ToList();
+
+    /// <summary>Takes ownership of orphaned snapshots before opening them. Returns only those no other window claimed first.</summary>
+    public static List<RecoveryEntry> ClaimOrphanedEntries(IEnumerable<string> ids, string? customDir = null)
+    {
+        var wanted = ids.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        string dir = customDir ?? DefaultDir;
+        lock (SyncRoot)
+        {
+            using var xp = new CrossProcessLock(dir);
+            List<RecoveryEntry> manifest = LoadEntriesUnlocked(dir, out ManifestReadState state);
+            if (state != ManifestReadState.Ok) return [];
+            var claimed = new List<RecoveryEntry>();
+            for (int i = 0; i < manifest.Count; i++)
+            {
+                if (!wanted.Contains(manifest[i].Id) || IsOwnerAlive(manifest[i])) continue;
+                manifest[i] = manifest[i] with { OwnerPid = Environment.ProcessId, OwnerStartTicks = OwnStartTicks };
+                claimed.Add(manifest[i]);
+            }
+            if (claimed.Count > 0) WriteManifestAtomicUnlocked(dir, manifest);
+            return claimed;
+        }
+    }
+
+    /// <summary>Gives a claimed snapshot back, so it is offered again at the next start instead of waiting for this process to end.</summary>
+    public static void ReleaseClaim(string id, string? customDir = null)
+    {
+        string dir = customDir ?? DefaultDir;
+        try
+        {
+            lock (SyncRoot)
+            {
+                using var xp = new CrossProcessLock(dir);
+                List<RecoveryEntry> manifest = LoadEntriesUnlocked(dir, out ManifestReadState state);
+                int i = manifest.FindIndex(e => e.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                if (state != ManifestReadState.Ok || i < 0) return;
+                manifest[i] = manifest[i] with { OwnerPid = 0, OwnerStartTicks = 0 };
+                WriteManifestAtomicUnlocked(dir, manifest);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Recovery", "Could not release a recovery snapshot; it is offered again once this process ends", ex.Message);
+        }
+    }
+
     private static string SanitizeId(string tabId)
         => string.Concat(tabId.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
 
-    public static void SaveDirtySnapshotAsync(string tabId, string originalPath, string fileName, byte[] pdfBytes, string? customDir = null)
+    /// <summary>Returns false when the document is too large to protect, so the caller can tell the user.</summary>
+    public static bool SaveDirtySnapshotAsync(string tabId, string originalPath, string fileName, byte[] pdfBytes, string? customDir = null)
     {
-        if (!Enabled && customDir is null) return;
-        if (string.IsNullOrWhiteSpace(tabId) || pdfBytes.Length == 0) return;
+        if (!Enabled && customDir is null) return true;
+        if (string.IsNullOrWhiteSpace(tabId) || pdfBytes.Length == 0) return true;
         if (pdfBytes.LongLength > MaxSnapshotBytes)
         {
             AppLogger.Warn("Recovery", $"Crash recovery skipped for '{fileName}' ({pdfBytes.LongLength / (1024 * 1024)} MB exceeds {MaxSnapshotBytes / (1024 * 1024)} MB cap — save frequently with Ctrl+S)");
-            return;
+            return false;
         }
         string safeId = SanitizeId(tabId);
         long capturedTabEpoch, capturedGlobalEpoch;
@@ -48,6 +148,7 @@ public static class SessionRecoveryStore
             capturedGlobalEpoch = _globalPurgeEpoch;
         }
         _ = Task.Run(() => SaveDirtySnapshotCore(safeId, originalPath, fileName, pdfBytes, customDir, capturedTabEpoch, capturedGlobalEpoch));
+        return true;
     }
 
     public static void SaveDirtySnapshot(string tabId, string originalPath, string fileName, byte[] pdfBytes, string? customDir = null)
@@ -56,7 +157,7 @@ public static class SessionRecoveryStore
         if (string.IsNullOrWhiteSpace(tabId) || pdfBytes.Length == 0) return;
         if (pdfBytes.LongLength > MaxSnapshotBytes)
         {
-            AppLogger.Warn("Recovery", $"Crash recovery skipped for '{fileName}' (exceeds 40 MB cap)");
+            AppLogger.Warn("Recovery", $"Crash recovery skipped for '{fileName}' (exceeds {MaxSnapshotBytes / (1024 * 1024)} MB cap)");
             return;
         }
         string safeId = SanitizeId(tabId);
@@ -86,10 +187,21 @@ public static class SessionRecoveryStore
         string dir = customDir ?? DefaultDir;
         try
         {
-            byte[] protectedBlob = DpapiProtect(pdfBytes);
+            // One encryption at a time: each holds several copies of the document in memory. Snapshots overtaken by a newer edit while waiting are dropped.
+            byte[] protectedBlob;
+            lock (SnapshotWriterGate)
+            {
+                lock (SyncRoot)
+                {
+                    if (TabEpochs.GetValueOrDefault(safeId, 0) != expectedTabEpoch || _globalPurgeEpoch != expectedGlobalEpoch)
+                        return;
+                }
+                protectedBlob = DpapiProtect(pdfBytes);
+            }
 
             lock (SyncRoot)
             {
+                using var xp = new CrossProcessLock(dir);
                 // Abort if the tab was saved, closed, or purged while DPAPI encryption ran off-lock.
                 if (TabEpochs.GetValueOrDefault(safeId, 0) != expectedTabEpoch || _globalPurgeEpoch != expectedGlobalEpoch)
                     return;
@@ -105,11 +217,11 @@ public static class SessionRecoveryStore
                         fs.Write(protectedBlob, 0, protectedBlob.Length);
                         fs.Flush(flushToDisk: true);
                     }
-                    File.Move(tmpPath, snapPath, overwrite: true);
+                    SafeFile.CommitTempFile(tmpPath, snapPath);
                 }
                 finally
                 {
-                    if (File.Exists(tmpPath)) { try { File.Delete(tmpPath); } catch (Exception) { /* Best-effort temp file cleanup */ } }
+                    SafeFile.TryDelete(tmpPath, "Recovery");
                 }
 
                 List<RecoveryEntry> manifest = LoadEntriesUnlocked(dir, out ManifestReadState readState);
@@ -119,7 +231,7 @@ public static class SessionRecoveryStore
                     return;
                 }
                 manifest.RemoveAll(e => e.Id.Equals(safeId, StringComparison.OrdinalIgnoreCase));
-                manifest.Add(new RecoveryEntry(safeId, originalPath ?? string.Empty, fileName ?? "Recovered.pdf", snapPath, DateTime.UtcNow));
+                manifest.Add(new RecoveryEntry(safeId, originalPath ?? string.Empty, fileName ?? "Recovered.pdf", snapPath, DateTime.UtcNow, Environment.ProcessId, OwnStartTicks));
                 WriteManifestAtomicUnlocked(dir, manifest);
             }
         }
@@ -157,6 +269,7 @@ public static class SessionRecoveryStore
                 TabEpochs.AddOrUpdate(safeId, 1, (_, cur) => cur + 1);
             try
             {
+                using var xp = new CrossProcessLock(dir);
                 foreach (string safeId in ids)
                 {
                     foreach (string ext in new[] { ".kenc", ".pdf" })
@@ -164,8 +277,7 @@ public static class SessionRecoveryStore
                         string snapPath = Path.Combine(dir, $"{safeId}{ext}");
                         if (File.Exists(snapPath))
                         {
-                            try { File.Delete(snapPath); removed++; }
-                            catch (Exception ex) { AppLogger.Warn("Recovery", $"Could not delete '{safeId}{ext}'", ex.Message); }
+                            if (SafeFile.TryDeleteBool(snapPath, "Recovery")) removed++;
                         }
                     }
                 }
@@ -228,8 +340,7 @@ public static class SessionRecoveryStore
                 {
                     foreach (string f in Directory.EnumerateFiles(dir))
                     {
-                        try { File.Delete(f); removed++; }
-                        catch (Exception ex) { AppLogger.Warn("Recovery", $"Could not delete '{Path.GetFileName(f)}'", ex.Message); }
+                        if (SafeFile.TryDeleteBool(f, "Recovery")) removed++;
                     }
                 }
             }
@@ -241,15 +352,14 @@ public static class SessionRecoveryStore
 
         if (customDir is null)
         {
-            string revDir = Path.Combine(Path.GetTempPath(), "KoraKagaz_Revisions");
+            string revDir = Path.Combine(Path.GetTempPath(), TempCopies.Revisions);
             try
             {
                 if (Directory.Exists(revDir))
                 {
                     foreach (string f in Directory.EnumerateFiles(revDir))
                     {
-                        try { File.Delete(f); removed++; }
-                        catch (Exception ex) { AppLogger.Warn("Recovery", $"Could not delete revision temp '{Path.GetFileName(f)}'", ex.Message); }
+                        if (SafeFile.TryDeleteBool(f, "Recovery")) removed++;
                     }
                 }
             }
@@ -274,11 +384,11 @@ public static class SessionRecoveryStore
                 fs.Write(jsonBytes, 0, jsonBytes.Length);
                 fs.Flush(flushToDisk: true);
             }
-            File.Move(tmp, mfPath, overwrite: true);
+            SafeFile.CommitTempFile(tmp, mfPath);
         }
         finally
         {
-            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ } }
+            SafeFile.TryDelete(tmp, "Recovery");
         }
     }
 
@@ -318,55 +428,35 @@ public static class SessionRecoveryStore
 
     private static byte[] DpapiProtect(byte[] plain)
     {
-        IntPtr inPtr = IntPtr.Zero;
-        IntPtr entPtr = IntPtr.Zero;
+        using SafeHGlobalBuffer inBuf = SafeHGlobalBuffer.FromBytes(plain);
+        using SafeHGlobalBuffer entBuf = SafeHGlobalBuffer.FromBytes(EntropyBytes);
         var outBlob = default(DATA_BLOB);
         try
         {
-            inPtr = Marshal.AllocHGlobal(plain.Length);
-            entPtr = Marshal.AllocHGlobal(EntropyBytes.Length);
-            Marshal.Copy(plain, 0, inPtr, plain.Length);
-            Marshal.Copy(EntropyBytes, 0, entPtr, EntropyBytes.Length);
-            var inBlob = new DATA_BLOB { cbData = plain.Length, pbData = inPtr };
-            var entBlob = new DATA_BLOB { cbData = EntropyBytes.Length, pbData = entPtr };
+            var inBlob = new DATA_BLOB { cbData = plain.Length, pbData = inBuf.Pointer };
+            var entBlob = new DATA_BLOB { cbData = EntropyBytes.Length, pbData = entBuf.Pointer };
             if (!CryptProtectData(ref inBlob, "KoraKagaz Recovery", ref entBlob, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob))
                 throw new InvalidOperationException($"Windows DPAPI encryption failed (Win32 error {Marshal.GetLastWin32Error()}).");
-            byte[] cipher = new byte[outBlob.cbData];
-            Marshal.Copy(outBlob.pbData, cipher, 0, cipher.Length);
-            return cipher;
+            if (outBlob.pbData != IntPtr.Zero) NativeResourceTracker.OnDpapiBlobAcquire();
+            byte[] cipher = new byte[outBlob.cbData]; Marshal.Copy(outBlob.pbData, cipher, 0, cipher.Length); return cipher;
         }
-        finally
-        {
-            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
-            if (inPtr != IntPtr.Zero) Marshal.FreeHGlobal(inPtr);
-            if (entPtr != IntPtr.Zero) Marshal.FreeHGlobal(entPtr);
-        }
+        finally { if (outBlob.pbData != IntPtr.Zero) { LocalFree(outBlob.pbData); NativeResourceTracker.OnDpapiBlobRelease(); } }
     }
 
     private static byte[] DpapiUnprotect(byte[] buffer, int offset, int length)
     {
-        IntPtr inPtr = IntPtr.Zero;
-        IntPtr entPtr = IntPtr.Zero;
+        using SafeHGlobalBuffer inBuf = SafeHGlobalBuffer.FromBytes(buffer, offset, length);
+        using SafeHGlobalBuffer entBuf = SafeHGlobalBuffer.FromBytes(EntropyBytes);
         var outBlob = default(DATA_BLOB);
         try
         {
-            inPtr = Marshal.AllocHGlobal(length);
-            entPtr = Marshal.AllocHGlobal(EntropyBytes.Length);
-            Marshal.Copy(buffer, offset, inPtr, length);
-            Marshal.Copy(EntropyBytes, 0, entPtr, EntropyBytes.Length);
-            var inBlob = new DATA_BLOB { cbData = length, pbData = inPtr };
-            var entBlob = new DATA_BLOB { cbData = EntropyBytes.Length, pbData = entPtr };
+            var inBlob = new DATA_BLOB { cbData = length, pbData = inBuf.Pointer };
+            var entBlob = new DATA_BLOB { cbData = EntropyBytes.Length, pbData = entBuf.Pointer };
             if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, ref entBlob, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob))
                 throw new InvalidOperationException($"Windows DPAPI decryption failed (Win32 error {Marshal.GetLastWin32Error()}).");
-            byte[] plain = new byte[outBlob.cbData];
-            Marshal.Copy(outBlob.pbData, plain, 0, plain.Length);
-            return plain;
+            if (outBlob.pbData != IntPtr.Zero) NativeResourceTracker.OnDpapiBlobAcquire();
+            byte[] plain = new byte[outBlob.cbData]; Marshal.Copy(outBlob.pbData, plain, 0, plain.Length); return plain;
         }
-        finally
-        {
-            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
-            if (inPtr != IntPtr.Zero) Marshal.FreeHGlobal(inPtr);
-            if (entPtr != IntPtr.Zero) Marshal.FreeHGlobal(entPtr);
-        }
+        finally { if (outBlob.pbData != IntPtr.Zero) { LocalFree(outBlob.pbData); NativeResourceTracker.OnDpapiBlobRelease(); } }
     }
 }

@@ -1,8 +1,8 @@
 ; ============================================================================
-; KoraKagaz v2.2.0 — Production Windows Installer Script (Inno Setup 6)
+; KoraKagaz v2.3.0 — Production Windows Installer Script (Inno Setup 6)
 ; ============================================================================
 #define MyAppName      "KoraKagaz"
-#define MyAppVersion   "2.2.0"
+#define MyAppVersion   "2.3.0"
 #define MyAppPublisher "SmartestYeoman"
 #define MyAppExeName   "KoraKagaz.exe"
 #define MyProgId       "KoraKagaz.Document"
@@ -67,6 +67,11 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\DefaultIcon"; 
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associatepdf
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Flags: uninsdeletekey; Tasks: associatepdf
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: none; ValueName: "{#MyProgId}"; Flags: uninsdeletevalue; Tasks: associatepdf
+; Windows 11 Default Apps Capabilities & RegisteredApplications (enables clean UserChoiceLatest .pdf binding)
+Root: HKA; Subkey: "Software\{#MyAppName}\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey; Tasks: associatepdf
+Root: HKA; Subkey: "Software\{#MyAppName}\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Open-source, local-first native PDF studio for Windows"; Flags: uninsdeletekey; Tasks: associatepdf
+Root: HKA; Subkey: "Software\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "{#MyProgId}"; Flags: uninsdeletekey; Tasks: associatepdf
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "Software\{#MyAppName}\Capabilities"; Flags: uninsdeletevalue; Tasks: associatepdf
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

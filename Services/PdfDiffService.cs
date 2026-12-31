@@ -150,7 +150,7 @@ public static class PdfDiffService
             }
             return hash;
         }
-        catch { return 0UL; }
+        catch (Exception ex) { AppLogger.Warn("Compare", "Could not render a page for visual matching; pages may be aligned by size only", ex.Message); return 0UL; }
     }
 
     public static PdfDiffSummary ComputeQuickSummary(PdfEngine left, PdfEngine right)
@@ -496,6 +496,6 @@ public static class PdfDiffService
             PagesCompared: revEng.PageCount,
             TamperedPages: [],
             MaxOutsideChangePercent: Math.Round(maxPct, 4),
-            Summary: $"CLEAN: Checked all {revEng.PageCount} page(s) pixel-for-pixel outside co-signature boxes — 0 shadow alterations detected.");
+            Summary: $"CLEAN: Checked all {Words.N(revEng.PageCount, "page")} pixel-for-pixel outside co-signature boxes — 0 shadow alterations detected.");
     }
 }

@@ -82,6 +82,14 @@ public static partial class PdfSignatureService
     /// <summary>When true, signature verification uses Windows local CRL cache only (zero outbound CRL/OCSP network requests).</summary>
     public static bool StrictOfflineRevocation { get; set; } = false;
 
+    /// <summary>
+    /// Whether the issuers' servers may be asked as soon as a signed document is opened. Off: the bar above the document asks first,
+    /// because such a question tells the issuer when and from where a document was opened.
+    /// </summary>
+    public static bool AlwaysCheckOnline { get; set; }
+
+    internal static bool GoOnlineOnOpening => AlwaysCheckOnline && !StrictOfflineRevocation;
+
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<SignatureVerificationResult>> VerificationCache = new();
 
     public static void InvalidateVerificationCache() => VerificationCache.Clear();
@@ -90,6 +98,35 @@ public static partial class PdfSignatureService
         => !hasRevUrls ? X509RevocationMode.NoCheck
          : (StrictOfflineRevocation || !allowOnlineRevocation) ? X509RevocationMode.Offline
          : X509RevocationMode.Online;
+
+    /// <summary>Whom Windows may call while it checks a certificate. The addresses stand in the certificate, so whoever made the file chose them.</summary>
+    internal enum CertificateLookup
+    {
+        Nobody,
+        /// <summary>Only when the chain already ends at a root this PC trusts. Used when a document is merely opened.</summary>
+        TrustedIssuers,
+        /// <summary>The user asked for the check.</summary>
+        Anybody
+    }
+
+    private static bool BuildChain(X509Chain chain, X509Certificate2 cert, CertificateLookup lookup)
+    {
+        X509ChainPolicy policy = chain.ChainPolicy;
+        if (StrictOfflineRevocation) lookup = CertificateLookup.Nobody;
+        if (lookup == CertificateLookup.TrustedIssuers)
+        {
+            policy.RevocationMode = X509RevocationMode.NoCheck;
+            policy.DisableCertificateDownloads = true;
+            chain.Build(cert);
+            if (chain.ChainElements.Count == 0 || chain.ChainStatus.Any(s => s.Status is X509ChainStatusFlags.UntrustedRoot or X509ChainStatusFlags.PartialChain
+                or X509ChainStatusFlags.NotSignatureValid or X509ChainStatusFlags.ExplicitDistrust))
+                lookup = CertificateLookup.Nobody;
+        }
+        policy.DisableCertificateDownloads = lookup == CertificateLookup.Nobody;
+        policy.RevocationMode = ResolveRevocationMode(CertificateHasRevocationUrls(cert), lookup != CertificateLookup.Nobody);
+        return chain.Build(cert);
+    }
+
     private const int SigHexCapacity = 65536; // 32 KB DER capacity (fits full USB DSC token chains + RFC 3161 TSA token)
 
     [GeneratedRegex(@"(\d+)\s+\d+\s+R", RegexOptions.Compiled)]
@@ -130,7 +167,7 @@ public static partial class PdfSignatureService
     /// <summary>Opens Windows Certificate Manager (certmgr.msc) so the user can inspect or manage trusted roots.</summary>
     public static void OpenWindowsCertificateManager()
     {
-        Process.Start(new ProcessStartInfo("certmgr.msc") { UseShellExecute = true });
+        Outside.Start(new ProcessStartInfo("certmgr.msc") { UseShellExecute = true });
     }
 
     /// <summary>Lists certificates with private keys from Windows CurrentUser\My (includes USB DSC tokens).</summary>
@@ -262,11 +299,7 @@ public static partial class PdfSignatureService
         string signerCn = opts.Certificate.GetNameInfo(X509NameType.SimpleName, false);
         if (string.IsNullOrWhiteSpace(signerCn)) signerCn = opts.Certificate.Subject;
         string issuerCnForCheck = opts.Certificate.GetNameInfo(X509NameType.SimpleName, true);
-        bool needsUnicodeApImage = opts.VisibleRect is not null && (
-            PdfOperations.ContainsNonAscii(signerCn) ||
-            PdfOperations.ContainsNonAscii(opts.Reason) ||
-            PdfOperations.ContainsNonAscii(opts.Location) ||
-            (opts.ShowIssuer && PdfOperations.ContainsNonAscii(issuerCnForCheck)));
+        bool needsUnicodeApImage = opts.VisibleRect is not null && NeedsPicture(signerCn, issuerCnForCheck, opts);
 
         // Collect PAdES-LTV chain certs + OCSP/CRL revocation proofs BEFORE signing so /DSS is embedded
         // inside the SAME signed incremental update (100% ByteRange coverage, 0 bytes after /DocMDP /P 1 lock —
@@ -351,18 +384,21 @@ public static partial class PdfSignatureService
 
         // 2. Optional Visible Appearance Stream (/Subtype /Form)
         double rectL = 0, rectB = 0, rectR = 0, rectT = 0;
+        int turn = 0;
         if (opts.VisibleRect is PdfRect vr && apObjNum > 0)
         {
             rectL = Math.Min(vr.Left, vr.Right);
             rectR = Math.Max(vr.Left, vr.Right);
             rectB = Math.Min(vr.Bottom, vr.Top);
             rectT = Math.Max(vr.Bottom, vr.Top);
-            double minW = targetExistingWidgetObj > 0 ? 64.0 : 140.0;
-            double minH = targetExistingWidgetObj > 0 ? 24.0 : 48.0;
-            double w = Math.Max(minW, rectR - rectL);
-            double h = Math.Max(minH, rectT - rectB);
-            rectR = rectL + w;
-            rectT = rectB + h;
+            // The size as the reader sees it. A box that is too small grows to the right and upwards.
+            turn = PdfOperations.PageTurn(pdfBytes, password, clampedPageIdx);
+            bool onSide = turn % 2 == 1;
+            Size size = SeenSignatureSize(onSide ? new Size(rectT - rectB, rectR - rectL) : new Size(rectR - rectL, rectT - rectB), targetExistingWidgetObj > 0);
+            (double w, double h) = (size.Width, size.Height);
+            (double onPageW, double onPageH) = onSide ? (h, w) : (w, h);
+            if (turn is 1 or 2) rectL = rectR - onPageW; else rectR = rectL + onPageW;
+            if (turn is 2 or 3) rectB = rectT - onPageH; else rectT = rectB + onPageH;
 
             string issuerCn = opts.Certificate.GetNameInfo(X509NameType.SimpleName, true);
             byte[]? unicodeFlateRgb = null;
@@ -382,7 +418,7 @@ public static partial class PdfSignatureService
                 string imgApCmd = $"q\n{Fmt(w)} 0 0 {Fmt(h)} 0 0 cm\n/Im1 Do\nQ\n";
                 byte[] apBytes = Encoding.ASCII.GetBytes(imgApCmd);
                 newOffsets[apObjNum] = ms.Position;
-                WriteAscii($"{apObjNum} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {Fmt(w)} {Fmt(h)}] ");
+                WriteAscii($"{apObjNum} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {Fmt(w)} {Fmt(h)}] {UprightMatrix(turn)}");
                 WriteAscii($"/Resources << /XObject << /Im1 {apImgObjNum} 0 R >> >> /Length {apBytes.Length} >>\nstream\n");
                 ms.Write(apBytes, 0, apBytes.Length);
                 WriteAscii("\nendstream\nendobj\n");
@@ -393,7 +429,7 @@ public static partial class PdfSignatureService
                 byte[] apBytes = Encoding.ASCII.GetBytes(apStream);
 
                 newOffsets[apObjNum] = ms.Position;
-                WriteAscii($"{apObjNum} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {Fmt(w)} {Fmt(h)}] ");
+                WriteAscii($"{apObjNum} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {Fmt(w)} {Fmt(h)}] {UprightMatrix(turn)}");
                 WriteAscii("/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> ");
                 WriteAscii($"/Length {apBytes.Length} >>\nstream\n");
                 ms.Write(apBytes, 0, apBytes.Length);
@@ -489,8 +525,14 @@ public static partial class PdfSignatureService
         var signer = new CmsSigner(SubjectIdentifierType.IssuerAndSerialNumber, opts.Certificate)
         {
             DigestAlgorithm = new Oid("2.16.840.1.101.3.4.2.1"), // SHA-256
-            IncludeOption = X509IncludeOption.WholeChain
+            IncludeOption = X509IncludeOption.EndCertOnly
         };
+        // The whole chain, built here because the signer would fetch missing certificates even in strict offline mode.
+        using var own = new X509Chain();
+        own.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        own.ChainPolicy.DisableCertificateDownloads = StrictOfflineRevocation;
+        own.Build(opts.Certificate);
+        foreach (X509ChainElement link in own.ChainElements.Skip(1)) signer.Certificates.Add(link.Certificate);
         signer.SignedAttributes.Add(new Pkcs9SigningTime(now.UtcDateTime));
         cms.ComputeSignature(signer, opts.SilentPin);
 
@@ -514,6 +556,125 @@ public static partial class PdfSignatureService
         return output;
     }
 
+    internal static int ReadRawSignaturesFromDocLocked(
+        IntPtr doc,
+        List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)> rawSigs)
+    {
+        int count = PdfiumNative.FPDF_GetSignatureCount(doc);
+        for (int i = 0; i < count; i++)
+        {
+            IntPtr sig = PdfiumNative.FPDF_GetSignatureObject(doc, i);
+            if (sig == IntPtr.Zero) continue;
+
+            uint cLen = PdfiumNative.FPDFSignatureObj_GetContents(sig, null, 0);
+            byte[] contents = cLen > 0 ? new byte[cLen] : [];
+            if (cLen > 0) PdfiumNative.FPDFSignatureObj_GetContents(sig, contents, cLen);
+
+            uint brLen = PdfiumNative.FPDFSignatureObj_GetByteRange(sig, null, 0);
+            int[] br = brLen > 0 ? new int[brLen] : [];
+            if (brLen > 0) PdfiumNative.FPDFSignatureObj_GetByteRange(sig, br, brLen);
+
+            string subFilter = ReadAsciiSigProp(sig, PdfiumNative.FPDFSignatureObj_GetSubFilter);
+            string time = ReadAsciiSigProp(sig, PdfiumNative.FPDFSignatureObj_GetTime);
+            string reason = ReadUtf16SigProp(sig, PdfiumNative.FPDFSignatureObj_GetReason);
+
+            rawSigs.Add((contents, br, subFilter, reason, time));
+        }
+        return count;
+    }
+
+    internal static void ScanSignedWidgetsOnPageLocked(
+        IntPtr doc,
+        IntPtr hForm,
+        int pageIndex,
+        List<(int PageIndex, PdfRect? Rect, string FieldName)> sigWidgets)
+    {
+        IntPtr page = PdfiumNative.FPDF_LoadPage(doc, pageIndex);
+        if (page == IntPtr.Zero) return;
+        PdfiumNative.FORM_OnAfterLoadPage(page, hForm);
+        try
+        {
+            int annotCount = PdfiumNative.FPDFPage_GetAnnotCount(page);
+            for (int aIdx = 0; aIdx < annotCount; aIdx++)
+            {
+                IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, aIdx);
+                if (annot == IntPtr.Zero) continue;
+                try
+                {
+                    if (PdfiumNative.FPDFAnnot_GetSubtype(annot) != PdfiumNative.FPDF_ANNOT_WIDGET) continue;
+                    if (PdfiumNative.FPDFAnnot_GetFormFieldType(hForm, annot) != PdfiumNative.FPDF_FORMFIELD_SIGNATURE) continue;
+                    if (!PdfiumNative.FPDFAnnot_HasKey(annot, "V")) continue;
+
+                    PdfRect? vRect = null;
+                    if (PdfiumNative.FPDFAnnot_GetRect(annot, out PdfiumNative.FS_RECTF r))
+                    {
+                        double l = Math.Min(r.Left, r.Right), ri = Math.Max(r.Left, r.Right);
+                        double b = Math.Min(r.Bottom, r.Top), t = Math.Max(r.Bottom, r.Top);
+                        if (ri - l >= 8.0 && t - b >= 8.0)
+                            vRect = new PdfRect(l, t, ri, b);
+                    }
+
+                    string fieldName = string.Empty;
+                    uint fnLen = PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, null, 0);
+                    if (fnLen > 2)
+                    {
+                        var fnBuf = new ushort[fnLen / 2];
+                        uint got = PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, fnBuf, fnLen);
+                        int chars = (int)(got / 2);
+                        while (chars > 0 && fnBuf[chars - 1] == 0) chars--;
+                        if (chars > 0)
+                        {
+                            var ca = new char[chars];
+                            for (int k = 0; k < chars; k++) ca[k] = (char)fnBuf[k];
+                            fieldName = new string(ca);
+                        }
+                    }
+
+                    sigWidgets.Add((pageIndex, vRect, fieldName));
+                }
+                finally
+                {
+                    PdfiumNative.FPDFPage_CloseAnnot(annot);
+                }
+            }
+        }
+        finally
+        {
+            PdfiumNative.FORM_OnBeforeClosePage(page, hForm);
+            PdfiumNative.FPDF_ClosePage(page);
+        }
+    }
+
+    /// <summary>
+    /// Streaming-aware signature verification using an already-open PdfEngine without forcing
+    /// RawBytes LOH retention or allocating a duplicate native PDFium document buffer.
+    /// Runs when a document is opened, so only issuers this PC trusts are ever asked.
+    /// </summary>
+    public static List<SignatureVerificationResult> VerifySignatures(PdfEngine engine, bool allowOnlineRevocation = true)
+    {
+        if (engine is null || engine.SignatureCount <= 0) return [];
+
+        bool effectiveOnline = allowOnlineRevocation && !StrictOfflineRevocation;
+        string docHash = engine.ContentHash;
+        string cacheKey = !string.IsNullOrEmpty(docHash)
+            ? $"{docHash}:{(effectiveOnline ? "open" : "0")}"
+            : string.Empty;
+        if (!string.IsNullOrEmpty(cacheKey) && VerificationCache.TryGetValue(cacheKey, out var cached))
+            return [.. cached];
+
+        var (rawSigs, sigWidgets) = engine.ReadRawSignaturesAndWidgets();
+        if (rawSigs.Count == 0) return [];
+
+        byte[] pdfBytes = engine.ReadFileBytesWithoutCaching();
+        if (pdfBytes.Length == 0) return [];
+        CertificateLookup lookup = effectiveOnline ? CertificateLookup.TrustedIssuers : CertificateLookup.Nobody;
+
+        if (string.IsNullOrEmpty(cacheKey))
+            cacheKey = $"{Convert.ToHexString(SHA256.HashData(pdfBytes))}:{(effectiveOnline ? "open" : "0")}";
+
+        return VerifyExtractedSignatures(pdfBytes, rawSigs, sigWidgets, lookup, cacheKey);
+    }
+
     /// <summary>Inspects and cryptographically verifies every digital signature in the PDF via PDFium + SignedCms + X509Chain.</summary>
     public static List<SignatureVerificationResult> VerifySignatures(byte[] pdfBytes, string? password, bool allowOnlineRevocation = true)
     {
@@ -524,44 +685,23 @@ public static partial class PdfSignatureService
         if (VerificationCache.TryGetValue(cacheKey, out var cached))
             return [.. cached];
 
-        var results = new List<SignatureVerificationResult>();
         var rawSigs = new List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)>();
         var sigWidgets = new List<(int PageIndex, PdfRect? Rect, string FieldName)>();
 
-        IntPtr mem = IntPtr.Zero;
+        SafeHGlobalBuffer? mem = null;
         IntPtr doc = IntPtr.Zero;
         IntPtr hForm = IntPtr.Zero;
         GCHandle ffiPin = default;
         try
         {
-            mem = Marshal.AllocHGlobal(pdfBytes.Length);
-            Marshal.Copy(pdfBytes, 0, mem, pdfBytes.Length);
+            mem = SafeHGlobalBuffer.FromBytes(pdfBytes);
             int count = 0, pageCount = 0;
             lock (PdfiumNative.SyncRoot)
             {
-                doc = PdfiumNative.FPDF_LoadMemDocument(mem, pdfBytes.Length, password);
-                if (doc == IntPtr.Zero) return results;
+                doc = PdfiumNative.FPDF_LoadMemDocument(mem.Pointer, pdfBytes.Length, password);
+                if (doc == IntPtr.Zero) return [];
 
-                count = PdfiumNative.FPDF_GetSignatureCount(doc);
-                for (int i = 0; i < count; i++)
-                {
-                    IntPtr sig = PdfiumNative.FPDF_GetSignatureObject(doc, i);
-                    if (sig == IntPtr.Zero) continue;
-
-                    uint cLen = PdfiumNative.FPDFSignatureObj_GetContents(sig, null, 0);
-                    byte[] contents = cLen > 0 ? new byte[cLen] : [];
-                    if (cLen > 0) PdfiumNative.FPDFSignatureObj_GetContents(sig, contents, cLen);
-
-                    uint brLen = PdfiumNative.FPDFSignatureObj_GetByteRange(sig, null, 0);
-                    int[] br = brLen > 0 ? new int[brLen] : [];
-                    if (brLen > 0) PdfiumNative.FPDFSignatureObj_GetByteRange(sig, br, brLen);
-
-                    string subFilter = ReadAsciiSigProp(sig, PdfiumNative.FPDFSignatureObj_GetSubFilter);
-                    string time = ReadAsciiSigProp(sig, PdfiumNative.FPDFSignatureObj_GetTime);
-                    string reason = ReadUtf16SigProp(sig, PdfiumNative.FPDFSignatureObj_GetReason);
-
-                    rawSigs.Add((contents, br, subFilter, reason, time));
-                }
+                count = ReadRawSignaturesFromDocLocked(doc, rawSigs);
 
                 if (count > 0)
                 {
@@ -579,60 +719,7 @@ public static partial class PdfSignatureService
                 {
                     lock (PdfiumNative.SyncRoot)
                     {
-                        IntPtr page = PdfiumNative.FPDF_LoadPage(doc, p);
-                        if (page == IntPtr.Zero) continue;
-                        PdfiumNative.FORM_OnAfterLoadPage(page, hForm);
-                        try
-                        {
-                            int annotCount = PdfiumNative.FPDFPage_GetAnnotCount(page);
-                            for (int aIdx = 0; aIdx < annotCount; aIdx++)
-                            {
-                                IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, aIdx);
-                                if (annot == IntPtr.Zero) continue;
-                                try
-                                {
-                                    if (PdfiumNative.FPDFAnnot_GetSubtype(annot) != PdfiumNative.FPDF_ANNOT_WIDGET) continue;
-                                    if (PdfiumNative.FPDFAnnot_GetFormFieldType(hForm, annot) != PdfiumNative.FPDF_FORMFIELD_SIGNATURE) continue;
-                                    if (!PdfiumNative.FPDFAnnot_HasKey(annot, "V")) continue;
-
-                                    PdfRect? vRect = null;
-                                    if (PdfiumNative.FPDFAnnot_GetRect(annot, out PdfiumNative.FS_RECTF r))
-                                    {
-                                        double l = Math.Min(r.Left, r.Right), ri = Math.Max(r.Left, r.Right);
-                                        double b = Math.Min(r.Bottom, r.Top), t = Math.Max(r.Bottom, r.Top);
-                                        if (ri - l >= 8.0 && t - b >= 8.0)
-                                            vRect = new PdfRect(l, t, ri, b);
-                                    }
-
-                                    string fieldName = string.Empty;
-                                    uint fnLen = PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, null, 0);
-                                    if (fnLen > 2)
-                                    {
-                                        var fnBuf = new ushort[fnLen / 2];
-                                        uint got = PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, fnBuf, fnLen);
-                                        int chars = (int)(got / 2);
-                                        while (chars > 0 && fnBuf[chars - 1] == 0) chars--;
-                                        if (chars > 0)
-                                        {
-                                            var ca = new char[chars];
-                                            for (int k = 0; k < chars; k++) ca[k] = (char)fnBuf[k];
-                                            fieldName = new string(ca);
-                                        }
-                                    }
-
-                                    sigWidgets.Add((p, vRect, fieldName));
-                                }
-                                finally
-                                {
-                                    PdfiumNative.FPDFPage_CloseAnnot(annot);
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            PdfiumNative.FORM_OnBeforeClosePage(page, hForm);
-                            PdfiumNative.FPDF_ClosePage(page);
-                        }
+                        ScanSignedWidgetsOnPageLocked(doc, hForm, p, sigWidgets);
                     }
                 }
             }
@@ -645,8 +732,20 @@ public static partial class PdfSignatureService
                 if (ffiPin.IsAllocated) ffiPin.Free();
                 if (doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(doc);
             }
-            if (mem != IntPtr.Zero) Marshal.FreeHGlobal(mem);
+            mem?.Dispose();
         }
+
+        return VerifyExtractedSignatures(pdfBytes, rawSigs, sigWidgets, effectiveOnline ? CertificateLookup.Anybody : CertificateLookup.Nobody, cacheKey);
+    }
+
+    private static List<SignatureVerificationResult> VerifyExtractedSignatures(
+        byte[] pdfBytes,
+        List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)> rawSigs,
+        List<(int PageIndex, PdfRect? Rect, string FieldName)> sigWidgets,
+        CertificateLookup lookup,
+        string cacheKey)
+    {
+        var results = new List<SignatureVerificationResult>();
 
         // Map sigObjNum -> FieldName (/T) so multi-page co-signatures bind to their exact widget bounds
         Dictionary<int, string> sigObjToField = BuildSigObjToFieldNameMap(pdfBytes);
@@ -655,7 +754,7 @@ public static partial class PdfSignatureService
         for (int i = 0; i < rawSigs.Count; i++)
         {
             var s = rawSigs[i];
-            SignatureVerificationResult ver = VerifySingleSignature(i + 1, rawSigs.Count, pdfBytes, s.Contents, s.ByteRange, s.SubFilter, s.Reason, s.Time, effectiveOnline);
+            SignatureVerificationResult ver = VerifySingleSignature(i + 1, rawSigs.Count, pdfBytes, s.Contents, s.ByteRange, s.SubFilter, s.Reason, s.Time, lookup);
 
             int matchedIdx = -1;
             int sigObjId = TryFindSigObjNumByByteRange(pdfBytes, s.ByteRange);
@@ -748,7 +847,7 @@ public static partial class PdfSignatureService
                         TryRecordWidget(body);
                 }
             }
-            catch (RegexMatchTimeoutException) { }
+            catch (RegexMatchTimeoutException ex) { AppLogger.Warn("Signatures", "Signature field scan timed out; some field names may be missing", ex.Message); }
         }
         return sigObjToField;
     }
@@ -762,7 +861,7 @@ public static partial class PdfSignatureService
         string subFilter,
         string reason,
         string rawTime,
-        bool allowOnlineRevocation = true)
+        CertificateLookup lookup)
     {
         string signerName = "Signer";
         string issuerName = "Certificate Authority";
@@ -842,7 +941,7 @@ public static partial class PdfSignatureService
                                     if (gapDecoded[zi] != 0) { gapOk = false; break; }
                             }
                         }
-                        catch { gapOk = false; }
+                        catch { /* Fail closed: an unparseable gap counts as a failed integrity check. */ gapOk = false; }
                     }
                 }
                 if (!gapOk)
@@ -909,7 +1008,7 @@ public static partial class PdfSignatureService
                 {
                     if (uattr.Oid.Value == "1.2.840.113549.1.9.16.2.14")
                     {
-                        if (TryVerifyTsaToken(uattr, si, cms.Certificates, out DateTimeOffset tsaDt, out bool tsaTrusted, allowOnlineRevocation, dssEmbeddedCerts))
+                        if (TryVerifyTsaToken(uattr, si, cms.Certificates, out DateTimeOffset tsaDt, out bool tsaTrusted, lookup, dssEmbeddedCerts))
                         {
                             if (tsaTrusted)
                             {
@@ -971,8 +1070,6 @@ public static partial class PdfSignatureService
 
                     using var chain = new X509Chain();
                     chain.ChainPolicy.VerificationTime = (hasVerifiedTsa ? verifyUtc : DateTime.UtcNow).ToLocalTime();
-                    bool hasRevUrls = CertificateHasRevocationUrls(cert);
-                    chain.ChainPolicy.RevocationMode = ResolveRevocationMode(hasRevUrls, allowOnlineRevocation);
                     chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
                     chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(2);
                     foreach (X509Certificate2 extra in cms.Certificates)
@@ -990,7 +1087,7 @@ public static partial class PdfSignatureService
                     }
 
                     bool built;
-                    try { built = chain.Build(cert); }
+                    try { built = BuildChain(chain, cert, lookup); }
                     finally { foreach (X509Certificate2 dc in dssLoadedCerts) dc.Dispose(); }
                     if (built)
                     {
@@ -1048,6 +1145,8 @@ public static partial class PdfSignatureService
                             chainTrusted = false;
                             trustNote = "Certificate chain not rooted in Windows Trusted Root CAs";
                             detailLines.Add("Trust: UNKNOWN — Certificate chain not rooted in Windows Trusted Root CAs (install CCA India / CA root certificate in Windows Trust Store to verify).");
+                            if (lookup == CertificateLookup.TrustedIssuers && statuses.Contains(X509ChainStatusFlags.PartialChain))
+                                detailLines.Add("Some certificates between the signer and the root are missing in this file. Verify Signatures looks for them online.");
                         }
                         else if (unverifiedExpiredClaimedTime && statuses.All(f => f is
                             X509ChainStatusFlags.NotTimeValid or
@@ -1109,9 +1208,9 @@ public static partial class PdfSignatureService
         }
 
         if (isLtvEnabled)
-            detailLines.Add($"LTV: Enabled — Embedded ISO 32000-2 /DSS store ({dssEmbeddedCerts.Count} cert(s), {dssCrlCount} CRL(s), {dssOcspCount} OCSP(s)).");
+            detailLines.Add($"LTV: Enabled — Embedded ISO 32000-2 /DSS store ({Words.N(dssEmbeddedCerts.Count, "cert")}, {Words.N(dssCrlCount, "CRL")}, {Words.N(dssOcspCount, "OCSP")}).");
         else if (dssEmbeddedCerts.Count > 0)
-            detailLines.Add($"LTV: Embedded /DSS certificate store ({dssEmbeddedCerts.Count} cert(s); no online CRL/OCSP response embedded).");
+            detailLines.Add($"LTV: Embedded /DSS certificate store ({Words.N(dssEmbeddedCerts.Count, "cert")}; no online CRL/OCSP response embedded).");
 
         // Strict ISO 32000-2 / CCA 3-State Verdict:
         // INVALID: hash/ByteRange failed, /DocMDP /P 1 lock violated, content altered after signing, revoked, or expired at signing time.
@@ -1383,7 +1482,7 @@ public static partial class PdfSignatureService
             }
             return new DateTimeOffset(yr, mo, dy, hr, mn, sc, offset);
         }
-        catch { return null; }
+        catch { /* Malformed PDF date: shown as unknown rather than guessed. */ return null; }
     }
 
     internal static bool CertificatePermitsDocumentSigning(X509Certificate2 cert, out string reason)
@@ -1434,7 +1533,7 @@ public static partial class PdfSignatureService
         X509Certificate2Collection extraCerts,
         out DateTimeOffset timestamp,
         out bool tsaChainTrusted,
-        bool allowOnlineRevocation = true,
+        CertificateLookup lookup,
         IReadOnlyList<byte[]>? dssEmbeddedCerts = null)
     {
         timestamp = default;
@@ -1453,7 +1552,6 @@ public static partial class PdfSignatureService
                 timestamp = token.TokenInfo.Timestamp;
                 using var tsaChain = new X509Chain();
                 tsaChain.ChainPolicy.VerificationTime = timestamp.LocalDateTime;
-                tsaChain.ChainPolicy.RevocationMode = ResolveRevocationMode(CertificateHasRevocationUrls(tsaCert), allowOnlineRevocation);
                 tsaChain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
                 tsaChain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(2);
                 tsaChain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.8"));
@@ -1468,7 +1566,7 @@ public static partial class PdfSignatureService
                         catch { /* Skip malformed /DSS cert */ }
                     }
                 }
-                try { tsaChainTrusted = tsaChain.Build(tsaCert); }
+                try { tsaChainTrusted = BuildChain(tsaChain, tsaCert, lookup); }
                 finally { foreach (X509Certificate2 x in dssTsaCerts) x.Dispose(); }
                 return true;
             }
@@ -1522,20 +1620,15 @@ public static partial class PdfSignatureService
         if (pdfBytes is null || pdfBytes.Length == 0) return 0;
         lock (PdfiumNative.SyncRoot)
         {
-            IntPtr mem = IntPtr.Zero;
+            SafeHGlobalBuffer? mem = null;
             IntPtr doc = IntPtr.Zero;
             try
             {
-                mem = Marshal.AllocHGlobal(pdfBytes.Length);
-                Marshal.Copy(pdfBytes, 0, mem, pdfBytes.Length);
-                doc = PdfiumNative.FPDF_LoadMemDocument(mem, pdfBytes.Length, password);
+                mem = SafeHGlobalBuffer.FromBytes(pdfBytes);
+                doc = PdfiumNative.FPDF_LoadMemDocument(mem.Pointer, pdfBytes.Length, password);
                 return doc == IntPtr.Zero ? 0 : Math.Max(0, PdfiumNative.FPDF_GetSignatureCount(doc));
             }
-            finally
-            {
-                if (doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(doc);
-                if (mem != IntPtr.Zero) Marshal.FreeHGlobal(mem);
-            }
+            finally { if (doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(doc); mem?.Dispose(); }
         }
     }
 
@@ -1783,6 +1876,7 @@ public static partial class PdfSignatureService
         }
         catch
         {
+            // Undecodable stream: callers treat false as unreadable.
             return false;
         }
     }
@@ -1806,24 +1900,96 @@ public static partial class PdfSignatureService
         return true;
     }
 
+    internal static void ScanUnsignedSignatureFieldsOnPageLocked(
+        IntPtr doc,
+        IntPtr hForm,
+        int pageIndex,
+        List<UnsignedSigFieldInfo> results)
+    {
+        IntPtr page = PdfiumNative.FPDF_LoadPage(doc, pageIndex);
+        if (page == IntPtr.Zero) return;
+        PdfiumNative.FORM_OnAfterLoadPage(page, hForm);
+        IntPtr textPage = IntPtr.Zero;
+        try
+        {
+            int annotCount = PdfiumNative.FPDFPage_GetAnnotCount(page);
+            for (int a = 0; a < annotCount; a++)
+            {
+                IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, a);
+                if (annot == IntPtr.Zero) continue;
+                try
+                {
+                    if (PdfiumNative.FPDFAnnot_GetSubtype(annot) != PdfiumNative.FPDF_ANNOT_WIDGET) continue;
+                    if (PdfiumNative.FPDFAnnot_GetFormFieldType(hForm, annot) != PdfiumNative.FPDF_FORMFIELD_SIGNATURE) continue;
+                    if (PdfiumNative.FPDFAnnot_HasKey(annot, "V")) continue; // already signed
+                    if (!PdfiumNative.FPDFAnnot_GetRect(annot, out PdfiumNative.FS_RECTF r)) continue;
+
+                    string fName = ReadPdfiumUtf16(
+                        (buf, len) => PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, buf, len));
+                    string tooltip = ReadPdfiumUtf16(
+                        (buf, len) => PdfiumNative.FPDFAnnot_GetFormFieldAlternateName(hForm, annot, buf, len));
+
+                    var rect = new PdfRect(Math.Min(r.Left, r.Right), Math.Max(r.Bottom, r.Top), Math.Max(r.Left, r.Right), Math.Min(r.Bottom, r.Top));
+                    if (rect.Right - rect.Left < 4.0 || rect.Top - rect.Bottom < 4.0) continue;
+
+                    string nearby = string.Empty;
+                    if (textPage == IntPtr.Zero)
+                        textPage = PdfiumNative.FPDFText_LoadPage(page);
+                    if (textPage != IntPtr.Zero)
+                    {
+                        double qL = Math.Max(0.0, rect.Left - 56.0);
+                        double qR = rect.Right + 56.0;
+                        double qB = Math.Max(0.0, rect.Bottom - 26.0);
+                        double qT = rect.Top + 44.0;
+                        int needed = PdfiumNative.FPDFText_GetBoundedText(textPage, qL, qT, qR, qB, null, 0);
+                        if (needed > 1 && needed <= 512)
+                        {
+                            var tbuf = new ushort[needed];
+                            int got = PdfiumNative.FPDFText_GetBoundedText(textPage, qL, qT, qR, qB, tbuf, needed);
+                            int len = Math.Min(got, tbuf.Length);
+                            while (len > 0 && tbuf[len - 1] == 0) len--;
+                            if (len > 0)
+                            {
+                                var ca = new char[len];
+                                for (int k = 0; k < len; k++) ca[k] = (char)tbuf[k];
+                                nearby = new string(ca);
+                            }
+                        }
+                    }
+
+                    string finalName = string.IsNullOrWhiteSpace(fName) ? $"Signature_{results.Count + 1}" : fName.Trim();
+                    string cleanTip = tooltip.Trim();
+                    string roleHint = InferSignerRoleHint(finalName, cleanTip, nearby);
+                    results.Add(new UnsignedSigFieldInfo(finalName, pageIndex, rect, cleanTip, roleHint));
+                }
+                finally { PdfiumNative.FPDFPage_CloseAnnot(annot); }
+            }
+        }
+        finally
+        {
+            if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
+            PdfiumNative.FORM_OnBeforeClosePage(page, hForm);
+            PdfiumNative.FPDF_ClosePage(page);
+        }
+    }
+
     /// <summary>Lists all unsigned (empty) /FT /Sig signature placeholder fields across the PDF so users can sign directly into them.</summary>
     public static List<UnsignedSigFieldInfo> ListUnsignedSignatureFields(byte[] pdfBytes, string? password)
     {
         var results = new List<UnsignedSigFieldInfo>();
         if (pdfBytes is null || pdfBytes.Length == 0) return results;
 
-        IntPtr mem = IntPtr.Zero;
+        SafeHGlobalBuffer? mem = null;
         IntPtr doc = IntPtr.Zero;
         IntPtr hForm = IntPtr.Zero;
         GCHandle ffiPin = default;
         try
         {
-            mem = Marshal.AllocHGlobal(pdfBytes.Length);
-            Marshal.Copy(pdfBytes, 0, mem, pdfBytes.Length);
+            mem = SafeHGlobalBuffer.FromBytes(pdfBytes);
             int pageCount;
             lock (PdfiumNative.SyncRoot)
             {
-                doc = PdfiumNative.FPDF_LoadMemDocument(mem, pdfBytes.Length, password);
+                doc = PdfiumNative.FPDF_LoadMemDocument(mem.Pointer, pdfBytes.Length, password);
                 if (doc == IntPtr.Zero) return results;
 
                 var ffi = new PdfiumNative.FPDF_FORMFILLINFO { version = 1 };
@@ -1838,71 +2004,7 @@ public static partial class PdfSignatureService
             {
                 lock (PdfiumNative.SyncRoot)
                 {
-                    IntPtr page = PdfiumNative.FPDF_LoadPage(doc, p);
-                    if (page == IntPtr.Zero) continue;
-                    PdfiumNative.FORM_OnAfterLoadPage(page, hForm);
-                    IntPtr textPage = IntPtr.Zero;
-                    try
-                    {
-                        int annotCount = PdfiumNative.FPDFPage_GetAnnotCount(page);
-                        for (int a = 0; a < annotCount; a++)
-                        {
-                            IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, a);
-                            if (annot == IntPtr.Zero) continue;
-                            try
-                            {
-                                if (PdfiumNative.FPDFAnnot_GetSubtype(annot) != PdfiumNative.FPDF_ANNOT_WIDGET) continue;
-                                if (PdfiumNative.FPDFAnnot_GetFormFieldType(hForm, annot) != PdfiumNative.FPDF_FORMFIELD_SIGNATURE) continue;
-                                if (PdfiumNative.FPDFAnnot_HasKey(annot, "V")) continue; // already signed
-                                if (!PdfiumNative.FPDFAnnot_GetRect(annot, out PdfiumNative.FS_RECTF r)) continue;
-
-                                string fName = ReadPdfiumUtf16(
-                                    (buf, len) => PdfiumNative.FPDFAnnot_GetFormFieldName(hForm, annot, buf, len));
-                                string tooltip = ReadPdfiumUtf16(
-                                    (buf, len) => PdfiumNative.FPDFAnnot_GetFormFieldAlternateName(hForm, annot, buf, len));
-
-                                var rect = new PdfRect(Math.Min(r.Left, r.Right), Math.Max(r.Bottom, r.Top), Math.Max(r.Left, r.Right), Math.Min(r.Bottom, r.Top));
-                                if (rect.Right - rect.Left < 4.0 || rect.Top - rect.Bottom < 4.0) continue;
-
-                                string nearby = string.Empty;
-                                if (textPage == IntPtr.Zero)
-                                    textPage = PdfiumNative.FPDFText_LoadPage(page);
-                                if (textPage != IntPtr.Zero)
-                                {
-                                    double qL = Math.Max(0.0, rect.Left - 56.0);
-                                    double qR = rect.Right + 56.0;
-                                    double qB = Math.Max(0.0, rect.Bottom - 26.0);
-                                    double qT = rect.Top + 44.0;
-                                    int needed = PdfiumNative.FPDFText_GetBoundedText(textPage, qL, qT, qR, qB, null, 0);
-                                    if (needed > 1 && needed <= 512)
-                                    {
-                                        var tbuf = new ushort[needed];
-                                        int got = PdfiumNative.FPDFText_GetBoundedText(textPage, qL, qT, qR, qB, tbuf, needed);
-                                        int len = Math.Min(got, tbuf.Length);
-                                        while (len > 0 && tbuf[len - 1] == 0) len--;
-                                        if (len > 0)
-                                        {
-                                            var ca = new char[len];
-                                            for (int k = 0; k < len; k++) ca[k] = (char)tbuf[k];
-                                            nearby = new string(ca);
-                                        }
-                                    }
-                                }
-
-                                string finalName = string.IsNullOrWhiteSpace(fName) ? $"Signature_{results.Count + 1}" : fName.Trim();
-                                string cleanTip = tooltip.Trim();
-                                string roleHint = InferSignerRoleHint(finalName, cleanTip, nearby);
-                                results.Add(new UnsignedSigFieldInfo(finalName, p, rect, cleanTip, roleHint));
-                            }
-                            finally { PdfiumNative.FPDFPage_CloseAnnot(annot); }
-                        }
-                    }
-                    finally
-                    {
-                        if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
-                        PdfiumNative.FORM_OnBeforeClosePage(page, hForm);
-                        PdfiumNative.FPDF_ClosePage(page);
-                    }
+                    ScanUnsignedSignatureFieldsOnPageLocked(doc, hForm, p, results);
                 }
             }
         }
@@ -1914,7 +2016,7 @@ public static partial class PdfSignatureService
                 if (ffiPin.IsAllocated) ffiPin.Free();
                 if (doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(doc);
             }
-            if (mem != IntPtr.Zero) Marshal.FreeHGlobal(mem);
+            mem?.Dispose();
         }
         return results;
     }
@@ -1943,17 +2045,17 @@ public static partial class PdfSignatureService
         {
             if (string.IsNullOrWhiteSpace(text)) return null;
             string s = Regex.Replace(text, @"\s+", " ").Trim();
-            if (Regex.IsMatch(s, @"(?i)\b(practi[cs]ing\s+(?:chartered\s+accountant|ca|cs|cma|company\s+secretary)|certifying\s+professional)\b")) return "Practising Professional (CA/CS/CMA)";
-            if (Regex.IsMatch(s, @"(?i)\b(statutory\s+auditor|auditor|chartered\s+accountant|ca\s+sign)\b")) return "Auditor / CA";
-            if (Regex.IsMatch(s, @"(?i)\b(company\s+secretary|cs)\b")) return "Company Secretary";
-            if (Regex.IsMatch(s, @"(?i)\b(cost\s+accountant|cma)\b")) return "Cost Accountant";
-            if (Regex.IsMatch(s, @"(?i)\b(managing\s+director|md)\b")) return "Managing Director";
-            if (Regex.IsMatch(s, @"(?i)\b(whole[-\s]?time\s+director|designated\s+partner)\b")) return "Director / Designated Partner";
-            if (Regex.IsMatch(s, @"(?i)\b(director|din\s*[:#\-])\b")) return "Director";
-            if (Regex.IsMatch(s, @"(?i)\b(authori[sz]ed\s+signatory)\b")) return "Authorized Signatory";
-            if (Regex.IsMatch(s, @"(?i)\b(partner)\b")) return "Partner";
-            if (Regex.IsMatch(s, @"(?i)\b(assessee|declarant|taxpayer|applicant|client)\b")) return "Assessee / Client";
-            if (Regex.IsMatch(s, @"(?i)\b(witness)\b")) return "Witness";
+            if (Regex.IsMatch(s, @"(?i)\b(practi[cs]ing\s+(?:chartered\s+accountant|ca|cs|cma|company\s+secretary)|certifying\s+professional)\b", RegexOptions.CultureInvariant)) return "Practising Professional (CA/CS/CMA)";
+            if (Regex.IsMatch(s, @"(?i)\b(statutory\s+auditor|auditor|chartered\s+accountant|ca\s+sign)\b", RegexOptions.CultureInvariant)) return "Auditor / CA";
+            if (Regex.IsMatch(s, @"(?i)\b(company\s+secretary|cs)\b", RegexOptions.CultureInvariant)) return "Company Secretary";
+            if (Regex.IsMatch(s, @"(?i)\b(cost\s+accountant|cma)\b", RegexOptions.CultureInvariant)) return "Cost Accountant";
+            if (Regex.IsMatch(s, @"(?i)\b(managing\s+director|md)\b", RegexOptions.CultureInvariant)) return "Managing Director";
+            if (Regex.IsMatch(s, @"(?i)\b(whole[-\s]?time\s+director|designated\s+partner)\b", RegexOptions.CultureInvariant)) return "Director / Designated Partner";
+            if (Regex.IsMatch(s, @"(?i)\b(director|din\s*[:#\-])\b", RegexOptions.CultureInvariant)) return "Director";
+            if (Regex.IsMatch(s, @"(?i)\b(authori[sz]ed\s+signatory)\b", RegexOptions.CultureInvariant)) return "Authorized Signatory";
+            if (Regex.IsMatch(s, @"(?i)\b(partner)\b", RegexOptions.CultureInvariant)) return "Partner";
+            if (Regex.IsMatch(s, @"(?i)\b(assessee|declarant|taxpayer|applicant|client)\b", RegexOptions.CultureInvariant)) return "Assessee / Client";
+            if (Regex.IsMatch(s, @"(?i)\b(witness)\b", RegexOptions.CultureInvariant)) return "Witness";
             return null;
         }
 
@@ -1975,6 +2077,47 @@ public static partial class PdfSignatureService
 
     /// <summary>Formats timestamp in standard ISO signature stamp format (e.g. "2026.12.19 20:05:12 +05'30'").</summary>
     internal static string FormatIsoStampDate(DateTimeOffset dt) => WindowsDateTime.FormatStampDateTime(dt);
+
+    /// <summary>Turns an appearance the other way, so that it stands upright on a page that is stored sideways.</summary>
+    internal static string UprightMatrix(int turn) => turn switch { 1 => "/Matrix [0 1 -1 0 0 0] ", 2 => "/Matrix [-1 0 0 -1 0 0] ", 3 => "/Matrix [0 -1 1 0 0 0] ", _ => "" };
+
+    /// <summary>A visible signature is never smaller than this, so that it can be read.</summary>
+    internal static Size SeenSignatureSize(Size box, bool ownBox) => new(Math.Max(ownBox ? 64.0 : 140.0, box.Width), Math.Max(ownBox ? 24.0 : 48.0, box.Height));
+
+    /// <summary>Letters outside the standard fonts are drawn as a picture.</summary>
+    private static bool NeedsPicture(string signerCn, string issuerCn, SignatureOptions opts) =>
+        PdfOperations.ContainsNonAscii(signerCn) || PdfOperations.ContainsNonAscii(opts.Reason) || PdfOperations.ContainsNonAscii(opts.Location) || (opts.ShowIssuer && PdfOperations.ContainsNonAscii(issuerCn));
+
+    /// <summary>The visible signature as signing draws it, for previews. The box size is in points.</summary>
+    internal static BitmapSource DrawVisibleSignature(double w, double h, string signerCn, string issuerCn, DateTimeOffset time, SignatureOptions opts, double pixelsPerPoint)
+    {
+        (w, h) = (Math.Max(1, w), Math.Max(1, h));
+        (byte[]? picture, int pw, int ph) = NeedsPicture(signerCn, issuerCn, opts) ? TryRenderUnicodeStampFlateRgb(w, h, signerCn, issuerCn, time, opts) : (null, 0, 0);
+        string draw = picture is null ? BuildVisibleSigAppearanceStream(w, h, signerCn, issuerCn, time, opts) : $"q\n{Fmt(w)} 0 0 {Fmt(h)} 0 0 cm\n/Im1 Do\nQ\n";
+        List<byte[]> parts =
+        [
+            Encoding.ASCII.GetBytes("<< /Type /Catalog /Pages 2 0 R >>"),
+            Encoding.ASCII.GetBytes("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            Encoding.ASCII.GetBytes($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {Fmt(w)} {Fmt(h)}] /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>{(picture is null ? "" : " /XObject << /Im1 5 0 R >>")} >> >>"),
+            Encoding.ASCII.GetBytes($"<< /Length {draw.Length} >>\nstream\n{draw}\nendstream"),
+        ];
+        if (picture is not null)
+            parts.Add([.. Encoding.ASCII.GetBytes($"<< /Type /XObject /Subtype /Image /Width {pw} /Height {ph} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {picture.Length} >>\nstream\n"), .. picture, .. "\nendstream"u8]);
+
+        using var file = new MemoryStream();
+        void Write(string s) => file.Write(Encoding.ASCII.GetBytes(s));
+        Write("%PDF-1.7\n");
+        var at = new List<long>();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            at.Add(file.Position);
+            Write($"{i + 1} 0 obj\n"); file.Write(parts[i]); Write("\nendobj\n");
+        }
+        long table = file.Position;
+        Write($"xref\n0 {parts.Count + 1}\n0000000000 65535 f \n{string.Concat(at.Select(o => $"{o:D10} 00000 n \n"))}trailer << /Size {parts.Count + 1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF");
+        using var engine = PdfEngine.OpenBytes(file.ToArray(), "signature.pdf", "signature.pdf");
+        return engine.RenderPage(0, Math.Max(1, (int)Math.Round(w * pixelsPerPoint)), Math.Max(1, (int)Math.Round(h * pixelsPerPoint)), lcdText: false);
+    }
 
     /// <summary>Renders Hindi / Unicode DSC stamp at 300 DPI using the exact same sober two-column ISO-standard layout.</summary>
     private static (byte[]? FlateRgb, int PxW, int PxH) TryRenderUnicodeStampFlateRgb(
@@ -2306,7 +2449,7 @@ public static partial class PdfSignatureService
         if (!string.IsNullOrWhiteSpace(raw))
         {
             string trimmed = raw.Trim();
-            if (trimmed.StartsWith("<<"))
+            if (trimmed.StartsWith("<<", StringComparison.Ordinal))
             {
                 baseDict = trimmed;
             }
@@ -2318,7 +2461,7 @@ public static partial class PdfSignatureService
                     try
                     {
                         string resolved = ReadObjectBody(pdf, xref, objId);
-                        if (resolved.StartsWith("<<")) baseDict = resolved;
+                        if (resolved.StartsWith("<<", StringComparison.Ordinal)) baseDict = resolved;
                     }
                     catch (Exception ex) { AppLogger.Warn("DSC", "AcroForm indirect dict resolve fallback", ex.Message); }
                 }
@@ -2397,7 +2540,7 @@ public static partial class PdfSignatureService
             if (end >= 2 && t[end - 1] == ')')
                 return UnescapePdfLiteral(t[1..(end - 1)]);
         }
-        if (t.StartsWith('<') && !t.StartsWith("<<"))
+        if (t.StartsWith('<') && !t.StartsWith("<<", StringComparison.Ordinal))
         {
             int close = t.IndexOf('>');
             if (close > 1)
@@ -2413,7 +2556,7 @@ public static partial class PdfSignatureService
                         return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2).TrimEnd('\0');
                     return Encoding.Latin1.GetString(bytes).TrimEnd('\0');
                 }
-                catch { return string.Empty; }
+                catch { /* Malformed string bytes in a signature dictionary: shown as blank. */ return string.Empty; }
             }
         }
         return string.Empty;
@@ -2515,7 +2658,7 @@ public static partial class PdfSignatureService
         string? raw = ExtractDictValue(rootBody, subDictKey);
         if (raw is null) return [];
         string dictText = raw.Trim();
-        if (!dictText.StartsWith("<<"))
+        if (!dictText.StartsWith("<<", StringComparison.Ordinal))
         {
             Match m = IndirectRefRegex().Match(dictText);
             if (m.Success && int.TryParse(m.Groups[1].Value, out int objId))

@@ -35,7 +35,7 @@ public sealed record HardwareProfile(
                 Tier: HardwareTier.Low,
                 TotalMemoryBytes: totalRam,
                 LogicalCores: cores,
-                StreamThresholdBytes: 6L * 1024 * 1024,    // Stream >= 6 MB from disk (avoids 2x RAM copy)
+                StreamThresholdBytes: 2L * 1024 * 1024,    // Stream >= 2 MB from disk (avoids 2x RAM copy on multi-tab opens)
                 DefaultPageCacheBudget: 8,
                 MaxBitmapSidePx: 3072,
                 MultiOpenConcurrency: 1);
@@ -48,7 +48,7 @@ public sealed record HardwareProfile(
                 Tier: HardwareTier.High,
                 TotalMemoryBytes: totalRam,
                 LogicalCores: cores,
-                StreamThresholdBytes: 32L * 1024 * 1024,
+                StreamThresholdBytes: 8L * 1024 * 1024,
                 DefaultPageCacheBudget: 24,
                 MaxBitmapSidePx: 6144,
                 MultiOpenConcurrency: 2);
@@ -59,7 +59,7 @@ public sealed record HardwareProfile(
             Tier: HardwareTier.Mid,
             TotalMemoryBytes: totalRam,
             LogicalCores: cores,
-            StreamThresholdBytes: 14L * 1024 * 1024,
+            StreamThresholdBytes: 4L * 1024 * 1024,
             DefaultPageCacheBudget: 14,
             MaxBitmapSidePx: 4096,
             MultiOpenConcurrency: 2);
@@ -101,6 +101,13 @@ public static class DialogPathMemory
     {
         string dir = ResolvePreferred(LastSaveDirectory, fallbackDir);
         if (!string.IsNullOrEmpty(dir)) dlg.InitialDirectory = dir;
+        // Said while the dialog is still open, not after a long tool has done all its work
+        dlg.FileOk += (_, e) =>
+        {
+            if (SafeFile.WhyNotReplaceable(dlg.FileName) is not { } why) return;
+            e.Cancel = true;
+            System.Windows.MessageBox.Show(why, "Choose Another Name", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+        };
     }
 
     public static void ApplyOutputFolder(OpenFolderDialog dlg, string? fallbackDir = null)
@@ -167,14 +174,14 @@ public static class DialogPathMemory
             string? d = Path.GetDirectoryName(path);
             return CleanExistingDir(d);
         }
-        catch { return string.Empty; }
+        catch { /* Malformed or unreachable remembered folder: the dialog opens at its default. */ return string.Empty; }
     }
 
     private static string CleanExistingDir(string? dir)
     {
         if (string.IsNullOrWhiteSpace(dir)) return string.Empty;
         try { return Directory.Exists(dir) ? dir : string.Empty; }
-        catch { return string.Empty; }
+        catch { /* Malformed or unreachable remembered folder: the dialog opens at its default. */ return string.Empty; }
     }
 
     private static void PersistAsync()
@@ -195,7 +202,10 @@ public static class DialogPathMemory
                     LastOutputDirectory = outDir
                 });
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Settings", "Could not persist remembered dialog directories", ex.Message);
+            }
         });
     }
 }

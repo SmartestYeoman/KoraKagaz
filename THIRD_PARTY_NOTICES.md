@@ -38,3 +38,18 @@ KoraKagaz bundles or depends on the following third-party open-source components
 - **Version:** 3.5.1
 - **License:** MIT
 - **Project URL:** https://github.com/dotnet/Open-XML-SDK
+
+## 8. ONNX Runtime (`onnxruntime.dll`)
+- **Version:** 1.32.0
+- **License:** MIT, Copyright (c) Microsoft Corporation (`LICENSES/ONNXRUNTIME-MIT.txt`; components it contains: `LICENSES/ONNXRUNTIME-THIRD-PARTY.txt`)
+- **Project URL:** https://github.com/microsoft/onnxruntime
+
+## 9. PP-OCR models (`ocrmodels/*.onnx`)
+- **Version:** PP-OCRv6 small (detection, recognition); PP-OCRv5 mobile (Devanagari recognition), in the ONNX form published by RapidOCR
+- **License:** Apache-2.0 (full text at `LICENSES/APACHE-2.0.txt`)
+- **Project URLs:** https://github.com/PaddlePaddle/PaddleOCR | https://github.com/RapidAI/RapidOCR
+
+## 10. Web page only (`docs/`, not part of the app)
+- **Anek Devanagari** typeface (`docs/assets/anek-*.woff2`, reduced to the letters the page needs): SIL Open Font License 1.1, Copyright 2021 The Anek Project Authors (`LICENSES/ANEK-OFL.txt`), https://github.com/EkType/Anek
+- **hairline** 0.5.1, one figure (`docs/assets/riffle.js`): MIT, Copyright (c) 2026 Lucas Marques (`LICENSES/hairline.txt`), https://github.com/lucasmarkes/hairline
+- Made with ideas from **unslop** by Damir Sokolovsky (CC BY 4.0, https://github.com/heydamir/unslop) and **Hallmark** (MIT, https://github.com/nutlope/hallmark); none of their files are included.

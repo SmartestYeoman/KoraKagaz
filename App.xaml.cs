@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -10,10 +10,24 @@ namespace KoraKagaz;
 public partial class App : Application
 {
     private SingleInstanceBus? _singleInstance;
-    private int _errorDialogOpen;
+    internal static volatile bool SimulateNonTestDispatcherModeForTest = false;
 
     private static void RegisterCrimsonSelectionHandlers()
     {
+        // Letting go of the mouse counts only where it was pressed. A double-click in a file dialog closes it at the second press, and
+        // the release then falls on whatever lies behind: the drop area opened the next dialog, a recent file was opened unasked.
+        Window? pressedIn = null;
+        EventManager.RegisterClassHandler(typeof(Window), UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((s, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Left) pressedIn = s as Window;
+        }), handledEventsToo: true);
+        EventManager.RegisterClassHandler(typeof(Window), UIElement.PreviewMouseUpEvent, new MouseButtonEventHandler((s, e) =>
+        {
+            if (e.ChangedButton != MouseButton.Left) return;
+            if (!ReferenceEquals(pressedIn, s)) e.Handled = true;
+            pressedIn = null;
+        }), handledEventsToo: true);
+
         EventManager.RegisterClassHandler(
             typeof(System.Windows.Controls.Primitives.TextBoxBase),
             FrameworkElement.LoadedEvent,
@@ -70,6 +84,28 @@ public partial class App : Application
     /// </summary>
     private static void RegisterSmoothScrollHandlers()
     {
+        // Rows that a smaller window pushed out of sight keep their old width, and a list is as wide as its widest row:
+        // the right end of the visible rows would be cut off
+        EventManager.RegisterClassHandler(typeof(System.Windows.Controls.ListBox), FrameworkElement.SizeChangedEvent, new SizeChangedEventHandler((s, e) =>
+        {
+            if (e.NewSize.Width >= e.PreviousSize.Width || !ReferenceEquals(s, e.OriginalSource)) return;
+            if (RowsOf((DependencyObject)s) is not { Orientation: Orientation.Vertical } rows || VirtualizingPanel.GetScrollUnit((DependencyObject)s) != ScrollUnit.Pixel) return;
+            if (ScrollViewer.GetHorizontalScrollBarVisibility((DependencyObject)s) != ScrollBarVisibility.Disabled) return;
+            foreach (UIElement row in rows.Children)
+                if (row.DesiredSize.Width > rows.ActualWidth) row.Measure(new Size(rows.ActualWidth, double.PositiveInfinity));
+            rows.InvalidateArrange();
+        }));
+
+        static VirtualizingStackPanel? RowsOf(DependencyObject x)
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(x); i++)
+            {
+                DependencyObject part = VisualTreeHelper.GetChild(x, i);
+                if ((part as VirtualizingStackPanel ?? RowsOf(part)) is { } rows) return rows;
+            }
+            return null;
+        }
+
         EventManager.RegisterClassHandler(
             typeof(ScrollViewer),
             FrameworkElement.LoadedEvent,
@@ -133,52 +169,53 @@ public partial class App : Application
     {
         RegisterCrimsonSelectionHandlers();
         RegisterSmoothScrollHandlers();
+#if INCLUDE_QA_TOOLS
+        MethodTrace.StartIfWanted();
+#endif
         WindowsDateTime.Initialize();
         AppLogger.Initialize();
+        _ = Task.Run(() => { UndoSpillStore.PurgeStaleSessions(); TempCopies.DeleteLeftovers(); });
         bool isSelfTest = e.Args.Contains("--self-test", StringComparer.OrdinalIgnoreCase);
         bool isTortureTest = e.Args.Contains("--torture-test", StringComparer.OrdinalIgnoreCase);
         bool isSmokeTest = e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase);
         bool isMcpServer = e.Args.Contains("--mcp-server", StringComparer.OrdinalIgnoreCase);
         bool isCaptureUi = e.Args.Contains("--capture-ui", StringComparer.OrdinalIgnoreCase);
+        bool isUxSpeed = e.Args.Contains("--ux-speed", StringComparer.OrdinalIgnoreCase);
+        bool isBenchCompress = e.Args.Contains("--bench-compress", StringComparer.OrdinalIgnoreCase);
+        bool isQaKillSaveWorker = e.Args.Contains("--qa-kill-save-worker", StringComparer.OrdinalIgnoreCase);
+        bool isQaEditWorker = e.Args.Contains("--qa-edit-worker", StringComparer.OrdinalIgnoreCase);
+        bool isSoakTest = e.Args.Contains("--soak-test", StringComparer.OrdinalIgnoreCase);
+        bool isBenchOcr = e.Args.Contains("--bench-ocr", StringComparer.OrdinalIgnoreCase);
+        bool isRunOps = e.Args.Contains("--run-ops", StringComparer.OrdinalIgnoreCase);
         bool forceNewWindow = e.Args.Contains("--new-window", StringComparer.OrdinalIgnoreCase);
 
         DispatcherUnhandledException += (_, exArgs) =>
         {
-            AppLogger.Error("Dispatcher", "Unhandled UI exception", exArgs.Exception);
-            if (isSelfTest || isTortureTest)
+            bool failFastForTest = (isSelfTest || isTortureTest || isQaKillSaveWorker || isQaEditWorker || isSoakTest || isRunOps) && !SimulateNonTestDispatcherModeForTest;
+            string? crashLogPath = CrashReporter.WriteCrashReport("Dispatcher", exArgs.Exception, isTerminating: failFastForTest);
+            if (failFastForTest)
             {
                 Console.Error.WriteLine("UNHANDLED UI ERROR: " + exArgs.Exception);
                 Shutdown(1);
             }
-            else if (Interlocked.CompareExchange(ref _errorDialogOpen, 1, 0) == 0)
+            else
             {
-                // Re-entrancy guard: a modal box pumps the dispatcher, so a repeating failure (e.g. a timer tick)
-                // would otherwise stack dialogs endlessly. Repeats while one is open are logged only.
-                try
-                {
-                    MessageBox.Show(
-                        $"An unexpected error occurred (logged to Audit Log):\n\n{exArgs.Exception.Message}",
-                        "KoraKagaz Error",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Error);
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _errorDialogOpen, 0);
-                }
+                CrashReporter.ShowFriendlyCrashDialog("Dispatcher", exArgs.Exception, crashLogPath);
             }
             exArgs.Handled = true;
         };
 
         AppDomain.CurrentDomain.UnhandledException += (_, domArgs) =>
         {
-            if (domArgs.ExceptionObject is Exception ex)
-                AppLogger.Error("AppDomain", "Fatal unhandled exception", ex);
+            Exception? ex = domArgs.ExceptionObject as Exception;
+            string? extra = ex is null ? $"Non-CLS exception object: {domArgs.ExceptionObject}" : null;
+            CrashReporter.WriteCrashReport("AppDomain", ex, isTerminating: domArgs.IsTerminating, extraContext: extra);
+            AppLogger.Flush();
         };
 
         TaskScheduler.UnobservedTaskException += (_, taskArgs) =>
         {
-            AppLogger.Error("TaskScheduler", "Unobserved background task exception", taskArgs.Exception);
+            CrashReporter.WriteCrashReport("TaskScheduler", taskArgs.Exception, isTerminating: false);
             taskArgs.SetObserved();
         };
 
@@ -221,16 +258,31 @@ public partial class App : Application
                 singleTarget.Show();
             }
             SingleInstanceBus.BringWindowToForeground(singleTarget);
-            foreach (string p in pdfs)
+            if (pdfs.Count == 1)
             {
-                try { singleTarget.OpenPdfFile(p); }
-                catch (Exception openEx) { AppLogger.Error("Open", $"Failed to open incoming PDF '{Path.GetFileName(p)}'", openEx); }
+                try { singleTarget.OpenPdfFile(pdfs[0]); }
+                catch (Exception openEx) { AppLogger.Error("Open", $"Failed to open incoming PDF '{Path.GetFileName(pdfs[0])}'", openEx); }
+            }
+            else
+            {
+                _ = singleTarget.OpenPdfFilesAsync(pdfs);
             }
         }
 
+        var pendingBatchPaths = new List<string>();
+        var ipcBatchTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(95) };
+        ipcBatchTimer.Tick += (_, _) =>
+        {
+            ipcBatchTimer.Stop();
+            if (pendingBatchPaths.Count == 0) return;
+            var batch = new List<string>(pendingBatchPaths);
+            pendingBatchPaths.Clear();
+            HandleIncomingPaths(batch);
+        };
+
         try
         {
-            if (!isSelfTest && !isTortureTest && !isSmokeTest && !isCaptureUi && !forceNewWindow)
+            if (!isSelfTest && !isTortureTest && !isQaKillSaveWorker && !isQaEditWorker && !isSmokeTest && !isCaptureUi && !isUxSpeed && !isBenchCompress && !isBenchOcr && !isRunOps && !isMcpServer && !forceNewWindow)
             {
                 _singleInstance = new SingleInstanceBus();
                 if (_singleInstance.CanForwardToPrimary && SingleInstanceBus.TryForwardArgsToRunningInstance(e.Args))
@@ -238,11 +290,25 @@ public partial class App : Application
                     Shutdown(0);
                     return;
                 }
-                // Enqueue first, then schedule UI drain once ready -> guarantees strict FIFO order with zero race or shutdown deadlock
+                // Coalesce multi-file Explorer bursts (10+ PDFs launched at once) into a single batched OpenPdfFilesAsync pass
                 void DrainPipeQueueOnUi()
                 {
+                    bool added = false;
                     while (pipeQueue.TryDequeue(out var batch))
-                        HandleIncomingPaths(batch);
+                    {
+                        if (batch.Count == 0)
+                        {
+                            HandleIncomingPaths(batch);
+                            continue;
+                        }
+                        pendingBatchPaths.AddRange(batch);
+                        added = true;
+                    }
+                    if (added)
+                    {
+                        ipcBatchTimer.Stop();
+                        ipcBatchTimer.Start();
+                    }
                 }
 
                 _singleInstance.StartListening(paths =>
@@ -259,7 +325,6 @@ public partial class App : Application
             if (isMcpServer)
             {
                 int mcpCode = KoraKagazMcpServer.RunStdioCli(e.Args);
-                PdfiumLifetime.Shutdown();
                 Shutdown(mcpCode);
                 return;
             }
@@ -275,7 +340,6 @@ public partial class App : Application
                 Console.WriteLine(ok
                     ? $"PASS: KoraKagaz v{AppUpdaterService.CurrentVersion} smoke-test OK ({qpdfDetail})."
                     : $"FAIL: {depRep.Summary} | QPDF: {qpdfDetail}");
-                PdfiumLifetime.Shutdown();
                 Shutdown(ok ? 0 : 1);
                 return;
             }
@@ -283,8 +347,7 @@ public partial class App : Application
 #if INCLUDE_QA_TOOLS
             if (isSelfTest)
             {
-                int code = SelfTest.Run();
-                PdfiumLifetime.Shutdown();
+                int code = SelfTest.Run(e.Args);
                 Shutdown(code);
                 return;
             }
@@ -292,8 +355,84 @@ public partial class App : Application
             if (isTortureTest)
             {
                 int code = TortureSuite.RunCli();
-                PdfiumLifetime.Shutdown();
                 Shutdown(code);
+                return;
+            }
+
+            if (isSoakTest)
+            {
+                int iters = 500;
+                int sIdx = Array.FindIndex(e.Args, a => a.Equals("--soak-test", StringComparison.OrdinalIgnoreCase));
+                if (sIdx >= 0 && sIdx + 1 < e.Args.Length && int.TryParse(e.Args[sIdx + 1], out int parsed) && parsed > 0) iters = parsed;
+                int code = SelfTest.RunNativeSoakTest(iters);
+                Shutdown(code);
+                return;
+            }
+
+            if (isQaKillSaveWorker)
+            {
+                int idx = Array.FindIndex(e.Args, a => a.Equals("--qa-kill-save-worker", StringComparison.OrdinalIgnoreCase));
+                string targetPath = idx >= 0 && idx + 1 < e.Args.Length ? e.Args[idx + 1] : string.Empty;
+                string readySignalPath = idx >= 0 && idx + 2 < e.Args.Length ? e.Args[idx + 2] : string.Empty;
+                int code = SelfTest.RunKillSaveWorker(targetPath, readySignalPath);
+                Shutdown(code);
+                return;
+            }
+
+            if (isQaEditWorker)
+            {
+                int idx = Array.FindIndex(e.Args, a => a.Equals("--qa-edit-worker", StringComparison.OrdinalIgnoreCase));
+                int code = idx + 2 < e.Args.Length ? SelfTest.RunEditWorker(e.Args[idx + 1], e.Args[idx + 2]) : 2;
+                Shutdown(code);
+                return;
+            }
+
+            if (isBenchCompress)
+            {
+                string outDir = Path.Combine(Path.GetTempPath(), "kk_bench");
+                Directory.CreateDirectory(outDir);
+                foreach (string file in e.Args.Where(a => !a.StartsWith("--") && File.Exists(a)))
+                {
+                    byte[] raw = File.ReadAllBytes(file);
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    var prof = PdfStreamDeduplicator.AnalyzeProfileFromBytes(raw, null);
+                    var swL = System.Diagnostics.Stopwatch.StartNew();
+                    var resL = PdfOperations.CompressLossless(raw, null);
+                    swL.Stop();
+                    var swB = System.Diagnostics.Stopwatch.StartNew();
+                    var resB = PdfOperations.CompressSmart(raw, null, 150, 72);
+                    swB.Stop();
+                    var swS = System.Diagnostics.Stopwatch.StartNew();
+                    var resS = PdfOperations.CompressSmart(raw, null, 110, 60);
+                    swS.Stop();
+                    SafeFile.WritePdfBytes(Path.Combine(outDir, name + "_lossless.pdf"), resL.Bytes);
+                    SafeFile.WritePdfBytes(Path.Combine(outDir, name + "_balanced.pdf"), resB.Bytes);
+                    SafeFile.WritePdfBytes(Path.Combine(outDir, name + "_smallest.pdf"), resS.Bytes);
+                    Console.WriteLine(
+                        $"{Path.GetFileName(file)} | {raw.LongLength / 1024.0:F1} KB | Profile={prof.Kind} ({prof.Label}) | " +
+                        $"Lossless={resL.CompressedBytes / 1024.0:F1} KB ({swL.ElapsedMilliseconds}ms) | " +
+                        $"Balanced={resB.CompressedBytes / 1024.0:F1} KB ({swB.ElapsedMilliseconds}ms) | " +
+                        $"Smallest={resS.CompressedBytes / 1024.0:F1} KB ({swS.ElapsedMilliseconds}ms)");
+                }
+                Shutdown(0);
+                return;
+            }
+
+            if (isBenchOcr)
+            {
+                _ = RunBenchOcrAndExitAsync(e.Args);
+                return;
+            }
+
+            if (isRunOps)
+            {
+                _ = RunOpsAndExitAsync(e.Args);
+                return;
+            }
+
+            if (isUxSpeed)
+            {
+                _ = RunUxSpeedAndExitAsync(e.Args);
                 return;
             }
 
@@ -304,10 +443,9 @@ public partial class App : Application
                 return;
             }
 #else
-            if (isSelfTest || isTortureTest || isCaptureUi)
+            if (isSelfTest || isTortureTest || isCaptureUi || isUxSpeed || isBenchCompress || isBenchOcr || isQaKillSaveWorker || isQaEditWorker || isSoakTest || isRunOps)
             {
                 Console.Error.WriteLine("QA tools are stripped from production binaries. Use --smoke-test or build with -p:IncludeQaTools=true.");
-                PdfiumLifetime.Shutdown();
                 Shutdown(2);
                 return;
             }
@@ -337,6 +475,85 @@ public partial class App : Application
     }
 
 #if INCLUDE_QA_TOOLS
+    /// <summary>--bench-ocr --out DIR [--lang TAG] [--pages N] file.pdf... : runs the real OCR pipeline on up to N evenly spaced pages per file; writes DIR/&lt;file&gt;__p&lt;page&gt;.txt for external scoring.</summary>
+    private async Task RunUxSpeedAndExitAsync(string[] args)
+    {
+        int code = 1;
+        try { code = await UxSpeed.RunAsync(args); }
+        catch (Exception ex) { Console.Error.WriteLine("UX SPEED FAIL: " + ex); }
+        finally { Shutdown(code); }
+    }
+
+    private async Task RunBenchOcrAndExitAsync(string[] args)
+    {
+        int code = 0;
+        try
+        {
+            string Opt(string k, string d) { int i = Array.FindIndex(args, a => a.Equals(k, StringComparison.OrdinalIgnoreCase)); return i >= 0 && i + 1 < args.Length ? args[i + 1] : d; }
+            string outDir = Opt("--out", Path.Combine(Path.GetTempPath(), "kk_ocr"));
+            string? lang = Opt("--lang", ""); if (lang.Length == 0) lang = null;
+            if (lang?.StartsWith("ppocr:", StringComparison.OrdinalIgnoreCase) == false || Environment.GetEnvironmentVariable("KK_OLD_OCR") == "1") PdfOcrService.UsePpOcr = false;
+            if (int.TryParse(Environment.GetEnvironmentVariable("KK_FIND_SIDE"), out int findSide)) PpOcrEngine.FindSide = findSide;
+            if (int.TryParse(Environment.GetEnvironmentVariable("KK_SHORTEST_STRIP"), out int strip)) PpOcrEngine.ShortestStrip = strip;
+            if (int.TryParse(Environment.GetEnvironmentVariable("KK_SMALL_LINE"), out int small)) PpOcrEngine.SmallLine = small;
+            if (int.TryParse(Environment.GetEnvironmentVariable("KK_MARGIN"), out int margin)) PpOcrEngine.Margin = margin;
+            if (int.TryParse(Environment.GetEnvironmentVariable("KK_RENDER"), out int side)) PpOcrEngine.RenderSide = side;
+            if (float.TryParse(Environment.GetEnvironmentVariable("KK_MIN_SCORE"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float least)) PpOcrEngine.MinLineScore = least;
+            int cap = int.TryParse(Opt("--pages", "3"), out int c) ? c : 3;
+            Directory.CreateDirectory(outDir);
+            var files = args.Where(a => !a.StartsWith("--") && File.Exists(a) && a.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (string file in files)
+            {
+                try
+                {
+                    byte[] bytes = File.ReadAllBytes(file);
+                    int n;
+                    using (var eng = PdfEngine.OpenBytes(bytes, "b.pdf", "b.pdf", null)) n = eng.PageCount;
+                    var pages = new List<int>();
+                    if (n <= cap) pages.AddRange(Enumerable.Range(0, n));
+                    else for (int k = 0; k < cap; k++) pages.Add((int)((long)k * (n - 1) / Math.Max(1, cap - 1)));
+                    foreach (int p in pages.Distinct())
+                    {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        if (Environment.GetEnvironmentVariable("KK_WORDS") == "1")
+                        {
+                            using var eng = PdfEngine.OpenBytes(bytes, "b.pdf", "b.pdf", null);
+                            OcrPageResult page = await Task.Run(() => PdfOcrService.RecognizePageAsync(eng, p, lang));
+                            OcrNumberCheck.UnsureBelow = 0;
+                            var reasons = OcrNumberCheck.Check(page).ToDictionary(d => (object)d.Word, d => d.Reason, ReferenceEqualityComparer.Instance);
+                            SafeFile.WriteText(Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(file)}__p{p + 1}.tsv"), string.Join("\n", page.Words.Select(w =>
+                                $"{w.Text}\t{w.Confidence.ToString("F4", System.Globalization.CultureInfo.InvariantCulture)}\t{reasons.GetValueOrDefault(w)}")), new System.Text.UTF8Encoding(false));
+                            Console.WriteLine($"OK {Path.GetFileNameWithoutExtension(file)} p{p + 1} {page.Words.Count} chars {sw.ElapsedMilliseconds}ms");
+                            continue;
+                        }
+                        string text = await Task.Run(() => PdfOcrService.ExtractOcrTextAsync(bytes, null, new[] { p }, lang));
+                        int nl = text.IndexOf('\n');
+                        if (text.StartsWith("--- Page") && nl >= 0) text = text[(nl + 1)..];
+                        string stem = Path.GetFileNameWithoutExtension(file);
+                        SafeFile.WriteText(Path.Combine(outDir, $"{stem}__p{p + 1}.txt"), text, new System.Text.UTF8Encoding(false));
+                        Console.WriteLine($"OK {stem} p{p + 1} {text.Length} chars {sw.ElapsedMilliseconds}ms h={PpOcrEngine.LastLineHeight:F1}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    code = 1;
+                    AppLogger.Error("BenchOcr", file, ex);
+                    Console.WriteLine($"FAIL {Path.GetFileName(file)}: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) { code = 1; Console.WriteLine("BENCH FAIL: " + ex); }
+        finally { Shutdown(code); }
+    }
+
+    private async Task RunOpsAndExitAsync(string[] args)
+    {
+        int code = 3;
+        try { code = await OpRunner.RunCliAsync(args); }
+        catch (Exception ex) { Console.Error.WriteLine("RUN-OPS FAIL: " + ex); }
+        finally { Shutdown(code); }
+    }
+
     private async Task RunCaptureAndExitAsync(string? targetPdf)
     {
         int code = 1;
@@ -352,7 +569,6 @@ public partial class App : Application
         }
         finally
         {
-            PdfiumLifetime.Shutdown();
             Shutdown(code);
         }
     }
@@ -360,9 +576,14 @@ public partial class App : Application
 
     private void OnExit(object sender, ExitEventArgs e)
     {
-        AppLogger.Info("App", "KoraKagaz exiting");
+        AppLogger.Info("App", $"KoraKagaz exiting (ExitCode={e.ApplicationExitCode})");
+        WindowsDateTime.Shutdown();
+        UndoSpillStore.Shutdown();
+        TempCopies.DeleteOwn();
         _singleInstance?.Dispose();
         _singleInstance = null;
-        PdfiumLifetime.Shutdown();
+        // PDFium stays loaded. OCR, compression or the AI connector may still be reading a page on another thread, and
+        // unloading it under them ends the app with a crash. Windows frees the memory when the process ends.
+        AppLogger.Flush();
     }
 }

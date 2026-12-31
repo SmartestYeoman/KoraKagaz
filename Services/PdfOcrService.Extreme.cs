@@ -474,7 +474,7 @@ public static partial class PdfOcrService
         List<OcrWordBox> target)
     {
         string txt = word.Text.Trim();
-        if (txt.Length < 5)
+        if (txt.Length < 5 || word.Turn != 0)
         {
             target.Add(word with { Text = txt });
             return;
@@ -529,8 +529,8 @@ public static partial class PdfOcrService
         double rightX = Math.Min(word.X + word.Width - 2.0, splitX + 0.5);
         double rightW = Math.Max(2.0, (word.X + word.Width) - rightX);
 
-        target.Add(new OcrWordBox(leftTok, word.X, word.Y, leftW, word.Height));
-        SplitGluedWordBoxInto(new OcrWordBox(rightTok, rightX, word.Y, rightW, word.Height), normalizedBgra, pxW, pxH, hasImg, target);
+        target.Add(new OcrWordBox(leftTok, word.X, word.Y, leftW, word.Height, 0, word.Confidence));
+        SplitGluedWordBoxInto(new OcrWordBox(rightTok, rightX, word.Y, rightW, word.Height, 0, word.Confidence), normalizedBgra, pxW, pxH, hasImg, target);
     }
 
     private static OcrWordBox TrimWordBoxToInk(OcrWordBox wb, byte[] bgra, int pxW, int pxH)

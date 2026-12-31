@@ -2,13 +2,12 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 
 namespace KoraKagaz;
 
 /// <summary>
-/// Global motion gate and minimal native WPF render-thread transitions for KoraKagaz Swiss Folio.
-/// Native WPF render-thread transitions only — no UI-thread tick loops or software-rasterized caches,
-/// degrading to instant snaps when ReducedMotion, OS reduced-animation, or UI audit capture is active.
+/// Short transitions (about a tenth of a second) that move only position and opacity.
 /// </summary>
 public static class MotionEffects
 {
@@ -17,13 +16,32 @@ public static class MotionEffects
 
     public static bool Enabled => !ReducedMotion && !SuppressForAudit && SystemParameters.ClientAreaAnimation;
 
+    private static readonly CubicEase EaseOut = Freeze(new CubicEase { EasingMode = EasingMode.EaseOut });
+    private static readonly SineEase SmoothSine = Freeze(new SineEase { EasingMode = EasingMode.EaseInOut });
     private static readonly QuarticEase RibbonEase = Freeze(new QuarticEase { EasingMode = EasingMode.EaseOut });
-    private static readonly CubicEase SoftEase = Freeze(new CubicEase { EasingMode = EasingMode.EaseOut });
+
+
+    // Palette constants for crisp studio paper vector stages (warm cotton paper + velvety WCAG-safe ink)
+    private static readonly Color Vermilion = Color.FromRgb(0xB8, 0x22, 0x32);
 
     private static T Freeze<T>(T obj) where T : Freezable { obj.Freeze(); return obj; }
 
-    /// <summary>Smoothly glides a crimson selection ribbon along X or Y using native WPF QuarticEase Out (interruptible).</summary>
-    public static void GlideRibbon(TranslateTransform tx, DependencyProperty axisProp, double to, int durationMs = 170, bool instant = false)
+
+    /// <summary>Snappy, silky 60fps loop (default ~1.15s half-cycle — ~2x livelier than old 2.4s loops).</summary>
+    private static DoubleAnimation SmoothLoop(double from, double to, double seconds, double beginSec = 0, bool autoReverse = true)
+    {
+        var a = new DoubleAnimation(from, to, TimeSpan.FromSeconds(seconds))
+        {
+            BeginTime = TimeSpan.FromSeconds(beginSec),
+            AutoReverse = autoReverse,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = SmoothSine
+        };
+        Timeline.SetDesiredFrameRate(a, 60);
+        return a;
+    }
+
+    public static void GlideRibbon(TranslateTransform tx, DependencyProperty axisProp, double to, int durationMs = 95, bool instant = false)
     {
         if (instant || !Enabled || durationMs <= 0)
         {
@@ -31,18 +49,26 @@ public static class MotionEffects
             tx.SetValue(axisProp, to);
             return;
         }
-
-        var anim = new DoubleAnimation
-        {
-            To = to,
-            Duration = TimeSpan.FromMilliseconds(durationMs),
-            EasingFunction = RibbonEase
-        };
+        var anim = new DoubleAnimation { To = to, Duration = TimeSpan.FromMilliseconds(durationMs), EasingFunction = RibbonEase };
+        Timeline.SetDesiredFrameRate(anim, 60);
         tx.BeginAnimation(axisProp, anim, HandoffBehavior.SnapshotAndReplace);
     }
 
-    /// <summary>Smoothly updates a progress bar width (e.g. active folder tab top-edge reading progress).</summary>
-    public static void AnimateWidth(FrameworkElement? element, double toWidth, int durationMs = 170)
+    public static void AnimateScaleX(ScaleTransform sx, double toScale, int durationMs = 140)
+    {
+        double clamped = Math.Clamp(toScale, 0.0, 1.0);
+        if (!Enabled || durationMs <= 0)
+        {
+            sx.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            sx.ScaleX = clamped;
+            return;
+        }
+        var anim = new DoubleAnimation { To = clamped, Duration = TimeSpan.FromMilliseconds(durationMs), EasingFunction = RibbonEase };
+        Timeline.SetDesiredFrameRate(anim, 60);
+        sx.BeginAnimation(ScaleTransform.ScaleXProperty, anim, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    public static void AnimateWidth(FrameworkElement? element, double toWidth, int durationMs = 95)
     {
         if (element is null) return;
         double clamped = Math.Max(0.0, toWidth);
@@ -52,13 +78,12 @@ public static class MotionEffects
             element.Width = clamped;
             return;
         }
-
         var anim = new DoubleAnimation(clamped, TimeSpan.FromMilliseconds(durationMs)) { EasingFunction = RibbonEase };
+        Timeline.SetDesiredFrameRate(anim, 60);
         element.BeginAnimation(FrameworkElement.WidthProperty, anim, HandoffBehavior.SnapshotAndReplace);
     }
 
-    /// <summary>Subtle 4px vertical fade-in for transient overlays and cards.</summary>
-    public static void FadeSlideIn(FrameworkElement element, double fromY = 4.0, int durationMs = 120)
+    public static void FadeSlideIn(FrameworkElement element, double fromY = 6.0, int durationMs = 100, int delayMs = 0)
     {
         if (!Enabled || durationMs <= 0)
         {
@@ -72,239 +97,175 @@ public static class MotionEffects
             return;
         }
 
-        TranslateTransform? tx = element.RenderTransform as TranslateTransform;
-        if (tx is null && (element.RenderTransform is null || ReferenceEquals(element.RenderTransform, Transform.Identity)))
-        {
-            tx = new TranslateTransform(0, 0);
-            element.RenderTransform = tx;
-        }
+        TranslateTransform tx = EnsureTranslateTransform(element);
+        element.Opacity = 0.0;
+        tx.Y = fromY;
 
-        var dur = TimeSpan.FromMilliseconds(durationMs);
-        var opAnim = new DoubleAnimation(0.0, 1.0, dur) { EasingFunction = SoftEase };
-        element.BeginAnimation(UIElement.OpacityProperty, opAnim, HandoffBehavior.SnapshotAndReplace);
-        if (tx is not null)
-        {
-            var yAnim = new DoubleAnimation(fromY, 0.0, dur) { EasingFunction = SoftEase };
-            tx.BeginAnimation(TranslateTransform.YProperty, yAnim, HandoffBehavior.SnapshotAndReplace);
-        }
+        TimeSpan begin = TimeSpan.FromMilliseconds(delayMs);
+        TimeSpan dur = TimeSpan.FromMilliseconds(durationMs);
+        var op = new DoubleAnimation(0.0, 1.0, dur) { BeginTime = begin, EasingFunction = EaseOut };
+        var mv = new DoubleAnimation(fromY, 0.0, dur) { BeginTime = begin, EasingFunction = EaseOut };
+        Timeline.SetDesiredFrameRate(op, 60);
+        Timeline.SetDesiredFrameRate(mv, 60);
+        element.BeginAnimation(UIElement.OpacityProperty, op, HandoffBehavior.SnapshotAndReplace);
+        tx.BeginAnimation(TranslateTransform.YProperty, mv, HandoffBehavior.SnapshotAndReplace);
     }
 
-    /// <summary>Restrained 3.2s ambient breathing glow on Home Hero; pauses cleanly when Home is hidden.</summary>
-    public static void PulseOpacity(UIElement? element, bool active, double minOpacity = 0.36, double maxOpacity = 0.80, int durationMs = 3200)
+    public static void PopInFromRight(FrameworkElement element, double fromX = 8.0, int durationMs = 105)
     {
-        if (element is null) return;
-        if (!active || !Enabled || durationMs <= 0)
+        if (!Enabled || durationMs <= 0)
         {
             element.BeginAnimation(UIElement.OpacityProperty, null);
-            element.Opacity = active ? 0.52 : minOpacity;
+            element.Opacity = 1.0;
+            element.RenderTransform = Transform.Identity;
             return;
         }
 
-        var anim = new DoubleAnimation(minOpacity, maxOpacity, TimeSpan.FromMilliseconds(durationMs))
-        {
-            AutoReverse = true,
-            RepeatBehavior = RepeatBehavior.Forever,
-            EasingFunction = SoftEase
-        };
-        element.BeginAnimation(UIElement.OpacityProperty, anim, HandoffBehavior.SnapshotAndReplace);
+        var tx = new TranslateTransform(fromX, 0);
+        var sc = new ScaleTransform(0.988, 0.988);
+        var tg = new TransformGroup();
+        tg.Children.Add(sc);
+        tg.Children.Add(tx);
+        element.RenderTransformOrigin = new Point(0.5, 0.5);
+        element.RenderTransform = tg;
+        element.Opacity = 0.0;
+
+        TimeSpan dur = TimeSpan.FromMilliseconds(durationMs);
+        var op = new DoubleAnimation(0, 1, dur) { EasingFunction = EaseOut };
+        var mx = new DoubleAnimation(fromX, 0, dur) { EasingFunction = EaseOut };
+        var sx = new DoubleAnimation(0.988, 1.0, dur) { EasingFunction = EaseOut };
+        var sy = new DoubleAnimation(0.988, 1.0, dur) { EasingFunction = EaseOut };
+        Timeline.SetDesiredFrameRate(op, 60);
+        Timeline.SetDesiredFrameRate(mx, 60);
+        Timeline.SetDesiredFrameRate(sx, 60);
+        Timeline.SetDesiredFrameRate(sy, 60);
+        element.BeginAnimation(UIElement.OpacityProperty, op);
+        tx.BeginAnimation(TranslateTransform.XProperty, mx);
+        sc.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+        sc.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
     }
 
-    /// <summary>Lifts and fans the miniature two-sheet warm cotton folio inside the signature KoraKagaz Open Paper pill.</summary>
-    public static void AnimateOpenPaper(
-        TranslateTransform? frontTx,
-        RotateTransform? frontRot,
-        TranslateTransform? backTx,
-        RotateTransform? backRot,
-        bool hover,
-        bool pressed = false)
-    {
-        double fY = pressed ? 0.6 : hover ? -3.4 : 0.0;
-        double fDeg = pressed ? 1.5 : hover ? 6.0 : 0.0;
-        double bX = pressed ? -0.4 : hover ? -1.8 : 0.0;
-        double bY = pressed ? 0.2 : hover ? -1.0 : 0.0;
-        double bDeg = pressed ? -4.0 : hover ? -9.5 : -3.0;
+    public static void PopDownPill(FrameworkElement element, int durationMs = 105)
+        => FadeSlideIn(element, fromY: -6.0, durationMs: durationMs);
 
+    public static void PopUpDock(FrameworkElement element, int durationMs = 105)
+        => FadeSlideIn(element, fromY: 10.0, durationMs: durationMs);
+
+    public static void AnimateStripHeight(FrameworkElement strip, bool visible, double expandedHeight = 34.0)
+    {
         if (!Enabled)
         {
-            if (frontTx is not null) { frontTx.BeginAnimation(TranslateTransform.YProperty, null); frontTx.Y = fY; }
-            if (frontRot is not null) { frontRot.BeginAnimation(RotateTransform.AngleProperty, null); frontRot.Angle = fDeg; }
-            if (backTx is not null)
-            {
-                backTx.BeginAnimation(TranslateTransform.XProperty, null); backTx.X = bX;
-                backTx.BeginAnimation(TranslateTransform.YProperty, null); backTx.Y = bY;
-            }
-            if (backRot is not null) { backRot.BeginAnimation(RotateTransform.AngleProperty, null); backRot.Angle = bDeg; }
+            strip.BeginAnimation(FrameworkElement.HeightProperty, null);
+            strip.BeginAnimation(UIElement.OpacityProperty, null);
+            strip.Height = visible ? expandedHeight : 0;
+            strip.Opacity = visible ? 1 : 0;
+            strip.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
             return;
         }
 
-        var dur = TimeSpan.FromMilliseconds(pressed ? 65 : hover ? 180 : 150);
-        IEasingFunction ease = hover ? RibbonEase : SoftEase;
-        if (frontTx is not null)
-            frontTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fY, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-        if (frontRot is not null)
-            frontRot.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(fDeg, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-        if (backTx is not null)
+        TimeSpan dur = TimeSpan.FromMilliseconds(110);
+        if (visible)
         {
-            backTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(bX, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-            backTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(bY, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
+            strip.Visibility = Visibility.Visible;
+            strip.Height = 0;
+            strip.Opacity = 0;
+            var h = new DoubleAnimation(0, expandedHeight, dur) { EasingFunction = EaseOut };
+            var o = new DoubleAnimation(0, 1, dur) { EasingFunction = EaseOut };
+            Timeline.SetDesiredFrameRate(h, 60); Timeline.SetDesiredFrameRate(o, 60);
+            strip.BeginAnimation(FrameworkElement.HeightProperty, h);
+            strip.BeginAnimation(UIElement.OpacityProperty, o);
         }
-        if (backRot is not null)
-            backRot.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(bDeg, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
+        else
+        {
+            var hAnim = new DoubleAnimation(strip.ActualHeight > 0 ? strip.ActualHeight : expandedHeight, 0, dur) { EasingFunction = EaseOut };
+            var oAnim = new DoubleAnimation(strip.Opacity, 0, dur) { EasingFunction = EaseOut };
+            Timeline.SetDesiredFrameRate(hAnim, 60); Timeline.SetDesiredFrameRate(oAnim, 60);
+            hAnim.Completed += (_, _) => strip.Visibility = Visibility.Collapsed;
+            strip.BeginAnimation(FrameworkElement.HeightProperty, hAnim);
+            strip.BeginAnimation(UIElement.OpacityProperty, oAnim);
+        }
     }
 
-    /// <summary>Fans and lifts the two-sheet Home Hero studio folio smoothly on hover, drag-over, or press.</summary>
-    public static void FanFolioSheets(
-        RotateTransform? backRot,
-        TranslateTransform? backTx,
-        RotateTransform? frontRot,
-        TranslateTransform? frontTx,
-        ScaleTransform? frontScale,
-        bool fanned,
-        bool pressed = false,
-        bool dragActive = false)
+    public static void AnimateRotate(RotateTransform rot, double toAngle, int durationMs = 120)
     {
-        double bAng = pressed ? -9.5 : dragActive ? -18.0 : fanned ? -14.5 : -7.5;
-        double bX   = pressed ? -3.0 : dragActive ? -13.0 : fanned ? -9.5  : -1.5;
-        double bY   = pressed ?  1.0 : dragActive ?  -4.0 : fanned ? -2.0  :  2.0;
-        double fAng = pressed ?  4.5 : dragActive ?  10.5 : fanned ?  7.5  :  3.5;
-        double fX   = pressed ?  1.0 : dragActive ?   6.0 : fanned ?  4.0  :  1.0;
-        double fY   = pressed ?  1.5 : dragActive ?  -8.0 : fanned ? -5.5  :  0.0;
-        double fSc  = pressed ? 0.97 : dragActive ?  1.06 : fanned ? 1.04  :  1.0;
-
         if (!Enabled)
         {
-            if (backRot is not null) { backRot.BeginAnimation(RotateTransform.AngleProperty, null); backRot.Angle = bAng; }
-            if (backTx is not null)
-            {
-                backTx.BeginAnimation(TranslateTransform.XProperty, null); backTx.X = bX;
-                backTx.BeginAnimation(TranslateTransform.YProperty, null); backTx.Y = bY;
-            }
-            if (frontRot is not null) { frontRot.BeginAnimation(RotateTransform.AngleProperty, null); frontRot.Angle = fAng; }
-            if (frontTx is not null)
-            {
-                frontTx.BeginAnimation(TranslateTransform.XProperty, null); frontTx.X = fX;
-                frontTx.BeginAnimation(TranslateTransform.YProperty, null); frontTx.Y = fY;
-            }
-            if (frontScale is not null)
-            {
-                frontScale.BeginAnimation(ScaleTransform.ScaleXProperty, null); frontScale.ScaleX = fSc;
-                frontScale.BeginAnimation(ScaleTransform.ScaleYProperty, null); frontScale.ScaleY = fSc;
-            }
+            rot.BeginAnimation(RotateTransform.AngleProperty, null);
+            rot.Angle = toAngle;
             return;
         }
+        var a = new DoubleAnimation(toAngle, TimeSpan.FromMilliseconds(durationMs)) { EasingFunction = EaseOut };
+        Timeline.SetDesiredFrameRate(a, 60);
+        rot.BeginAnimation(RotateTransform.AngleProperty, a, HandoffBehavior.SnapshotAndReplace);
+    }
 
-        var dur = TimeSpan.FromMilliseconds(pressed ? 70 : dragActive ? 180 : 210);
-        IEasingFunction ease = (fanned || dragActive) ? RibbonEase : SoftEase;
-        if (backRot is not null) backRot.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(bAng, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-        if (backTx is not null)
+    public static void PulseOpacity(UIElement? element, bool active)
+    {
+        if (element is null) return;
+        element.BeginAnimation(UIElement.OpacityProperty, null);
+        element.Opacity = active ? 1.0 : 0.0;
+    }
+
+    public static void PlayBurnHairline(Canvas? host, IReadOnlyList<Rect> rects)
+    {
+        if (host is null || !Enabled || rects.Count == 0) return;
+        foreach (Rect r in rects.Take(16))
         {
-            backTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(bX, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-            backTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(bY, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-        }
-        if (frontRot is not null) frontRot.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(fAng, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-        if (frontTx is not null)
-        {
-            frontTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fX, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-            frontTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fY, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-        }
-        if (frontScale is not null)
-        {
-            frontScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(fSc, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
-            frontScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(fSc, dur) { EasingFunction = ease }, HandoffBehavior.SnapshotAndReplace);
+            var flash = new Rectangle
+            {
+                Width = Math.Max(4, r.Width),
+                Height = Math.Max(4, r.Height),
+                Fill = new SolidColorBrush(Color.FromArgb(0x55, 0xB8, 0x23, 0x30)),
+                Stroke = new SolidColorBrush(Vermilion),
+                StrokeThickness = 1.5,
+                IsHitTestVisible = false
+            };
+            Canvas.SetLeft(flash, r.Left);
+            Canvas.SetTop(flash, r.Top);
+            host.Children.Add(flash);
+            var op = new DoubleAnimation(0.95, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = EaseOut };
+            op.Completed += (_, _) => host.Children.Remove(flash);
+            flash.BeginAnimation(UIElement.OpacityProperty, op);
         }
     }
 
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<RotateTransform, double[]> SpinTargets = new();
-
-    /// <summary>Crisp +90° quarter-turn spin feedback for the Rotate toolbar icon (handles rapid clicks accurately).</summary>
-    public static void SpinQuarterTurn(RotateTransform? rot)
+    public static void PlayInkRing(Canvas? host, Rect targetRect, Color accentColor)
     {
-        if (rot is null || !Enabled) return;
-        double[] holder = SpinTargets.GetValue(rot, r => [Math.Round(r.Angle / 90.0) * 90.0]);
-        double next = holder[0] + 90.0;
-        holder[0] = next;
-        var anim = new DoubleAnimation(next, TimeSpan.FromMilliseconds(200)) { EasingFunction = RibbonEase };
-        rot.BeginAnimation(RotateTransform.AngleProperty, anim, HandoffBehavior.SnapshotAndReplace);
-    }
+        if (host is null || !Enabled) return;
+        double cx = targetRect.Left + targetRect.Width * 0.5;
+        double cy = targetRect.Top + targetRect.Height * 0.5;
+        double r0 = Math.Clamp(Math.Min(targetRect.Width, targetRect.Height) * 0.35, 10, 32);
 
-    /// <summary>Quiet expanding ink-ring pulse on Stamp, Image, or DSC signature commit (220ms native WPF).</summary>
-    public static void PlayInkRing(Canvas? overlayCanvas, Rect dipRect, Color accentColor)
-    {
-        if (!Enabled || overlayCanvas is null || dipRect.Width < 4 || dipRect.Height < 4) return;
-
-        var ringScale = new ScaleTransform(0.90, 0.90);
-        var ring = new Border
+        var ring = new Ellipse
         {
-            Width = dipRect.Width + 8,
-            Height = dipRect.Height + 8,
-            CornerRadius = new CornerRadius(4),
-            BorderThickness = new Thickness(1.8),
-            BorderBrush = new SolidColorBrush(accentColor),
-            Background = new SolidColorBrush(Color.FromArgb(26, accentColor.R, accentColor.G, accentColor.B)),
+            Width = r0 * 2,
+            Height = r0 * 2,
+            Stroke = new SolidColorBrush(accentColor),
+            StrokeThickness = 2.0,
+            Fill = Brushes.Transparent,
             IsHitTestVisible = false,
             RenderTransformOrigin = new Point(0.5, 0.5),
-            RenderTransform = ringScale,
-            Opacity = 0.72
+            RenderTransform = new ScaleTransform(0.75, 0.75)
         };
-        Canvas.SetLeft(ring, dipRect.Left - 4);
-        Canvas.SetTop(ring, dipRect.Top - 4);
-        overlayCanvas.Children.Add(ring);
+        Canvas.SetLeft(ring, cx - r0);
+        Canvas.SetTop(ring, cy - r0);
+        host.Children.Add(ring);
 
-        var dur = TimeSpan.FromMilliseconds(220);
-        var scAnim = new DoubleAnimation(0.90, 1.24, dur) { EasingFunction = SoftEase };
-        var opAnim = new DoubleAnimation(0.72, 0.0, dur) { EasingFunction = SoftEase };
-        opAnim.Completed += (_, _) => overlayCanvas.Children.Remove(ring);
-        ringScale.BeginAnimation(ScaleTransform.ScaleXProperty, scAnim);
-        ringScale.BeginAnimation(ScaleTransform.ScaleYProperty, scAnim);
-        ring.BeginAnimation(UIElement.OpacityProperty, opAnim);
+        TimeSpan dur = TimeSpan.FromMilliseconds(240);
+        var sc = (ScaleTransform)ring.RenderTransform;
+        sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.75, 1.75, dur) { EasingFunction = EaseOut });
+        sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.75, 1.75, dur) { EasingFunction = EaseOut });
+        var op = new DoubleAnimation(0.85, 0.0, dur) { EasingFunction = EaseOut };
+        op.Completed += (_, _) => host.Children.Remove(ring);
+        ring.BeginAnimation(UIElement.OpacityProperty, op);
     }
 
-    /// <summary>Crisp crimson scan-hairline sweeping across staged redaction boxes during permanent burn-in (220ms native WPF).</summary>
-    public static void PlayBurnHairline(Canvas? overlayCanvas, IReadOnlyList<Rect> dipRects)
+    private static TranslateTransform EnsureTranslateTransform(FrameworkElement element)
     {
-        if (!Enabled || overlayCanvas is null || dipRects.Count == 0) return;
-
-        foreach (Rect r in dipRects)
-        {
-            if (r.Width < 2 || r.Height < 2) continue;
-            var host = new Canvas
-            {
-                Width = r.Width,
-                Height = r.Height,
-                ClipToBounds = true,
-                IsHitTestVisible = false,
-                Background = new SolidColorBrush(Color.FromArgb(44, 220, 38, 56))
-            };
-            Canvas.SetLeft(host, r.Left);
-            Canvas.SetTop(host, r.Top);
-
-            double beamW = Math.Clamp(r.Width * 0.22, 10.0, 34.0);
-            var beamTx = new TranslateTransform(-beamW, 0);
-            var beam = new Border
-            {
-                Width = beamW,
-                Height = r.Height,
-                IsHitTestVisible = false,
-                RenderTransform = beamTx,
-                Background = new LinearGradientBrush(
-                    new GradientStopCollection
-                    {
-                        new(Color.FromArgb(0, 220, 38, 56), 0.0),
-                        new(Color.FromArgb(220, 220, 38, 56), 0.50),
-                        new(Color.FromArgb(245, 255, 255, 255), 0.56),
-                        new(Color.FromArgb(0, 220, 38, 56), 1.0)
-                    },
-                    new Point(0, 0.5),
-                    new Point(1, 0.5))
-            };
-            host.Children.Add(beam);
-            overlayCanvas.Children.Add(host);
-
-            var sweep = new DoubleAnimation(-beamW, r.Width + beamW, TimeSpan.FromMilliseconds(220)) { EasingFunction = SoftEase };
-            var fade = new DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(220)) { BeginTime = TimeSpan.FromMilliseconds(80) };
-            fade.Completed += (_, _) => overlayCanvas.Children.Remove(host);
-            beamTx.BeginAnimation(TranslateTransform.XProperty, sweep);
-            host.BeginAnimation(UIElement.OpacityProperty, fade);
-        }
+        if (element.RenderTransform is TranslateTransform existing)
+            return existing;
+        var tx = new TranslateTransform(0, 0);
+        element.RenderTransform = tx;
+        return tx;
     }
 }

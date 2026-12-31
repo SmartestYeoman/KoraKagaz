@@ -48,7 +48,7 @@ public partial class MainWindow
     /// <summary>Converts a dropped Office/Web/Text file or list of dropped images into a crisp offline PDF in a local temp folder.</summary>
     public static string ConvertDroppedFilesToTempPdf(IReadOnlyList<string> paths, string? customOutDir = null)
     {
-        string outDir = customOutDir ?? Path.Combine(Path.GetTempPath(), "KoraKagaz_DropConverted");
+        string outDir = customOutDir ?? TempCopies.Folder(TempCopies.Converted);
         Directory.CreateDirectory(outDir);
 
         if (paths.Count == 1 && ClassifyDroppedFile(paths[0]) == DroppedFileCategory.OfficeOrWeb)
@@ -56,9 +56,7 @@ public partial class MainWindow
             string src = paths[0];
             string stem = Path.GetFileNameWithoutExtension(src);
             byte[] pdfBytes = OfficeToPdfService.ConvertFileToPdf(src);
-            string dst = Path.Combine(outDir, $"{stem}.pdf");
-            if (File.Exists(dst))
-                dst = Path.Combine(outDir, $"{stem}_{DateTime.Now:HHmmss}.pdf");
+            string dst = SafeFile.FreePath(outDir, $"{stem}.pdf");
             PdfOperations.SaveAtomic(dst, pdfBytes);
             return dst;
         }
@@ -68,9 +66,7 @@ public partial class MainWindow
         {
             string stem = imgs.Count == 1 ? Path.GetFileNameWithoutExtension(imgs[0]) : $"Images_Combined_{imgs.Count}pg";
             byte[] pdfBytes = ImagePdfService.CreatePdfFromImageFiles(imgs, ImagePdfPageMode.A4Fit, marginPt: 24.0);
-            string dst = Path.Combine(outDir, $"{stem}.pdf");
-            if (File.Exists(dst))
-                dst = Path.Combine(outDir, $"{stem}_{DateTime.Now:HHmmss}.pdf");
+            string dst = SafeFile.FreePath(outDir, $"{stem}.pdf");
             PdfOperations.SaveAtomic(dst, pdfBytes);
             return dst;
         }
@@ -78,7 +74,7 @@ public partial class MainWindow
         throw new NotSupportedException("No convertible Office, Web, or Image files were provided.");
     }
 
-    private async void HandleUniversalFileDrop(string[] files, int splitSide)
+    private async Task HandleUniversalFileDropAsync(string[] files, int splitSide)
     {
         var pdfs = new List<string>();
         var office = new List<string>();
@@ -146,20 +142,22 @@ public partial class MainWindow
         {
             try
             {
-                List<string> converted = await RunBusyTaskAsync(
-                    $"Converting {office.Count} dropped file(s) to PDF offline...",
-                    () => office.Select(f => ConvertDroppedFilesToTempPdf([f])).ToList());
+                List<BatchItemResult> results = await RunBusyTaskAsync(
+                    "Converting to PDF...",
+                    () => OfficeToPdfService.ConvertFilesAsync(office, TempCopies.Folder(TempCopies.Converted), OfficePdfOrientation.Auto, (_, _) => { }, CancellationToken.None).GetAwaiter().GetResult());
+                List<string> converted = [.. results.Where(r => r.Succeeded).Select(r => r.OutputPath!)];
                 foreach (string cPdf in converted)
                 {
                     await OpenDroppedPdfOnSideAsync(cPdf, applySplitSide: !usedSplitSlot);
                     usedSplitSlot = true;
                 }
-                _activeView.ShowToast($"Converted {converted.Count} file(s) to PDF offline — press Ctrl+S to save permanently");
+                if (converted.Count > 0) _activeView.ShowToast($"Converted {Words.N(converted.Count, "file")} to PDF. Press Ctrl+S to keep {(converted.Count == 1 ? "it" : "them")}");
+                ShowProblems("Drop a File", $"{converted.Count} of {Words.N(office.Count, "file")} converted", [.. results.Where(r => !r.Succeeded).Select(r => $"{Path.GetFileName(r.InputPath)}: {r.Note}")]);
             }
             catch (Exception ex)
             {
                 AppLogger.Error("DropIntake", "Failed to convert dropped Office/Web file", ex);
-                MessageBox.Show(this, $"Could not convert dropped file to PDF:\n{ex.Message}", "Drop Conversion Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, $"Could not convert dropped file to PDF:\n{ex.Plain()}", "Drop Conversion Failed", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -168,15 +166,15 @@ public partial class MainWindow
             try
             {
                 string imgPdf = await RunBusyTaskAsync(
-                    $"Creating PDF from {images.Count} dropped image(s)...",
+                    "Making a PDF from the pictures...",
                     () => ConvertDroppedFilesToTempPdf(images));
                 await OpenDroppedPdfOnSideAsync(imgPdf, applySplitSide: !usedSplitSlot);
-                _activeView.ShowToast($"Created PDF from {images.Count} image(s) — press Ctrl+S to save permanently");
+                _activeView.ShowToast($"Created PDF from {images.Count} images — press Ctrl+S to keep it");
             }
             catch (Exception ex)
             {
                 AppLogger.Error("DropIntake", "Failed to build PDF from dropped images", ex);
-                MessageBox.Show(this, $"Could not build PDF from dropped images:\n{ex.Message}", "Images to PDF Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, $"Could not build PDF from dropped images:\n{ex.Plain()}", "Images to PDF Failed", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -184,8 +182,8 @@ public partial class MainWindow
         {
             MessageBoxResult choice = MessageBox.Show(
                 this,
-                $"Dropped ZIP archive: '{Path.GetFileName(zips[0])}'\n\n• Click YES to open Bulk Auto-Redactor (scrub PII across all files in ZIP)\n• Click NO to open Annexure Compiler (compile & deduplicate into portal-ready PDFs)",
-                "ZIP Archive Dropped",
+                $"What do you want to do with '{Path.GetFileName(zips[0])}'?\n\nYes: black out private data in all its files\nNo: build one PDF from its files",
+                "ZIP File",
                 MessageBoxButton.YesNoCancel,
                 MessageBoxImage.Question);
             if (choice == MessageBoxResult.Yes)
@@ -200,40 +198,18 @@ public partial class MainWindow
     internal void SyncSmartContextStrip()
     {
         if (SmartContextStrip is null) return;
-        PdfEngine? eng = _activeView?.Engine;
-        bool viewerVisible = !_showingHome && !_showingOrganizeGrid && eng is not null;
-        if (!viewerVisible || _smartStripDismissed || _activeView!.HasContextualBannerVisible)
+        PdfViewControl? view = _activeView;
+        PdfEngine? eng = view?.Engine;
+        bool viewerVisible = !_showingHome && !_showingOrganizeGrid && view is not null && eng is not null;
+        if (!viewerVisible || _smartStripDismissed || view!.HasContextualBannerVisible)
         {
             SmartContextStrip.Visibility = Visibility.Collapsed;
             return;
         }
 
-        bool multiTab = _tabs.Count >= 2 && !_splitEnabled;
-        bool isEncrypted = eng!.IsEncrypted;
-
-        if (!multiTab && !isEncrypted)
-        {
-            SmartContextStrip.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        SmartContextLabel.Text = isEncrypted && multiTab
-            ? $"{_tabs.Count} tabs • Encrypted PDF:"
-            : isEncrypted
-                ? "Encrypted PDF:"
-                : $"{_tabs.Count} tabs open:";
-
-        SmartSplitBtn.Visibility = multiTab ? Visibility.Visible : Visibility.Collapsed;
-        SmartCompareBtn.Visibility = multiTab ? Visibility.Visible : Visibility.Collapsed;
-        SmartReconcileBtn.Visibility = multiTab ? Visibility.Visible : Visibility.Collapsed;
-        SmartUnlockBtn.Visibility = isEncrypted ? Visibility.Visible : Visibility.Collapsed;
-
-        SmartContextStrip.Visibility = Visibility.Visible;
+        SmartContextStrip.Visibility = eng!.IsEncrypted ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void SmartSplit_Click(object sender, RoutedEventArgs e) => SplitView_Click(sender, e);
-    private void SmartCompare_Click(object sender, RoutedEventArgs e) => ComparePdfs_Click(sender, e);
-    private void SmartReconcile_Click(object sender, RoutedEventArgs e) => ReconcileDocuments_Click(sender, e);
     private void SmartUnlock_Click(object sender, RoutedEventArgs e) => SecurityPdf_Click(sender, e);
 
     private void SmartStripDismiss_Click(object sender, RoutedEventArgs e)

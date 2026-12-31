@@ -42,17 +42,10 @@ public sealed record PiiScanOptions(
 
 public sealed record TextPiiMatch(string Category, string MatchedText, int Index, int Length);
 
-public sealed record RedactionAuditFlag(int PageIndex, string Kind, string Value, string Reason);
+public sealed record RedactionAuditFlag(int PageIndex, string Value, string Reason, List<PdfRect> Rects);
 
-public sealed record RedactionAuditReport(
-    List<RedactionAuditFlag> PossibleFalsePositives,
-    List<RedactionAuditFlag> PossibleMissedLeaks)
-{
-    public int TotalFlags => PossibleFalsePositives.Count + PossibleMissedLeaks.Count;
-    public string Summary => TotalFlags == 0
-        ? "Audit: Clean (0 flags)"
-        : $"Audit: {PossibleFalsePositives.Count} review, {PossibleMissedLeaks.Count} possible leak(s)";
-}
+/// <summary>A second look at a search: what may be harmless although it was found, and what may be private although it was not.</summary>
+public sealed record RedactionAuditReport(List<RedactionAuditFlag> PossiblyHarmless, List<RedactionAuditFlag> PossiblyMissed);
 
 public static partial class PdfRedaction
 {
@@ -528,7 +521,7 @@ public static partial class PdfRedaction
                             List<PdfRect> untextedImgs = await Task.Run(() => PdfOcrService.FindUntextedImageRegions(engine, p, layout), ct).ConfigureAwait(false);
                             if (untextedImgs.Count > 0)
                             {
-                                progress?.Report($"OCR {untextedImgs.Count} embedded scan(s) on page {p + 1} / {engine.PageCount}...");
+                                progress?.Report($"OCR {Words.N(untextedImgs.Count, "embedded scan")} on page {p + 1} / {engine.PageCount}...");
                                 var ocrSw = Stopwatch.StartNew();
                                 OcrPageResult hybridOcr = await PdfOcrService.RecognizeImageRegionsAsync(engine, p, untextedImgs, languageTag: null, dpi: 300, ct: ct).ConfigureAwait(false);
                                 PageCoordMap hybridMap = engine.GetPageCoordMap(p, hybridOcr.ImageWidth, hybridOcr.ImageHeight, 0);
@@ -942,6 +935,36 @@ public static partial class PdfRedaction
             }
         }
 
+        // A PAN is also part of every GSTIN and of some reference numbers. Once it is known, it is covered inside longer codes as well.
+        foreach ((string cat, string key) in verifiedIds)
+        {
+            static IEnumerable<int> Inside(string text, string key)
+            {
+                for (int at = text.IndexOf(key, StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(key, at + key.Length, StringComparison.OrdinalIgnoreCase))
+                    if ((at > 0 && char.IsLetterOrDigit(text[at - 1])) || (at + key.Length < text.Length && char.IsLetterOrDigit(text[at + key.Length]))) yield return at;
+            }
+            foreach ((int p, var (space, _)) in streams)
+            {
+                var extra = new List<PiiCandidate>();
+                foreach (int at in Inside(space.Text, key))
+                {
+                    int s = space.StartIndices[at], e = space.EndIndices[at + key.Length - 1];
+                    if (s >= 0 && e >= s && layouts[p].BuildMergedSelectionRects(s, e) is { Count: > 0 } rects)
+                        extra.Add(new PiiCandidate { PageIndex = p, Category = cat, MatchedText = key, Rects = rects, Source = "Inside a longer code" });
+                }
+                if (extra.Count > 0) MergeExtraPageHits(p, extra, results);
+            }
+            foreach ((int p, var op) in ocrPages ?? [])
+            {
+                OcrBridgeDocument scan = OcrRedactionBridge.Build(op.Ocr, op.Size, op.CoordMap);
+                var extra = new List<PiiCandidate>();
+                foreach (int at in Inside(scan.SpaceText, key))
+                    if (scan.ProjectRangeToPdfRects(scan.SpaceTokenIndices, scan.SpaceCharOffsets, at, at + key.Length - 1) is { Count: > 0 } rects)
+                        extra.Add(new PiiCandidate { PageIndex = p, Category = cat, MatchedText = key, Rects = rects, Source = "Inside a longer code" });
+                if (extra.Count > 0) MergeExtraPageHits(p, extra, results);
+            }
+        }
+
         // 2. Smart Client Candidate Checklist (Names, Firms & Addresses) extracted from raw line-preserving page text
         if (options.ClientNamesAddresses)
         {
@@ -1037,20 +1060,20 @@ public static partial class PdfRedaction
         {
             string val = Regex.Split(raw, @"\s{2,}|\t|\|")[0];
             val = CollapseSpaces(val).Trim(' ', ',', '.', ';', ':', '-', '"', '\'', '(', ')');
-            val = Regex.Replace(val, @"^(?:M\s*/\s*s\.?|Messrs\.?|Shri|Smt\.?|Sri|Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Late)\s+", "", RegexOptions.IgnoreCase).Trim(' ', ',', '.', ';', ':', '-');
+            val = Regex.Replace(val, @"^(?:M\s*/\s*s\.?|Messrs\.?|Shri|Smt\.?|Sri|Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Late)\s+", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim(' ', ',', '.', ';', ':', '-');
             if (category == "Name")
-                val = Regex.Replace(val, @"\s+(?:\(?PAN|TAN|Age|Aged|Status|Son|Daughter|Wife|Address|Date|Resident|AY|FY)\b.*$", "", RegexOptions.IgnoreCase).Trim(' ', ',', '.', ';', ':', '-');
+                val = Regex.Replace(val, @"\s+(?:\(?PAN|TAN|Age|Aged|Status|Son|Daughter|Wife|Address|Date|Resident|AY|FY)\b.*$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim(' ', ',', '.', ';', ':', '-');
 
             if (val.Length < 4 || val.Length > 110) return;
             if (NameStopwords.Contains(val)) return;
             if (PublicOrLegalNoiseRegex().IsMatch(val)) return;
             if (CaseCitationRegex().IsMatch(val)) return;
             if (category != "Address" && CandidateNoiseTokenRegex().IsMatch(val)) return;
-            if (category == "Address" && CurrencyContextRegex().IsMatch(val) && !Regex.IsMatch(val, @"(?i)\b(?:flat|plot|house|road|street|nagar|sector|building)\b")) return;
+            if (category == "Address" && CurrencyContextRegex().IsMatch(val) && !Regex.IsMatch(val, @"(?i)\b(?:flat|plot|house|road|street|nagar|sector|building)\b", RegexOptions.CultureInvariant)) return;
 
             if (category == "Entity")
             {
-                string stem = Regex.Replace(val, @"\s+(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|LLP|Trust|Enterprises|Industries|Traders|Associates)\.?$", "", RegexOptions.IgnoreCase).Trim();
+                string stem = Regex.Replace(val, @"\s+(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|LLP|Trust|Enterprises|Industries|Traders|Associates)\.?$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim();
                 if (EntityGenericStems.Contains(stem)) return;
             }
             else if (category == "Name")
@@ -1127,14 +1150,14 @@ public static partial class PdfRedaction
             if (c.Category is "Name" or "Entity" or "Address" or "Keyword")
             {
                 if (PublicOrLegalNoiseRegex().IsMatch(v))
-                    reason = "Looks like a government body, bank, or statutory heading";
+                    reason = "an authority, a bank or a heading";
                 else if (v.Length <= 4)
-                    reason = "Very short text (<=4 chars) — check for accidental match";
+                    reason = "very short";
                 else if (c.Category == "Name" && v.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 6)
-                    reason = "Long phrase tagged as Name — verify it is not a sentence";
+                    reason = "may be a sentence, not a name";
             }
             if (reason is not null)
-                falseFlags.Add(new RedactionAuditFlag(c.PageIndex, "False?", v, reason));
+                falseFlags.Add(new RedactionAuditFlag(c.PageIndex, v, reason, c.Rects));
         }
 
         // 2. Scan pages for unredacted high-risk survivors not covered by any selected candidate
@@ -1160,12 +1183,14 @@ public static partial class PdfRedaction
                 return rects.Count > 0 && CandidateBoxesOverlap(rects, covered);
             }
 
+            List<PdfRect> Place(Match m) => layout.BuildMergedSelectionRects(st.StartIndices[m.Index], st.EndIndices[m.Index + m.Length - 1]);
+
             foreach (Match m in EmailRegex().Matches(st.Text))
             {
                 if (missedFlags.Count >= 25) break;
                 if (IsGovtEmail(m.Value) || IsCovered(m.Index, m.Length)) continue;
                 if (seenMissed.Add(m.Value))
-                    missedFlags.Add(new RedactionAuditFlag(p, "Missed?", m.Value, "Unredacted non-government email"));
+                    missedFlags.Add(new RedactionAuditFlag(p, m.Value, "an email address", Place(m)));
             }
 
             foreach (Match m in Regex.Matches(st.Text, @"(?<!\d)[0-9]{10,16}(?!\d)"))
@@ -1175,7 +1200,7 @@ public static partial class PdfRedaction
                 string pre = st.Text[Math.Max(0, m.Index - 10)..m.Index];
                 if (CurrencyPrefixRegex().IsMatch(pre) || IsCovered(m.Index, m.Length)) continue;
                 if (seenMissed.Add(m.Value))
-                    missedFlags.Add(new RedactionAuditFlag(p, "Missed?", m.Value, "Unredacted 10-16 digit number (phone / A/c / Ack)"));
+                    missedFlags.Add(new RedactionAuditFlag(p, m.Value, "a long number", Place(m)));
             }
         }
 
@@ -1812,7 +1837,7 @@ public static partial class PdfRedaction
     // --- Permanent Pixel Burn-In & Lossless Page Splice ---
 
     /// <summary>Runs the shared checksum-verified PII + keyword engine over plain text (used by .docx, .xlsx, and .txt bulk redaction).</summary>
-    public static List<TextPiiMatch> ScanTextForPii(string rawText, PiiScanOptions options)
+    public static List<TextPiiMatch> ScanTextForPii(string rawText, PiiScanOptions options, Func<string, bool>? wanted = null)
     {
         var raw = new List<TextPiiMatch>();
         if (string.IsNullOrWhiteSpace(rawText)) return raw;
@@ -1951,6 +1976,9 @@ public static partial class PdfRedaction
                 }
             }
         }
+
+        // Before the overlaps are resolved: an unwanted address must not hide the phone number inside it.
+        if (wanted is not null) raw.RemoveAll(m => !wanted(m.Category));
 
         // Longest-first overlap deduplication (keeps GSTIN over embedded PAN)
         raw.Sort((a, b) =>
@@ -2588,119 +2616,269 @@ public static partial class PdfRedaction
         return results;
     }
 
+    /// <param name="terms">What is being blacked out, if the caller knows it. Needed for scans, where nothing can be read under a box.</param>
     public static byte[] ApplyPermanentRedactions(
         byte[] pdfBytes,
         string? password,
         IReadOnlyList<RedactionRegion> regions,
         int burnDpi = 300,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? terms = null)
+        => Redact(pdfBytes, password, regions, burnDpi, ct, terms).Pdf;
+
+    /// <summary>The redacted document, and the pages (from 1) that could not keep their text and became pictures.</summary>
+    public sealed record RedactionResult(byte[] Pdf, IReadOnlyList<int> PicturePages, IReadOnlyDictionary<int, string> Why)
     {
-        if (pdfBytes is null || pdfBytes.Length == 0 || regions.Count == 0) return pdfBytes ?? [];
+        /// <summary>For the user: which pages lost their text, or that none did.</summary>
+        public string Note => PicturePages.Count == 0
+            ? "The rest of each page is still real text."
+            : $"{(PicturePages.Count == 1 ? "Page" : "Pages")} {string.Join(", ", PicturePages.Take(12))}{(PicturePages.Count > 12 ? $" and {PicturePages.Count - 12} more" : "")} became {(PicturePages.Count == 1 ? "a picture" : "pictures")}, because removing only the covered parts could not be proven safe there. Run OCR to search {(PicturePages.Count == 1 ? "it" : "them")}.";
+    }
+
+    /// <summary>
+    /// Takes everything under the boxes out of the file and leaves the rest of the page as it is, so it can still be edited, marked and searched.
+    /// Each page is then compared with the original. A page that this cannot be proven for becomes a picture without any text.
+    /// </summary>
+    public static RedactionResult Redact(byte[] pdfBytes, string? password, IReadOnlyList<RedactionRegion> regions, int burnDpi = 300, CancellationToken ct = default, IReadOnlyList<string>? terms = null)
+    {
+        if (pdfBytes is null || pdfBytes.Length == 0 || regions.Count == 0) return new(pdfBytes ?? [], [], new Dictionary<int, string>());
         var sw = Stopwatch.StartNew();
         int dpi = Math.Clamp(burnDpi, 150, 300);
+        Dictionary<int, List<PdfRect>> byPage = regions.GroupBy(r => r.PageIndex).ToDictionary(g => g.Key, g => g.Select(x => x.Rect).ToList());
 
-        var byPage = regions
-            .GroupBy(r => r.PageIndex)
-            .ToDictionary(g => g.Key, g => g.Select(x => x.Rect).ToList());
+        using var engine = PdfEngine.OpenBytes(pdfBytes, "redact_src.pdf", "redact_src.pdf", password);
+        // Fail closed: a redaction that cannot be applied must never be silently dropped.
+        List<int> missingPages = byPage.Keys.Where(k => k < 0 || k >= engine.PageCount).OrderBy(k => k).ToList();
+        if (missingPages.Count > 0)
+            throw new InvalidOperationException(
+                $"Nothing was redacted: some areas are on pages that do not exist in this document ({string.Join(", ", missingPages.Select(k => k + 1))}). Nothing was changed.");
+        List<PdfPageSize> sizes = [.. engine.PageSizes];
+        Func<string, bool, bool> reveals = RevealTest(engine, regions, terms ?? []);
 
-        var scrubbedPagePdfs = new Dictionary<int, byte[]>();
-        using (var engine = PdfEngine.OpenBytes(pdfBytes, "redact_src.pdf", "redact_src.pdf", password))
+        var why = new Dictionary<int, string>(); // without anything from the document
+        var pictures = new Dictionary<int, BurnedPage>();
+        BurnedPage Picture(int page)
         {
-            // Fail closed: a redaction that cannot be applied must never be silently dropped.
-            List<int> missingPages = byPage.Keys.Where(k => k < 0 || k >= engine.PageCount).OrderBy(k => k).ToList();
-            if (missingPages.Count > 0)
-                throw new InvalidOperationException(
-                    $"Redaction aborted: region(s) target page(s) that do not exist in this document ({string.Join(", ", missingPages.Select(k => k + 1))}). Nothing was changed.");
+            ct.ThrowIfCancellationRequested();
+            return pictures.TryGetValue(page, out BurnedPage? done) ? done : pictures[page] = PictureOf(engine, page, byPage[page], dpi);
+        }
 
-            foreach ((int pageIdx, List<PdfRect> rects) in byPage)
+        try
+        {
+            byte[] prepared = PdfComposer.Prepare(pdfBytes, password);
+            var asPicture = new HashSet<int>();
+            while (true)
             {
-                ct.ThrowIfCancellationRequested();
+                byte[] result = PdfComposer.Burn(prepared, byPage, Picture, asPicture, reveals, why, out Dictionary<int, CutReport> cut);
+                asPicture.UnionWith(pictures.Keys);
+                List<int> doubtful = VerifyBurned(engine, result, sizes, asPicture, byPage, cut, why, ct);
+                if (doubtful.Count > 0) { asPicture.UnionWith(doubtful); continue; }
+                AppLogger.Action("Redact", $"Permanently applied {regions.Count} redaction(s) on {byPage.Count} page(s), {asPicture.Count} of them as pictures, in {sw.ElapsedMilliseconds}ms");
+                foreach (var (p, reason) in why) AppLogger.Info("Redact", $"Page {p + 1} became a picture: {reason}");
+                return new(result, [.. asPicture.Order().Select(p => p + 1)], why);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppLogger.Warn("Redact", "Pages were rebuilt without bookmarks, links and form data because the document structure is unusual", ex.Message);
+            return new(SpliceBurnedPages(pdfBytes, password, byPage.Keys.ToDictionary(p => p, Picture), sizes), [.. byPage.Keys.Order().Select(p => p + 1)], byPage.Keys.ToDictionary(p => p, _ => "unusual document"));
+        }
+    }
 
-                PdfPageSize sz = engine.PageSizes[pageIdx];
-                double rawW = sz.WidthPt / 72.0 * dpi;
-                double rawH = sz.HeightPt / 72.0 * dpi;
-                double maxSide = Math.Max(rawW, rawH);
-                if (maxSide > 3800.0)
-                {
-                    double shrink = 3800.0 / maxSide;
-                    rawW *= shrink;
-                    rawH *= shrink;
-                }
-                int pxW = Math.Max(64, (int)Math.Round(rawW));
-                int pxH = Math.Max(64, (int)Math.Round(rawH));
+    private static BurnedPage PictureOf(PdfEngine engine, int pageIdx, List<PdfRect> rects, int dpi)
+    {
+        PdfPageSize sz = engine.PageSizes[pageIdx];
+        double rawW = sz.WidthPt / 72.0 * dpi;
+        double rawH = sz.HeightPt / 72.0 * dpi;
+        double maxSide = Math.Max(rawW, rawH);
+        if (maxSide > 3800.0)
+        {
+            double shrink = 3800.0 / maxSide;
+            rawW *= shrink;
+            rawH *= shrink;
+        }
+        int pxW = Math.Max(64, (int)Math.Round(rawW));
+        int pxH = Math.Max(64, (int)Math.Round(rawH));
 
-                BitmapSource rendered = engine.RenderPage(pageIdx, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: true, lcdText: false);
-                PageCoordMap map = engine.GetPageCoordMap(pageIdx, pxW, pxH, rotationSteps: 0);
+        BitmapSource rendered = engine.RenderPage(pageIdx, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: true, lcdText: false);
+        PageCoordMap map = engine.GetPageCoordMap(pageIdx, pxW, pxH, rotationSteps: 0);
 
-                var wb = new WriteableBitmap(new FormatConvertedBitmap(rendered, PixelFormats.Bgr32, null, 0));
-                int stride = wb.BackBufferStride;
-                byte[] pixels = new byte[stride * pxH];
-                wb.CopyPixels(pixels, stride, 0);
+        var wb = new WriteableBitmap(new FormatConvertedBitmap(rendered, PixelFormats.Bgr32, null, 0));
+        int stride = wb.BackBufferStride;
+        byte[] pixels = new byte[stride * pxH];
+        wb.CopyPixels(pixels, stride, 0);
 
-                if (!map.IsValid)
-                    throw new InvalidOperationException($"Redaction aborted: invalid page coordinate transform on page {pageIdx + 1}.");
+        if (!map.IsValid)
+            throw new InvalidOperationException($"Redaction aborted: invalid page coordinate transform on page {pageIdx + 1}.");
 
-                foreach (PdfRect r in rects)
-                {
-                    System.Windows.Rect pxRect = map.PdfRectToDip(r);
-                    if (pxRect.IsEmpty || double.IsNaN(pxRect.Left) || double.IsInfinity(pxRect.Left))
-                        continue;
-                    int x0 = Math.Clamp((int)Math.Floor(pxRect.Left) - 3, 0, pxW - 1);
-                    int y0 = Math.Clamp((int)Math.Floor(pxRect.Top) - 3, 0, pxH - 1);
-                    int x1 = Math.Clamp((int)Math.Ceiling(pxRect.Right) + 3, 0, pxW);
-                    int y1 = Math.Clamp((int)Math.Ceiling(pxRect.Bottom) + 3, 0, pxH);
+        foreach (PdfRect r in rects)
+        {
+            System.Windows.Rect pxRect = map.PdfRectToDip(r);
+            if (pxRect.IsEmpty || double.IsNaN(pxRect.Left) || double.IsInfinity(pxRect.Left))
+                continue;
+            int x0 = Math.Clamp((int)Math.Floor(pxRect.Left) - 3, 0, pxW - 1);
+            int y0 = Math.Clamp((int)Math.Floor(pxRect.Top) - 3, 0, pxH - 1);
+            int x1 = Math.Clamp((int)Math.Ceiling(pxRect.Right) + 3, 0, pxW);
+            int y1 = Math.Clamp((int)Math.Ceiling(pxRect.Bottom) + 3, 0, pxH);
 
-                    for (int y = y0; y < y1; y++)
-                    {
-                        int rowOffset = y * stride + x0 * 4;
-                        int byteLen = (x1 - x0) * 4;
-                        if (byteLen > 0)
-                            Array.Clear(pixels, rowOffset, byteLen);
-                    }
-                }
-
-                var scrubbedBmp = BitmapSource.Create(pxW, pxH, dpi, dpi, PixelFormats.Bgr32, null, pixels, stride);
-                scrubbedBmp.Freeze();
-
-                byte[] pngBytes;
-                var pngEnc = new PngBitmapEncoder();
-                pngEnc.Frames.Add(BitmapFrame.Create(scrubbedBmp));
-                using (var pngMs = new MemoryStream())
-                {
-                    pngEnc.Save(pngMs);
-                    pngBytes = pngMs.ToArray();
-                }
-
-                using var onePageDoc = new PdfDocument();
-                onePageDoc.Options.CompressContentStreams = true;
-                onePageDoc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
-                PdfPage outPage = onePageDoc.AddPage();
-                outPage.Width = XUnit.FromPoint(sz.WidthPt);
-                outPage.Height = XUnit.FromPoint(sz.HeightPt);
-
-                using (var imgStream = new MemoryStream(pngBytes, 0, pngBytes.Length, writable: false, publiclyVisible: true))
-                using (XImage ximg = XImage.FromStream(imgStream))
-                using (XGraphics gfx = XGraphics.FromPdfPage(outPage))
-                {
-                    gfx.DrawImage(ximg, 0, 0, sz.WidthPt, sz.HeightPt);
-                }
-
-                using var outMs = new MemoryStream();
-                onePageDoc.Save(outMs, closeStream: false);
-                scrubbedPagePdfs[pageIdx] = outMs.ToArray();
+            for (int y = y0; y < y1; y++)
+            {
+                int rowOffset = y * stride + x0 * 4;
+                int byteLen = (x1 - x0) * 4;
+                if (byteLen > 0)
+                    Array.Clear(pixels, rowOffset, byteLen);
             }
         }
 
+        return PackPage(pixels, stride, pxW, pxH, map);
+    }
+
+    /// <summary>
+    /// Tells whether a text outside the pages would give away something that was blacked out. Strict: one common word is enough, which costs
+    /// little because such a heading becomes "Page 5". Where nothing can be read under a box, every heading counts as revealing.
+    /// </summary>
+    private static Func<string, bool, bool> RevealTest(PdfEngine engine, IReadOnlyList<RedactionRegion> regions, IReadOnlyList<string> known)
+    {
+        List<string> terms = [.. known, .. ExtractTextUnderRegions(engine, regions)];
+        bool blind = known.Count == 0 && regions.Any(r => !engine.GetTextLayout(r.PageIndex).Chars.Any(c => c.HasBox
+            && c.MidX >= Math.Min(r.Rect.Left, r.Rect.Right) && c.MidX <= Math.Max(r.Rect.Left, r.Rect.Right)
+            && c.MidY >= Math.Min(r.Rect.Bottom, r.Rect.Top) && c.MidY <= Math.Max(r.Rect.Bottom, r.Rect.Top)));
+        static IEnumerable<string> Words(string s) => WordRegex().Matches(s).Select(m => m.Value.ToUpperInvariant()).Where(w => w.Length >= 3);
+        var words = terms.SelectMany(Words).ToHashSet(StringComparer.Ordinal);
+        List<string> whole = [.. terms.Select(NormalizeAlnum).Where(t => t.Length >= 4).Distinct()];
+        return (text, strict) =>
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            if (strict && (blind || Words(text).Any(words.Contains))) return true;
+            string flat = NormalizeAlnum(text), open = NormalizeAlnum(Uri.UnescapeDataString(text));
+            return whole.Exists(t => flat.Contains(t, StringComparison.Ordinal) || open.Contains(t, StringComparison.Ordinal));
+        };
+    }
+
+    [GeneratedRegex(@"[\p{L}\p{M}\p{N}]+")]
+    private static partial Regex WordRegex();
+
+    /// <summary>The blacked-out picture in the form a PDF stores it; pages without colour take a third of the space.</summary>
+    private static BurnedPage PackPage(byte[] bgr32, int stride, int w, int h, PageCoordMap map)
+    {
+        bool gray = true;
+        for (int y = 0; y < h && gray; y++)
+            for (int x = 0, i = y * stride; x < w; x++, i += 4)
+                if (bgr32[i] != bgr32[i + 1] || bgr32[i] != bgr32[i + 2]) { gray = false; break; }
+        int line = gray ? w : w * 3;
+        byte[] above = new byte[line], row = new byte[line], difference = new byte[line + 1];
+        difference[0] = 2; // PNG filter "up"
+        using var ms = new MemoryStream();
+        using (var z = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0, i = y * stride, o = 0; x < w; x++, i += 4)
+                    if (gray) row[o++] = bgr32[i];
+                    else { row[o++] = bgr32[i + 2]; row[o++] = bgr32[i + 1]; row[o++] = bgr32[i]; }
+                for (int k = 0; k < line; k++) difference[k + 1] = (byte)(row[k] - above[k]);
+                z.Write(difference);
+                (above, row) = (row, above);
+            }
+        System.Windows.Point at = map.DipToPdf(new(0, h)), right = map.DipToPdf(new(w, h)), up = map.DipToPdf(new(0, 0));
+        return new BurnedPage(w, h, gray, ms.ToArray(), [right.X - at.X, right.Y - at.Y, up.X - at.X, up.Y - at.Y, at.X, at.Y]);
+    }
+
+    /// <summary>
+    /// Same pages in the same size; no text on pages that became pictures. A page that kept its text must have lost every letter under the boxes,
+    /// kept every other one, and look the same elsewhere. Pages that fail this are returned.
+    /// </summary>
+    private static List<int> VerifyBurned(PdfEngine source, byte[] pdf, List<PdfPageSize> sizes, HashSet<int> pictures, Dictionary<int, List<PdfRect>> boxes, Dictionary<int, CutReport> cut, Dictionary<int, string> why, CancellationToken ct)
+    {
+        using var check = PdfEngine.OpenBytes(pdf, "burned.pdf", "burned.pdf");
+        if (check.PageCount != sizes.Count) throw new InvalidDataException($"Expected {sizes.Count} pages, got {check.PageCount}.");
+        for (int i = 0; i < sizes.Count; i++)
+            if (Math.Abs(check.PageSizes[i].WidthPt - sizes[i].WidthPt) > 0.5 || Math.Abs(check.PageSizes[i].HeightPt - sizes[i].HeightPt) > 0.5)
+                throw new InvalidDataException($"Page {i + 1} changed its size.");
+        foreach (int p in pictures)
+            if (check.GetPageCharCount(p) != 0) throw new InvalidDataException($"Page {p + 1} still holds text.");
+        var doubtful = new List<int>();
+        foreach (var (p, report) in cut)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (WhyNotProven(source, check, p, boxes[p], report) is not { } reason) continue;
+            why[p] = reason;
+            doubtful.Add(p);
+        }
+        return doubtful;
+    }
+
+    internal static string? WhyNotProven(PdfEngine source, PdfEngine result, int page, List<PdfRect> boxes, CutReport report)
+    {
+        static bool In(PdfRect r, double x, double y) => x >= Math.Min(r.Left, r.Right) && x <= Math.Max(r.Left, r.Right) && y >= Math.Min(r.Bottom, r.Top) && y <= Math.Max(r.Bottom, r.Top);
+        static IEnumerable<TextCharBox> Letters(PdfEngine e, int page) => e.GetTextLayout(page).Chars.Where(c => c.HasBox && c.Unicode > 32 && c.Unicode is not (0xA0 or 0xFFFE or 0xAD));
+        List<TextCharBox> after = [.. Letters(result, page)];
+        if (after.Exists(c => boxes.Exists(b => In(b, c.MidX, c.MidY)))) {
+            TextCharBox c = after.First(c => boxes.Exists(b => In(b, c.MidX, c.MidY)));
+            return $"a letter is left under a box (at {c.MidX:0},{c.MidY:0}, width {c.Right - c.Left:0.0}, height {c.Top - c.Bottom:0.0}, in {boxes.Max(b => Math.Min(Math.Min(c.MidX - b.Left, b.Right - c.MidX), Math.Min(b.Top - c.MidY, c.MidY - b.Bottom))):0.0})";
+        }
+
+        // Letters cut although their middle lies outside a box may be missing, all others must be there.
+        static (uint, int, int) Key(TextCharBox c) => (c.Unicode, (int)Math.Round(c.MidX), (int)Math.Round(c.MidY));
+        var have = new Dictionary<(uint, int, int), int>();
+        foreach (TextCharBox c in after) have[Key(c)] = have.GetValueOrDefault(Key(c)) + 1;
+        bool Take(TextCharBox c)
+        {
+            var (u, x, y) = Key(c);
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
+                    if (have.TryGetValue((u, x + dx, y + dy), out int n) && n > 0) { have[(u, x + dx, y + dy)] = n - 1; return true; }
+            return false;
+        }
+        foreach (TextCharBox c in Letters(source, page))
+            if (!Take(c) && !boxes.Exists(b => In(b, c.MidX, c.MidY)) && !report.Changed.Exists(a => c.MidX >= a.L && c.MidX <= a.R && c.MidY >= a.B && c.MidY <= a.T))
+                return $"a letter outside the boxes was lost (at {c.MidX:0},{c.MidY:0})";
+        if (have.FirstOrDefault(h => h.Value > 0) is { Value: > 0 } extra)
+        {
+            var near = source.GetTextLayout(page).Chars.Where(c => c.Unicode == extra.Key.Item1).Select(c => (c.HasBox, D: Math.Max(Math.Abs(c.MidX - extra.Key.Item2), Math.Abs(c.MidY - extra.Key.Item3)))).OrderBy(c => c.D).FirstOrDefault();
+            return $"a letter moved ({have.Values.Sum()} letters, by {near.D:0.0} points, {near.HasBox})";
+        }
+
+        PdfPageSize size = source.PageSizes[page];
+        double scale = Math.Min(110.0 / 72, 2200 / Math.Max(size.WidthPt, size.HeightPt));
+        int w = Math.Max(32, (int)(size.WidthPt * scale)), h = Math.Max(32, (int)(size.HeightPt * scale));
+        PageCoordMap map = source.GetPageCoordMap(page, w, h, rotationSteps: 0);
+        if (!map.IsValid) return "the page has no clear size";
+        byte[] Shot(PdfEngine e)
+        {
+            var bmp = new FormatConvertedBitmap(e.RenderPage(page, w, h, rotationSteps: 0, dpi: 72 * scale, forPrint: true, lcdText: false), PixelFormats.Bgr32, null, 0);
+            byte[] px = new byte[w * 4 * h];
+            bmp.CopyPixels(px, w * 4, 0);
+            return px;
+        }
+        byte[] x = Shot(source), y = Shot(result);
+        var skip = new bool[w * h];
+        void Leave(double l, double b, double r, double t, double grow)
+        {
+            System.Windows.Rect a = map.PdfRectToDip(new PdfRect(l - grow, t + grow, r + grow, b - grow));
+            for (int row = Math.Max(0, (int)a.Top - 1); row < Math.Min(h, a.Bottom + 2); row++)
+                for (int col = Math.Max(0, (int)a.Left - 1); col < Math.Min(w, a.Right + 2); col++) skip[row * w + col] = true;
+        }
+        foreach (PdfRect b in boxes) Leave(Math.Min(b.Left, b.Right), Math.Min(b.Bottom, b.Top), Math.Max(b.Left, b.Right), Math.Max(b.Bottom, b.Top), 1);
+        foreach (var (l, b, r, t) in report.Changed) Leave(l, b, r, t, 0.5);
+        int differ = 0;
+        for (int i = 0, k = 0; k < skip.Length; i += 4, k++)
+            if (!skip[k] && Math.Max(Math.Abs(x[i] - y[i]), Math.Max(Math.Abs(x[i + 1] - y[i + 1]), Math.Abs(x[i + 2] - y[i + 2]))) > 64) differ++;
+        return differ > (report.Pictures > 0 ? 80 : 20) ? $"it looks different outside the boxes ({differ} points)" : null;
+    }
+
+    /// <summary>The way out for damaged documents: PDFium copies page content only, so bookmarks, jumps and form data are lost.</summary>
+    private static byte[] SpliceBurnedPages(byte[] pdfBytes, string? password, Dictionary<int, BurnedPage> burnedPages, List<PdfPageSize> sizes)
+    {
+        var scrubbedPagePdfs = burnedPages.ToDictionary(p => p.Key, p => PdfComposer.PicturePage(p.Value, sizes[p.Key]));
         lock (PdfiumNative.SyncRoot)
         {
-            IntPtr srcMem = IntPtr.Zero;
+            SafeHGlobalBuffer? srcMem = null;
             IntPtr srcDoc = IntPtr.Zero;
             IntPtr destDoc = IntPtr.Zero;
             try
             {
-                srcMem = Marshal.AllocHGlobal(pdfBytes.Length);
-                Marshal.Copy(pdfBytes, 0, srcMem, pdfBytes.Length);
-                srcDoc = PdfiumNative.FPDF_LoadMemDocument(srcMem, pdfBytes.Length, password);
+                srcMem = SafeHGlobalBuffer.FromBytes(pdfBytes);
+                srcDoc = PdfiumNative.FPDF_LoadMemDocument(srcMem.Pointer, pdfBytes.Length, password);
                 if (srcDoc == IntPtr.Zero)
                     throw new InvalidOperationException("PDFium failed to load source PDF for redaction splice.");
 
@@ -2714,13 +2892,12 @@ public static partial class PdfRedaction
                 {
                     if (scrubbedPagePdfs.TryGetValue(p, out byte[]? scrubbedBytes))
                     {
-                        IntPtr scMem = IntPtr.Zero;
+                        SafeHGlobalBuffer? scMem = null;
                         IntPtr scDoc = IntPtr.Zero;
                         try
                         {
-                            scMem = Marshal.AllocHGlobal(scrubbedBytes.Length);
-                            Marshal.Copy(scrubbedBytes, 0, scMem, scrubbedBytes.Length);
-                            scDoc = PdfiumNative.FPDF_LoadMemDocument(scMem, scrubbedBytes.Length, null);
+                            scMem = SafeHGlobalBuffer.FromBytes(scrubbedBytes);
+                            scDoc = PdfiumNative.FPDF_LoadMemDocument(scMem.Pointer, scrubbedBytes.Length, null);
                             if (scDoc == IntPtr.Zero)
                                 throw new InvalidOperationException($"Failed to load scrubbed page {p + 1}.");
                             int[] zero = [0];
@@ -2730,7 +2907,7 @@ public static partial class PdfRedaction
                         finally
                         {
                             if (scDoc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(scDoc);
-                            if (scMem != IntPtr.Zero) Marshal.FreeHGlobal(scMem);
+                            scMem?.Dispose();
                         }
                     }
                     else
@@ -2743,15 +2920,13 @@ public static partial class PdfRedaction
                 }
 
                 PdfiumNative.FPDF_CopyViewerPreferences(destDoc, srcDoc);
-                byte[] result = SavePdfiumDocDirectLocked(destDoc);
-                AppLogger.Action("Redact", $"Permanently burned {regions.Count} redaction(s) across {scrubbedPagePdfs.Count} page(s) in {sw.ElapsedMilliseconds}ms");
-                return result;
+                return SavePdfiumDocDirectLocked(destDoc);
             }
             finally
             {
                 if (destDoc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(destDoc);
                 if (srcDoc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(srcDoc);
-                if (srcMem != IntPtr.Zero) Marshal.FreeHGlobal(srcMem);
+                srcMem?.Dispose();
             }
         }
     }

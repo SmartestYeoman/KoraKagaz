@@ -2,7 +2,7 @@
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
-set "VERSION=2.2.0"
+set "VERSION=2.3.0"
 set "PUB_DIR=%~dp0dist\KoraKagaz_win-x64"
 set "STAGE_DIR=%~dp0dist\KoraKagaz_v%VERSION%_Portable_win-x64"
 set "ZIP_PATH=%~dp0dist\KoraKagaz_v%VERSION%_Portable_win-x64.zip"

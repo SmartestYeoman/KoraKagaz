@@ -1,24 +1,9 @@
-using System.Collections.ObjectModel;
-using System.Globalization;
 using System.IO;
-using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Microsoft.Win32;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.IO;
-using Wpf.Ui.Controls;
-using Button = System.Windows.Controls.Button;
-using ComboBox = System.Windows.Controls.ComboBox;
-using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
-using MessageBoxButton = System.Windows.MessageBoxButton;
-using MessageBoxImage = System.Windows.MessageBoxImage;
-using RadioButton = System.Windows.Controls.RadioButton;
-using TextBlock = System.Windows.Controls.TextBlock;
-using TextBox = System.Windows.Controls.TextBox;
 
 namespace KoraKagaz;
 
@@ -51,14 +36,11 @@ public static class ImagePdfService
         foreach (byte[] raw in imageByteList)
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var (encodedBytes, pxW, pxH) in DecodeImageFramesForPdf(raw))
+            foreach (var (encodedBytes, imgWpt, imgHpt) in DecodeImageFramesForPdf(raw))
             {
                 ct.ThrowIfCancellationRequested();
                 using var imgMs = new MemoryStream(encodedBytes, writable: false);
                 using XImage ximg = XImage.FromStream(imgMs);
-
-                double imgWpt = Math.Max(36.0, pxW * 72.0 / 96.0);
-                double imgHpt = Math.Max(36.0, pxH * 72.0 / 96.0);
 
                 PdfPage page = doc.AddPage();
                 if (mode == ImagePdfPageMode.OriginalImageSize)
@@ -70,14 +52,14 @@ public static class ImagePdfService
                 }
                 else
                 {
-                    bool landscape = pxW > pxH * 1.15;
+                    bool landscape = imgWpt > imgHpt * 1.15;
                     double pw = mode == ImagePdfPageMode.LetterFit ? 612.0 : 595.28;
                     double ph = mode == ImagePdfPageMode.LetterFit ? 792.0 : 841.89;
                     if (landscape) (pw, ph) = (ph, pw);
 
                     page.Width = XUnit.FromPoint(pw);
                     page.Height = XUnit.FromPoint(ph);
-                    double m = Math.Clamp(marginPt, 0.0, 72.0);
+                    double m = Math.Clamp(marginPt, 0.0, 144.0);
                     double availW = Math.Max(36.0, pw - m * 2.0);
                     double availH = Math.Max(36.0, ph - m * 2.0);
                     double scale = Math.Min(availW / imgWpt, availH / imgHpt);
@@ -109,6 +91,7 @@ public static class ImagePdfService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0) return [];
         Directory.CreateDirectory(outputFolder);
         int clampedDpi = Math.Clamp(dpi, 72, 600);
@@ -117,6 +100,8 @@ public static class ImagePdfService
         using var eng = PdfEngine.OpenBytes(pdfBytes, "img_exp.pdf", "img_exp.pdf", password);
         string safeBase = string.IsNullOrWhiteSpace(baseName) ? "page" : baseName.Trim();
         foreach (char bad in Path.GetInvalidFileNameChars()) safeBase = safeBase.Replace(bad, '_');
+
+        string[] outPaths = SafeFile.FreePaths(outputFolder, [.. pageIndices.Select(p => $"{safeBase}_p{p + 1:D3}{(asJpeg ? ".jpg" : ".png")}")]);
 
         for (int i = 0; i < pageIndices.Count; i++)
         {
@@ -128,8 +113,7 @@ public static class ImagePdfService
             PdfPageSize sz = eng.PageSizes[p];
             (int pxW, int pxH) = PdfOperations.ComputeUniformPixelSize(sz.WidthPt, sz.HeightPt, clampedDpi, minPx: 32, maxPx: 8000);
 
-            string ext = asJpeg ? ".jpg" : ".png";
-            string outPath = Path.Combine(outputFolder, $"{safeBase}_p{p + 1:D3}{ext}");
+            string outPath = outPaths[i];
 
             await Task.Run(() =>
             {
@@ -138,17 +122,12 @@ public static class ImagePdfService
                     ? new JpegBitmapEncoder { QualityLevel = Math.Clamp(jpegQuality, 60, 100) }
                     : new PngBitmapEncoder();
                 enc.Frames.Add(BitmapFrame.Create(bmp));
-                string tmpImg = $"{outPath}.{Guid.NewGuid():N}.tmp";
-                try
+                SafeFile.WriteViaTemp(outPath, tmpImg =>
                 {
-                    using (var fs = File.Create(tmpImg))
-                        enc.Save(fs);
-                    File.Move(tmpImg, outPath, overwrite: true);
-                }
-                finally
-                {
-                    if (File.Exists(tmpImg)) { try { File.Delete(tmpImg); } catch (Exception) { /* Best-effort temp file cleanup */ } }
-                }
+                    using var fs = new FileStream(tmpImg, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
+                    enc.Save(fs);
+                    fs.Flush(flushToDisk: true);
+                });
             }, ct).ConfigureAwait(false);
 
             exported.Add(outPath);
@@ -158,9 +137,19 @@ public static class ImagePdfService
         return exported;
     }
 
-    private static List<(byte[] EncodedBytes, int PixelWidth, int PixelHeight)> DecodeImageFramesForPdf(byte[] raw)
+    // As large as the picture says it is: 2480 dots at 300 to the inch are an A4 sheet, not 65 cm
+    private static (double Width, double Height) SizeOnPaper(BitmapFrame frame, bool onItsSide)
     {
-        var results = new List<(byte[], int, int)>();
+        static double Dpi(double said) => said is >= 50 and <= 4800 ? said : 96;
+        double w = frame.PixelWidth * 72.0 / Dpi(frame.DpiX), h = frame.PixelHeight * 72.0 / Dpi(frame.DpiY);
+        if (onItsSide) (w, h) = (h, w);
+        double fit = Math.Min(1, 14400 / Math.Max(w, h)); // no PDF page may be larger
+        return (Math.Max(36, w * fit), Math.Max(36, h * fit));
+    }
+
+    private static List<(byte[] EncodedBytes, double WidthPt, double HeightPt)> DecodeImageFramesForPdf(byte[] raw)
+    {
+        var results = new List<(byte[], double, double)>();
         bool isRawJpeg = raw.Length >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
 
         using var ms = new MemoryStream(raw, writable: false);
@@ -172,10 +161,11 @@ public static class ImagePdfService
             BitmapFrame frame = decoder.Frames[fi];
             ushort orient = ReadExifOrientation(frame);
             BitmapSource oriented = ApplyExifOrientation(frame, orient);
+            var (wide, high) = SizeOnPaper(frame, orient >= 5);
 
             if (isRawJpeg && frameCount == 1 && orient <= 1 && frame.Format != PixelFormats.Cmyk32)
             {
-                results.Add((raw, oriented.PixelWidth, oriented.PixelHeight));
+                results.Add((raw, wide, high));
                 continue;
             }
 
@@ -203,7 +193,7 @@ public static class ImagePdfService
                 pngEnc.Frames.Add(BitmapFrame.Create(pngSrc));
                 pngEnc.Save(outMs);
             }
-            results.Add((outMs.ToArray(), oriented.PixelWidth, oriented.PixelHeight));
+            results.Add((outMs.ToArray(), wide, high));
         }
 
         return results;
@@ -243,182 +233,5 @@ public static class ImagePdfService
         var tb = new TransformedBitmap(src, tx);
         tb.Freeze();
         return tb;
-    }
-}
-
-public sealed class ImagesToPdfDialog : FluentWindow
-{
-    private readonly ObservableCollection<string> _paths = [];
-    private readonly ListBox _listBox;
-    private readonly ComboBox _pageModeCombo;
-    private readonly TextBox _marginBox;
-    private readonly Button _createBtn;
-
-    public List<string> SelectedImagePaths => [.. _paths];
-    public ImagePdfPageMode PageMode => _pageModeCombo.SelectedIndex switch
-    {
-        1 => ImagePdfPageMode.LetterFit,
-        2 => ImagePdfPageMode.OriginalImageSize,
-        _ => ImagePdfPageMode.A4Fit
-    };
-    public double MarginPt => double.TryParse(_marginBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double m) ? Math.Clamp(m, 0, 72) : 24.0;
-
-    public ImagesToPdfDialog()
-    {
-        Grid body = DialogChrome.CreateShell(this, "Create PDF from Images", 720, 560, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var topBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-        var addBtn = new Button { Content = "+ Add Images...", Padding = new Thickness(12, 5, 12, 5), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 6, 0) };
-        var upBtn = new Button { Content = "Move Up", Padding = new Thickness(9, 5, 9, 5), Margin = new Thickness(0, 0, 6, 0) };
-        var downBtn = new Button { Content = "Move Down", Padding = new Thickness(9, 5, 9, 5), Margin = new Thickness(0, 0, 6, 0) };
-        var remBtn = new Button { Content = "Remove", Padding = new Thickness(9, 5, 9, 5) };
-        addBtn.Click += (_, _) => AddImages();
-        upBtn.Click += (_, _) => Move(-1);
-        downBtn.Click += (_, _) => Move(1);
-        foreach (Button b in new[] { addBtn, upBtn, downBtn, remBtn }) topBar.Children.Add(b);
-        Grid.SetRow(topBar, 0);
-        body.Children.Add(topBar);
-
-        _listBox = new ListBox
-        {
-            ItemsSource = _paths,
-            MinHeight = 220,
-            Margin = new Thickness(0, 0, 0, 10),
-            Tag = "Drop images here or click '+ Add Images...' • Drag rows up/down to reorder"
-        };
-        ListBoxDragReorderBehavior.Attach(
-            _listBox,
-            _paths,
-            onExternalFilesDropped: files =>
-            {
-                foreach (string f in files)
-                {
-                    if (MainWindow.ClassifyDroppedFile(f) == DroppedFileCategory.Image)
-                        _paths.Add(f);
-                }
-                if (_createBtn is not null) _createBtn.IsEnabled = _paths.Count > 0;
-            });
-        Grid.SetRow(_listBox, 1);
-        body.Children.Add(_listBox);
-
-        var optRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 2) };
-        optRow.Children.Add(new TextBlock { Text = "Page Fit:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
-        _pageModeCombo = new ComboBox { Width = 258, Margin = new Thickness(0, 0, 16, 0) };
-        _pageModeCombo.Items.Add("A4 Fit (Auto Portrait / Landscape)");
-        _pageModeCombo.Items.Add("US Letter Fit");
-        _pageModeCombo.Items.Add("Original Image Size (No Margins)");
-        _pageModeCombo.SelectedIndex = 0;
-        optRow.Children.Add(_pageModeCombo);
-
-        optRow.Children.Add(new TextBlock { Text = "Margin (pt):", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
-        _marginBox = new TextBox { Text = "24", Width = 56 };
-        optRow.Children.Add(_marginBox);
-        Grid.SetRow(optRow, 2);
-        body.Children.Add(optRow);
-
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
-        _createBtn = new Button { Content = "Create PDF...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
-        _createBtn.Click += (_, _) => { if (_paths.Count > 0) DialogResult = true; };
-        remBtn.Click += (_, _) => { if (_listBox.SelectedIndex >= 0) { _paths.RemoveAt(_listBox.SelectedIndex); _createBtn.IsEnabled = _paths.Count > 0; } };
-        _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete && _listBox.SelectedIndex >= 0) { e.Handled = true; _paths.RemoveAt(_listBox.SelectedIndex); _createBtn.IsEnabled = _paths.Count > 0; } };
-        Border actionBar = DialogChrome.CreateActionBar(null, [cancelBtn, _createBtn]);
-        Grid.SetRow(actionBar, 3);
-        body.Children.Add(actionBar);
-    }
-
-    private void AddImages()
-    {
-        var d = new OpenFileDialog
-        {
-            Title = "Select Images to Combine into PDF",
-            Multiselect = true,
-            Filter = "Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp|All Files (*.*)|*.*"
-        };
-        DialogPathMemory.ApplyOpenDirectory(d);
-        if (d.ShowDialog(this) == true)
-        {
-            if (d.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(d.FileNames[0]);
-            foreach (string f in d.FileNames) _paths.Add(f);
-            _createBtn.IsEnabled = _paths.Count > 0;
-        }
-    }
-
-    private void Move(int delta)
-    {
-        int i = _listBox.SelectedIndex, n = i + delta;
-        if (i < 0 || n < 0 || n >= _paths.Count) return;
-        _paths.Move(i, n);
-        _listBox.SelectedIndex = n;
-    }
-}
-
-public sealed class ExportImagesDialog : FluentWindow
-{
-    private readonly TextBox _rangeBox;
-    private readonly RadioButton _rbPng;
-    private readonly RadioButton _rbJpg;
-    private readonly ComboBox _dpiCombo;
-    private readonly int _totalPages;
-
-    public List<int> SelectedPages { get; private set; } = [];
-    public bool ExportAsJpeg => _rbJpg.IsChecked == true;
-    public int SelectedDpi => _dpiCombo.SelectedIndex switch { 0 => 150, 2 => 600, _ => 300 };
-
-    public ExportImagesDialog(string fileName, int totalPages, int currentPage)
-    {
-        _totalPages = totalPages;
-        Grid body = DialogChrome.CreateShell(this, "Export PDF Pages as Images", 500);
-        var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = $"{fileName} — {totalPages} page(s)",
-            Opacity = 0.78,
-            Margin = new Thickness(0, 0, 0, 12),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
-
-        stack.Children.Add(DialogChrome.SectionLabel("Pages to export (All or e.g. 1-5, 8):"));
-        _rangeBox = new TextBox { Text = totalPages <= 25 ? "All" : currentPage.ToString(), Margin = new Thickness(0, 0, 0, 12) };
-        stack.Children.Add(_rangeBox);
-
-        stack.Children.Add(DialogChrome.SectionLabel("Image Format:"));
-        var fmtRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
-        _rbPng = new RadioButton { Content = "PNG (Lossless sharp text)", IsChecked = true, Margin = new Thickness(0, 0, 18, 0) };
-        _rbJpg = new RadioButton { Content = "JPEG (Smaller file size)" };
-        fmtRow.Children.Add(_rbPng);
-        fmtRow.Children.Add(_rbJpg);
-        stack.Children.Add(fmtRow);
-
-        stack.Children.Add(DialogChrome.SectionLabel("Resolution (DPI):"));
-        _dpiCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 16) };
-        _dpiCombo.Items.Add("150 DPI — Fast / Screen Sharing");
-        _dpiCombo.Items.Add("300 DPI — Crisp Print & Filing (Recommended)");
-        _dpiCombo.Items.Add("600 DPI — Ultra High Resolution");
-        _dpiCombo.SelectedIndex = 1;
-        stack.Children.Add(_dpiCombo);
-
-        var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) };
-        var exportBtn = new Button { Content = "Choose Folder & Export...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
-        exportBtn.Click += (_, _) =>
-        {
-            try
-            {
-                SelectedPages = PdfOperations.ParsePageRanges(_rangeBox.Text, _totalPages);
-                DialogResult = true;
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, ex.Message, "Export Images", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        };
-        footer.Children.Add(cancelBtn);
-        footer.Children.Add(exportBtn);
-        stack.Children.Add(footer);
-        body.Children.Add(stack);
     }
 }

@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KoraKagaz: free offline PDF editor for Windows</title>
+<meta name="description" content="Free, open-source PDF editor for Windows 10 and 11. Merge, split, compress, edit, OCR in English and Hindi, redact, sign and convert PDFs offline. No account, no upload.">
+<link rel="canonical" href="https://smartestyeoman.github.io/KoraKagaz/">
+<link rel="preload" href="assets/anek-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/page.css">
+<link rel="icon" href="logo.png">
+<meta name="theme-color" content="#C62233">
+<meta property="og:type" content="website">
+<meta property="og:title" content="KoraKagaz: free offline PDF editor for Windows">
+<meta property="og:description" content="Merge, split, compress, edit, read scans, redact, sign and convert PDFs on your own PC. Free and open source.">
+<meta property="og:url" content="https://smartestyeoman.github.io/KoraKagaz/">
+<meta property="og:image" content="https://smartestyeoman.github.io/KoraKagaz/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"KoraKagaz","description":"Free, open-source PDF editor for Windows that works offline.","operatingSystem":"Windows 10, Windows 11","applicationCategory":"BusinessApplication","softwareVersion":"2.3.0","license":"https://opensource.org/license/mit","url":"https://smartestyeoman.github.io/KoraKagaz/","downloadUrl":"https://github.com/SmartestYeoman/KoraKagaz/releases/latest","screenshot":"https://smartestyeoman.github.io/KoraKagaz/screenshots/viewer-light.png","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+</script>
+<script>document.documentElement.classList.add('js')</script>
+<script type="module" src="assets/page.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="field"><nav class="wrap nav" aria-label="Main">
+<a class="brand" href="./"><img src="logo.png" width="36" height="36" alt=""><span>KoraKagaz</span></a>
+<a href="#tools">Tools</a><a href="#online">Privacy</a><a href="#questions">Questions</a>
+<a class="keep" href="https://github.com/SmartestYeoman/KoraKagaz">Source code</a>
+</nav></header>
+<main id="main">
+<section class="field hero"><div class="wrap">
+<div class="hero__text">
+<h1 class="rise">Edit PDFs without uploading them</h1>
+<div class="rise" style="--i:1"><p class="lead">KoraKagaz is a free, open-source PDF editor for Windows. It works offline.</p>
+<div class="hero__act"><a class="btn" href="#get">Download for Windows</a><a href="#try">Try redacting</a></div></div>
+</div>
+<figure class="shot rise" style="--i:2"><picture>
+<source media="(prefers-color-scheme: dark)" type="image/webp" srcset="screenshots/web/viewer-dark-900.webp 900w, screenshots/web/viewer-dark.webp 1800w" sizes="(max-width: 40rem) 165vw, (max-width: 1488px) 92vw, 1360px">
+<img src="screenshots/web/viewer-light.webp" srcset="screenshots/web/viewer-light-900.webp 900w, screenshots/web/viewer-light.webp 1800w" sizes="(max-width: 40rem) 165vw, (max-width: 1488px) 92vw, 1360px" width="1800" height="1102" fetchpriority="high" alt="KoraKagaz showing a yearly report, with small previews of its pages at the side">
+</picture></figure>
+</div></section>
+
+<section class="try" id="try"><div class="wrap try__grid">
+<div class="stack">
+<h2>Blacked out means gone</h2>
+<p class="lead">A black box drawn over text often leaves the text underneath. KoraKagaz takes it out of the file.</p>
+<div class="try__act"><button class="btn" id="act" type="button">Find private data</button><button class="btn btn--quiet" id="back" type="button" hidden>Put it back</button></div>
+<output class="soft" id="say" aria-live="polite">Try it on this made-up invoice. It is a small copy of what the app does inside a PDF.</output>
+</div>
+<div class="sheet" id="sheet">
+<div class="sheet__top"><h3>Invoice</h3><p><b>INV-2041</b><br>12 June 2026</p></div>
+<div class="sheet__who">
+<p><b>Bluebird Tea Company</b><br>GSTIN <span class="pii">27AABCB1234F1Z5</span><br><span class="pii">accounts@example.com</span><br><span class="pii">+91 98765 43210</span></p>
+<p><b>Asha Verma</b><br><span class="pii">14 Garden Road, Pune 411001</span><br>PAN <span class="pii">PQRPV6789K</span><br><span class="pii">asha.verma@example.com</span></p>
+</div>
+<table><thead><tr><th scope="col">Item</th><th scope="col">Amount</th></tr></thead>
+<tbody><tr><td>Darjeeling first flush, 100 g</td><td>11,040.00</td></tr><tr><td>Masala chai, 250 g</td><td>14,400.00</td></tr><tr><td>Gift box, wood</td><td>10,680.00</td></tr></tbody>
+<tfoot><tr><td>Total</td><td>36,120.00</td></tr></tfoot></table>
+<p class="sheet__bank">Pay to account <span class="pii">001234567890</span> within 14 days</p>
+</div>
+</div></section>
+
+<section class="tools" id="tools"><div class="wrap">
+<div class="tools__head"><h2>38 tools in one window</h2><p class="lead soft">Long jobs run in the background, so you can keep reading.</p></div>
+<div class="tabs" role="tablist" aria-label="Some of the tools">
+<button role="tab" type="button" id="t-organize-pages" aria-controls="p-organize-pages">Pages</button>
+<button role="tab" type="button" id="t-compress" aria-controls="p-compress">Compress</button>
+<button role="tab" type="button" id="t-copy-table" aria-controls="p-copy-table">Tables</button>
+<button role="tab" type="button" id="t-redact" aria-controls="p-redact">Redact</button>
+<button role="tab" type="button" id="t-sign" aria-controls="p-sign">Sign</button>
+<button role="tab" type="button" id="t-compare" aria-controls="p-compare">Compare</button>
+<button role="tab" type="button" id="t-reconcile" aria-controls="p-reconcile">Reconcile</button>
+</div>
+<div class="panel" role="tabpanel" id="p-organize-pages" aria-labelledby="t-organize-pages"><div><h3>Put pages in order</h3><p class="soft">Drag, turn, copy or delete them, and add pages from other files.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/organize-pages.webp" srcset="screenshots/web/organize-pages-900.webp 900w, screenshots/web/organize-pages.webp 1800w" sizes="(max-width: 60rem) 92vw, 1000px" width="1800" height="1102" alt="PDF pages in a grid, ready to be moved"></figure></div>
+<div class="panel" role="tabpanel" id="p-compress" aria-labelledby="t-compress"><div><h3>See the smaller file first</h3><p class="soft">The original and the result stand side by side before you save.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/compress.webp" srcset="screenshots/web/compress-900.webp 900w, screenshots/web/compress.webp 1300w" sizes="(max-width: 60rem) 92vw, 1000px" width="1300" height="751" alt="Compress window with the original beside the smaller file"></figure></div>
+<div class="panel" role="tabpanel" id="p-copy-table" aria-labelledby="t-copy-table"><div><h3>Take a table to Excel</h3><p class="soft">Draw a frame around it. The columns stay columns.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/copy-table.webp" srcset="screenshots/web/copy-table-900.webp 900w, screenshots/web/copy-table.webp 1050w" sizes="(max-width: 60rem) 92vw, 1000px" width="1050" height="750" alt="A table taken out of a PDF, ready to copy"></figure></div>
+<div class="panel" role="tabpanel" id="p-redact" aria-labelledby="t-redact"><div><h3>Check every place found</h3><p class="soft">Tax numbers, bank accounts, e-mail, phone numbers, names and addresses.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/redact.webp" srcset="screenshots/web/redact-900.webp 900w, screenshots/web/redact.webp 1300w" sizes="(max-width: 60rem) 92vw, 1000px" width="1300" height="800" alt="Redact window listing the private details in an invoice"></figure></div>
+<div class="panel" role="tabpanel" id="p-sign" aria-labelledby="t-sign"><div><h3>Sign with a certificate</h3><p class="soft">From a USB token, Windows or a file. Put the mark where you want it.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/sign.webp" srcset="screenshots/web/sign-900.webp 900w, screenshots/web/sign.webp 1800w" sizes="(max-width: 60rem) 92vw, 1000px" width="1800" height="1102" alt="A digital signature being placed on a contract"></figure></div>
+<div class="panel" role="tabpanel" id="p-compare" aria-labelledby="t-compare"><div><h3>Find what changed</h3><p class="soft">Two versions of a contract, with every difference marked.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/compare.webp" srcset="screenshots/web/compare-900.webp 900w, screenshots/web/compare.webp 1350w" sizes="(max-width: 60rem) 92vw, 1000px" width="1350" height="813" alt="Two versions of a contract with the differences marked"></figure></div>
+<div class="panel" role="tabpanel" id="p-reconcile" aria-labelledby="t-reconcile"><div><h3>Match two statements</h3><p class="soft">Bank against ledger, entry by entry, with the missing ones listed.</p></div><figure class="shot"><img loading="lazy" src="screenshots/web/reconcile.webp" srcset="screenshots/web/reconcile-900.webp 900w, screenshots/web/reconcile.webp 1400w" sizes="(max-width: 60rem) 92vw, 1000px" width="1400" height="825" alt="A bank statement matched with a ledger"></figure></div>
+<details class="all"><summary>Everything it can do</summary><dl>
+<div><dt>Pages</dt><dd>Organize, merge, split and compress. One pack from many files, with index and size limit. The same step for a whole folder. Repair damaged files.</dd></div>
+<div><dt>Edit</dt><dd>Change text on the page, erase an area, add pictures, stamps, form fields, bookmarks and links. Highlight, draw and comment.</dd></div>
+<div><dt>Convert</dt><dd>PDF to Word, Excel, PowerPoint, HTML, Markdown, pictures and PDF/A. Office files, HTML, text and pictures to PDF.</dd></div>
+<div><dt>Read scans (OCR)</dt><dd>Makes scanned pages searchable in English and Hindi and lists doubtful numbers.</dd></div>
+<div><dt>Protect</dt><dd>Black out private data in PDFs, ZIP, Word and Excel. Set or remove a password. Remove hidden data.</dd></div>
+<div><dt>Sign</dt><dd>With a USB token, a Windows certificate or a certificate file. See who signed a PDF and whether it was changed.</dd></div>
+<div><dt>Finish</dt><dd>Page numbers, headers, watermark, crop, straighten scans.</dd></div>
+<div><dt>Compare</dt><dd>What differs between two PDFs. Two statements matched entry by entry, from PDF, Excel or CSV.</dd></div>
+<div><dt>Read and print</dt><dd>Tabs, split view, dark pages, search in all open files. Booklets, both sides and several pages per sheet.</dd></div>
+</dl></details>
+</div></section>
+
+<section class="hindi"><div class="wrap">
+<p class="hindi__word" lang="hi">कोरा काग़ज़</p>
+<div class="hindi__text"><h2>Kora kagaz is Hindi for blank paper</h2>
+<p class="lead soft">So it reads Hindi as well as English. Scanned pages become searchable without internet, and numbers that look doubtful are listed for you to check.</p></div>
+</div></section>
+
+<section class="online" id="online"><div class="wrap">
+<h2>What can go online, and when</h2>
+<div class="online__grid">
+<div class="stack"><div class="figure" id="tray"></div>
+<p>The tools need no internet. There is no account, no advertising and no usage statistics. One switch, Strict offline mode, blocks everything listed here.</p>
+<p><a href="https://github.com/SmartestYeoman/KoraKagaz/blob/main/PRIVACY.md">Read the full list</a></p></div>
+<table><thead><tr><th scope="col">What</th><th scope="col">When</th><th scope="col">What is sent</th></tr></thead><tbody>
+<tr><th scope="row">New version</th><td>If you say yes to the check</td><td>The app’s name and version</td></tr>
+<tr><th scope="row">Certificate check</th><td>When you press Check now, or always if you choose that</td><td>The certificate’s serial number</td></tr>
+<tr><th scope="row">Time stamp</th><td>When you sign with one</td><td>A fingerprint of the signature, not the document</td></tr>
+<tr><th scope="row">AI assistant</th><td>If you set one up and ask it something</td><td>Your question and the pages you allowed, private details masked</td></tr>
+</tbody></table>
+</div></div></section>
+
+<section class="field get" id="get"><div class="wrap get__grid">
+<div><h2>Free, also for work</h2>
+<p class="lead" style="margin-top:var(--space-lg)">For 64-bit Windows 10 and 11. The installer needs no administrator rights. The portable ZIP runs from a USB stick.</p>
+<div class="get__act"><a class="btn" href="https://github.com/SmartestYeoman/KoraKagaz/releases/latest">Go to the download</a><a class="btn btn--quiet" href="https://github.com/SmartestYeoman/KoraKagaz">Read the source code</a></div></div>
+<div><h3>Windows will ask if you trust it</h3>
+<p style="margin-top:var(--space-sm)">The app is not signed with a certificate Windows knows yet. Check that you have the real file:</p>
+<ol><li>Open PowerShell in your download folder and run this:
+<div class="code"><code id="cmd">Get-FileHash .\KoraKagaz_Setup_2.3.0_x64.exe</code><button id="copy" type="button">Copy</button></div></li>
+<li>Compare the result with SHA256SUMS.txt on the download page.</li>
+<li>If both are the same and you trust the project, choose More info, then Run anyway. If not, delete the file.</li></ol></div>
+</div></section>
+
+<section class="ask" id="questions"><div class="wrap ask__grid">
+<h2>Questions</h2>
+<div>
+<details><summary>Can it replace Acrobat or a PDF website?</summary><p>For the tools listed here, yes. Try it on a copy of your own files and see whether the result suits you.</p></details>
+<details><summary>Do I need Word or Excel for converting?</summary><p>No.</p></details>
+<details><summary>Does redaction find everything?</summary><p>The search can miss something, so look through the pages before you send them. What you black out is taken out of the file.</p></details>
+<details><summary>Is it really free?</summary><p>Yes. The MIT licence lets you use, copy and change it, at home and at work.</p></details>
+<details><summary>Does it run on Mac or Linux?</summary><p>No, only on Windows.</p></details>
+</div></div></section>
+</main>
+<footer><div class="wrap">
+<ul><li><a href="https://github.com/SmartestYeoman/KoraKagaz">GitHub</a></li><li><a href="https://github.com/SmartestYeoman/KoraKagaz/issues">Report a mistake</a></li><li><a href="https://github.com/SmartestYeoman/KoraKagaz/blob/main/PRIVACY.md">Privacy</a></li><li><a href="https://github.com/SmartestYeoman/KoraKagaz/blob/main/LICENSE">MIT licence</a></li></ul>
+<p class="small soft">All documents and names in the pictures are made up. This page sets no cookies and loads nothing from other sites. Typeface: Anek. Paper tray: hairline by Lucas Marques. Design help: Hallmark and unslop by Damir Sokolovsky.</p>
+</div></footer>
+</body></html>

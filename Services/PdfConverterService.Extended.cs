@@ -28,6 +28,7 @@ public static partial class PdfConverterService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0)
             throw new InvalidOperationException("No PDF pages provided for PowerPoint export.");
 
@@ -38,7 +39,7 @@ public static partial class PdfConverterService
 
         try
         {
-            using (var engine = PdfEngine.OpenBytes(pdfBytes, "pptx_src.pdf", "pptx_src.pdf", password))
+            using (var engine = OpenForReading(pdfBytes, "pptx_src.pdf", password, pageIndices))
             using (PresentationDocument presDoc = PresentationDocument.Create(tmpPptx, PresentationDocumentType.Presentation))
             {
                 int firstValid = pageIndices.FirstOrDefault(p => p >= 0 && p < engine.PageCount, -1);
@@ -168,12 +169,12 @@ public static partial class PdfConverterService
                 presPart.Presentation!.Save();
             }
 
-            File.Move(tmpPptx, outputPptxPath, overwrite: true);
+            SafeFile.CommitTempFile(tmpPptx, outputPptxPath);
             AppLogger.Action("Convert", $"Exported {pageIndices.Count} page(s) to PowerPoint '{outputPptxPath}' in {sw.ElapsedMilliseconds}ms");
         }
         finally
         {
-            try { if (File.Exists(tmpPptx)) File.Delete(tmpPptx); } catch (Exception) { /* Best-effort temp file cleanup */ }
+            SafeFile.TryDelete(tmpPptx, "Convert");
         }
     }
 
@@ -535,16 +536,7 @@ public static partial class PdfConverterService
         string title = Path.GetFileNameWithoutExtension(outputHtmlPath);
         string? assetDir = embedImagesBase64 ? null : Path.Combine(outDir ?? ".", title + "_assets");
         string html = await ConvertPdfToHtmlStringAsync(pdfBytes, password, title, pageIndices, useOcrForScanned, embedImagesBase64, assetDir, progress, ct).ConfigureAwait(false);
-        string tmp = $"{outputHtmlPath}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(tmp, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct).ConfigureAwait(false);
-            File.Move(tmp, outputHtmlPath, overwrite: true);
-        }
-        finally
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ }
-        }
+        await SafeFile.WriteTextAsync(outputHtmlPath, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct: ct).ConfigureAwait(false);
     }
 
     public static async Task<string> ConvertPdfToHtmlStringAsync(
@@ -558,11 +550,12 @@ public static partial class PdfConverterService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0)
             throw new InvalidOperationException("No PDF pages provided for HTML export.");
 
         var sw = Stopwatch.StartNew();
-        using var engine = PdfEngine.OpenBytes(pdfBytes, "html_src.pdf", "html_src.pdf", password);
+        using var engine = OpenForReading(pdfBytes, "html_src.pdf", password, pageIndices);
 
         var pagesData = new List<(int PageIndex, PdfPageSize Size, List<PageBlock> Blocks)>();
 
@@ -642,7 +635,7 @@ public static partial class PdfConverterService
                         {
                             Directory.CreateDirectory(externalAssetDir);
                             string imgFile = $"p{p + 1}_img{imgSeq}.png";
-                            File.WriteAllBytes(Path.Combine(externalAssetDir, imgFile), ib.Image.PngBytes);
+                            SafeFile.WriteBytes(Path.Combine(externalAssetDir, imgFile), ib.Image.PngBytes);
                             src = $"{Path.GetFileName(externalAssetDir)}/{imgFile}";
                         }
                         int wPx = Math.Clamp((int)Math.Round((ib.Image.Right - ib.Image.Left) * 1.33), 32, 780);
@@ -804,16 +797,7 @@ public static partial class PdfConverterService
         string? assetDir = extractImagesNextToMd ? Path.Combine(outDir ?? ".", stem + "_assets") : null;
 
         string md = await ConvertPdfToMarkdownStringAsync(pdfBytes, password, pageIndices, useOcrForScanned, assetDir, progress, ct).ConfigureAwait(false);
-        string tmp = $"{outputMdPath}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(tmp, md, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct).ConfigureAwait(false);
-            File.Move(tmp, outputMdPath, overwrite: true);
-        }
-        finally
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ }
-        }
+        await SafeFile.WriteTextAsync(outputMdPath, md, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct: ct).ConfigureAwait(false);
     }
 
     public static async Task<string> ConvertPdfToMarkdownStringAsync(
@@ -825,11 +809,12 @@ public static partial class PdfConverterService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0)
             throw new InvalidOperationException("No PDF pages provided for Markdown export.");
 
         var sw = Stopwatch.StartNew();
-        using var engine = PdfEngine.OpenBytes(pdfBytes, "md_src.pdf", "md_src.pdf", password);
+        using var engine = OpenForReading(pdfBytes, "md_src.pdf", password, pageIndices);
 
         var pagesData = new List<(int PageIndex, PdfPageSize Size, List<PageBlock> Blocks)>();
 
@@ -889,7 +874,7 @@ public static partial class PdfConverterService
                         imgSeq++;
                         Directory.CreateDirectory(externalAssetDir);
                         string imgFile = $"p{p + 1}_img{imgSeq}.png";
-                        File.WriteAllBytes(Path.Combine(externalAssetDir, imgFile), ib.Image.PngBytes);
+                        SafeFile.WriteBytes(Path.Combine(externalAssetDir, imgFile), ib.Image.PngBytes);
                         sb.AppendLine($"![Page {p + 1} Figure {imgSeq}]({Path.GetFileName(externalAssetDir)}/{imgFile})");
                         sb.AppendLine();
                     }
@@ -930,7 +915,7 @@ public static partial class PdfConverterService
                         sb.AppendLine(headingPrefix + plain);
                         sb.AppendLine();
                     }
-                    else if (plain.StartsWith("• ") || plain.StartsWith("▪ ") || plain.StartsWith("– "))
+                    else if (plain.StartsWith("• ", StringComparison.Ordinal) || plain.StartsWith("▪ ", StringComparison.Ordinal) || plain.StartsWith("– ", StringComparison.Ordinal))
                     {
                         sb.AppendLine("- " + FormatMarkdownLineRuns(paraLines, stripLeadingBullet: true));
                     }
@@ -976,7 +961,7 @@ public static partial class PdfConverterService
             {
                 if (blocks[bi] is TablePageBlock tb)
                 {
-                    AppendMarkdownTable(sb, tb.Table);
+                    AppendCompactTable(sb, tb.Table);
                     sb.AppendLine();
                     bi++;
                 }
@@ -1009,7 +994,7 @@ public static partial class PdfConverterService
                         sb.AppendLine(headingPrefix + plain);
                         sb.AppendLine();
                     }
-                    else if (plain.StartsWith("• ") || plain.StartsWith("▪ ") || plain.StartsWith("– ") || plain.StartsWith("- "))
+                    else if (plain.StartsWith("• ", StringComparison.Ordinal) || plain.StartsWith("▪ ", StringComparison.Ordinal) || plain.StartsWith("– ", StringComparison.Ordinal) || plain.StartsWith("- ", StringComparison.Ordinal))
                     {
                         sb.AppendLine("- " + plain.TrimStart('•', '▪', '–', '-', ' '));
                     }
@@ -1030,7 +1015,7 @@ public static partial class PdfConverterService
         if (visualFigureCount > 0)
         {
             string dimNote = string.IsNullOrWhiteSpace(visualFigureSummary) ? string.Empty : $" ({visualFigureSummary})";
-            sb.AppendLine($"> [Embedded Visual on p.{pageNumber1Based}: {visualFigureCount} figure/photo object(s){dimNote}; any readable text was extracted locally via OCR]");
+            sb.AppendLine($"> [Embedded Visual: {Words.N(visualFigureCount, "picture")}{dimNote}]");
         }
 
         return TextQualitySanitizer.SanitizeForConsumption(sb.ToString(), healLineHyphens: true);
@@ -1073,6 +1058,26 @@ public static partial class PdfConverterService
             }
         }
         return sb.ToString().Trim();
+    }
+
+    /// <summary>
+    /// A table for AI use: no padding, and columns and rows without any text are left out. They cost tokens and say nothing.
+    /// </summary>
+    internal static void AppendCompactTable(StringBuilder sb, DetectedTable table)
+    {
+        string Text(int r, int c) => table.Cells[r, c] is { IsMergedContinuation: false } cell
+            ? System.Text.RegularExpressions.Regex.Replace(cell.SingleLineText, @"\s+", " ").Trim().Replace("|", "\\|") : string.Empty;
+        List<int> cols = [.. Enumerable.Range(0, table.ColCount).Where(c => Enumerable.Range(0, table.RowCount).Any(r => Text(r, c).Length > 0))];
+        if (cols.Count == 0) return;
+        bool first = true;
+        for (int r = 0; r < table.RowCount; r++)
+        {
+            string row = "|" + string.Concat(cols.Select(c => Text(r, c) + "|"));
+            if (row.Length == cols.Count + 1) continue;
+            sb.AppendLine(row);
+            if (first) sb.Append('|').AppendLine(string.Concat(Enumerable.Repeat("-|", cols.Count)));
+            first = false;
+        }
     }
 
     private static void AppendMarkdownTable(StringBuilder sb, DetectedTable table)

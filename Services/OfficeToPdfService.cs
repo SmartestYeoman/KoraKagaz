@@ -1,39 +1,64 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Windows;
-using System.Windows.Controls;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DW = DocumentFormat.OpenXml.Drawing;
-using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
 using P = DocumentFormat.OpenXml.Presentation;
 using Ss = DocumentFormat.OpenXml.Spreadsheet;
 using Wp = DocumentFormat.OpenXml.Wordprocessing;
-using Microsoft.Win32;
 using PdfSharp.Drawing;
+using PdfSharp.Fonts;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.IO;
-using Wpf.Ui.Controls;
-using Button = System.Windows.Controls.Button;
-using CheckBox = System.Windows.Controls.CheckBox;
-using ComboBox = System.Windows.Controls.ComboBox;
-using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
-using MessageBoxButton = System.Windows.MessageBoxButton;
-using MessageBoxImage = System.Windows.MessageBoxImage;
-using TextBlock = System.Windows.Controls.TextBlock;
 
 namespace KoraKagaz;
 
 public enum OfficePdfOrientation { Auto, PortraitA4, LandscapeA4 }
 
 /// <summary>100% offline converter turning Word (.docx), Excel (.xlsx), Markdown (.md), HTML (.html), CSV & TXT into clean vector PDFs.</summary>
-public static class OfficeToPdfService
+public static partial class OfficeToPdfService
 {
     public static readonly string[] SupportedExtensions = [".docx", ".xlsx", ".pptx", ".md", ".html", ".htm", ".txt", ".csv"];
+
+    // PDFsharp refuses a resolver once it has drawn any text, so it is set when the program loads.
+    [ModuleInitializer]
+    internal static void RegisterFontFallback() => GlobalFontSettings.FallbackFontResolver = new NirmalaFontResolver();
+
+    /// <summary>Converts file after file into a folder. One that cannot be converted is named with its reason and does not stop the others.</summary>
+    internal static async Task<List<BatchItemResult>> ConvertFilesAsync(IReadOnlyList<string> files, string outDir, OfficePdfOrientation orient, Action<string, double?> report, CancellationToken ct)
+    {
+        var results = new List<BatchItemResult>();
+        for (int i = 0; i < files.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            string src = files[i];
+            report($"Converting ({i + 1}/{files.Count}): {Path.GetFileName(src)}...", i * 100.0 / files.Count);
+            try
+            {
+                string dst = await Task.Run(() =>
+                {
+                    byte[] pdf = ConvertFileToPdf(src, orient);
+                    ct.ThrowIfCancellationRequested();
+                    string free = SafeFile.FreePath(outDir, Path.GetFileNameWithoutExtension(src) + ".pdf"); // "a.docx" and "a.xlsx" both want "a.pdf"
+                    PdfOperations.SaveAtomic(free, pdf);
+                    return free;
+                }, ct);
+                results.Add(new BatchItemResult(src, dst, true, "converted"));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                AppLogger.Error("Convert", $"Could not convert '{Path.GetFileName(src)}'", ex);
+                results.Add(new BatchItemResult(src, null, false, ex.Plain()));
+            }
+        }
+        return results;
+    }
 
     public static byte[] ConvertFileToPdf(string inputPath, OfficePdfOrientation orientation = OfficePdfOrientation.Auto, bool preferLocalEdgeForHtml = true)
     {
@@ -42,92 +67,25 @@ public static class OfficeToPdfService
 
         string ext = Path.GetExtension(inputPath).ToLowerInvariant();
         string title = Path.GetFileNameWithoutExtension(inputPath);
-        return ext switch
+        try
         {
-            ".docx" => ConvertWordToPdf(File.ReadAllBytes(inputPath), title, orientation),
-            ".xlsx" => ConvertExcelToPdf(File.ReadAllBytes(inputPath), title, orientation),
-            ".pptx" => ConvertPowerPointToPdf(File.ReadAllBytes(inputPath), title, orientation),
-            ".md" => ConvertMarkdownToPdf(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(inputPath), out _), title, orientation),
-            ".csv" => ConvertCsvToPdf(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(inputPath), out _), title, orientation),
-            ".txt" => ConvertPlainTextToPdf(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(inputPath), out _), title, orientation),
-            ".html" or ".htm" => ConvertHtmlFileToPdf(inputPath, title, orientation, preferLocalEdgeForHtml),
-            _ => throw new NotSupportedException($"Unsupported format '{ext}'. Supported: {string.Join(", ", SupportedExtensions)}")
-        };
-    }
-
-    public static byte[] ConvertWordToPdf(byte[] docxBytes, string title, OfficePdfOrientation orientation = OfficePdfOrientation.Auto)
-    {
-        var sw = Stopwatch.StartNew();
-        using var inMs = new MemoryStream(docxBytes, writable: false);
-        using WordprocessingDocument wordDoc = WordprocessingDocument.Open(inMs, false);
-        Wp.Body? body = wordDoc.MainDocumentPart?.Document?.Body;
-
-        using var pdf = CreatePdfDoc(title);
-        bool landscape = orientation == OfficePdfOrientation.LandscapeA4;
-        using var writer = new VectorFlowWriter(pdf, landscape);
-
-        MainDocumentPart? mainPart = wordDoc.MainDocumentPart;
-        if (body is not null)
-        {
-            foreach (var child in body.ChildElements)
+            return ext switch
             {
-                if (child is Wp.Paragraph para)
-                {
-                    if (mainPart is not null)
-                    {
-                        foreach (byte[] imgBytes in ExtractWordParagraphImages(mainPart, para))
-                            writer.DrawEmbeddedImage(imgBytes);
-                    }
-
-                    string styleId = para.ParagraphProperties?.ParagraphStyleId?.Val?.Value ?? string.Empty;
-                    bool isHeading = styleId.StartsWith("Heading", StringComparison.OrdinalIgnoreCase)
-                                  || styleId.Equals("Title", StringComparison.OrdinalIgnoreCase);
-                    int headingLevel = styleId.Contains('1') || styleId.Equals("Title", StringComparison.OrdinalIgnoreCase) ? 1
-                                     : styleId.Contains('2') ? 2 : 3;
-                    bool hasList = para.ParagraphProperties?.NumberingProperties is not null;
-                    string align = GetWordParagraphAlignment(para);
-
-                    List<InlineStyledRun> styledRuns = ExtractWordParagraphRuns(para, forceBold: isHeading);
-                    string fullText = string.Concat(styledRuns.Select(r => r.Text));
-                    if (string.IsNullOrWhiteSpace(fullText))
-                    {
-                        if (!para.Descendants<DW.Blip>().Any()) writer.AddVerticalGap(6);
-                        continue;
-                    }
-                    if (hasList && !fullText.TrimStart().StartsWith("•"))
-                        styledRuns.Insert(0, new InlineStyledRun("• ", isHeading, false));
-
-                    double fontSize = isHeading ? (headingLevel == 1 ? 15.5 : headingLevel == 2 ? 13.0 : 11.5) : 10.5;
-                    writer.DrawStyledRunsParagraph(styledRuns, fontSize, isHeading: isHeading, alignment: align);
-                }
-                else if (child is Wp.Table tbl)
-                {
-                    var mergedRows = new List<List<MergedTableCell>>();
-                    foreach (Wp.TableRow tr in tbl.Elements<Wp.TableRow>())
-                    {
-                        var cells = new List<MergedTableCell>();
-                        foreach (Wp.TableCell tc in tr.Elements<Wp.TableCell>())
-                        {
-                            var tcPr = tc.TableCellProperties;
-                            int span = Math.Max(1, tcPr?.GridSpan?.Val?.Value ?? 1);
-                            var vm = tcPr?.VerticalMerge;
-                            bool isVCont = vm is not null && (vm.Val is null || vm.Val.Value == Wp.MergedCellValues.Continue);
-                            string text = isVCont ? string.Empty : Regex.Replace(tc.InnerText ?? string.Empty, @"\s+", " ").Trim();
-                            cells.Add(new MergedTableCell(text, span, isVCont));
-                        }
-                        if (cells.Count > 0) mergedRows.Add(cells);
-                    }
-                    if (mergedRows.Count > 0)
-                        writer.DrawMergedTable(mergedRows, firstRowHeader: true);
-                }
-            }
+                ".docx" => ConvertWordToPdf(File.ReadAllBytes(inputPath), title, orientation),
+                ".xlsx" => ConvertExcelToPdf(File.ReadAllBytes(inputPath), title, orientation),
+                ".pptx" => ConvertPowerPointToPdf(File.ReadAllBytes(inputPath), title, orientation),
+                ".md" => ConvertMarkdownToPdf(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(inputPath), out _), title, orientation),
+                ".csv" => ConvertCsvToPdf(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(inputPath), out _), title, orientation),
+                ".txt" => ConvertPlainTextToPdf(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(inputPath), out _), title, orientation),
+                ".html" or ".htm" => ConvertHtmlFileToPdf(inputPath, title, orientation, preferLocalEdgeForHtml),
+                _ => throw new NotSupportedException($"Unsupported format '{ext}'. Supported: {string.Join(", ", SupportedExtensions)}")
+            };
         }
-
-        writer.EnsureAtLeastOnePage();
-        int pageCount = pdf.PageCount;
-        byte[] result = SavePdfBytes(pdf);
-        AppLogger.Action("Convert", $"Word (.docx) -> PDF ({pageCount} pg, {result.Length / 1024} KB) in {sw.ElapsedMilliseconds}ms");
-        return result;
+        catch (Exception ex) when (ext is ".docx" or ".xlsx" or ".pptx"
+            && ex is FileFormatException or InvalidDataException or OpenXmlPackageException or System.Xml.XmlException)
+        {
+            throw new InvalidDataException($"'{Path.GetFileName(inputPath)}' could not be read. The file is empty, damaged, password-protected or not a real {ext} file.", ex);
+        }
     }
 
     public static byte[] ConvertExcelToPdf(byte[] xlsxBytes, string title, OfficePdfOrientation orientation = OfficePdfOrientation.Auto)
@@ -141,8 +99,13 @@ public static class OfficeToPdfService
         using var pdf = CreatePdfDoc(title);
         if (wbPart?.Workbook?.Sheets is not null)
         {
+            Dictionary<uint, string> numberFormats = BuildExcelStyleFormats(wbPart.WorkbookStylesPart?.Stylesheet);
+            int sheetIndex = -1;
+            bool date1904 = wbPart.Workbook.WorkbookProperties?.Date1904?.Value == true;
+            var furniture = new ExcelHeadersFooters(title);
             foreach (Ss.Sheet sheet in wbPart.Workbook.Sheets.Elements<Ss.Sheet>())
             {
+                sheetIndex++;
                 if (sheet.State?.Value == Ss.SheetStateValues.Hidden || sheet.State?.Value == Ss.SheetStateValues.VeryHidden)
                     continue;
 
@@ -170,7 +133,22 @@ public static class OfficeToPdfService
                     }
                 }
 
-                HashSet<uint> dateStyleIndices = BuildExcelDateStyleSet(wbPart.WorkbookStylesPart?.Stylesheet);
+                // Print area and print titles are workbook names local to the sheet.
+                List<CellArea> printArea = ReadExcelDefinedAreas(wbPart.Workbook, "_xlnm.Print_Area", sheetIndex);
+                CellArea? titleRows = ReadExcelDefinedAreas(wbPart.Workbook, "_xlnm.Print_Titles", sheetIndex)
+                    .Where(a => a.FirstCol == 0 && a.LastCol == int.MaxValue).Select(a => (CellArea?)a).FirstOrDefault();
+                bool IsTitleRow(uint row) => titleRows is { } t && row >= t.FirstRow && row <= t.LastRow;
+
+                var visibleColumns = new Dictionary<int, int>();
+                bool IsColumnPrinted(int col) => !hiddenCols.Contains(col) && (printArea.Count == 0 || printArea.Any(a => col >= a.FirstCol && col <= a.LastCol));
+                int PrintedBefore(int col)
+                {
+                    if (col <= 0) return 0;
+                    if (!visibleColumns.TryGetValue(col, out int n))
+                        visibleColumns[col] = n = Enumerable.Range(0, col).Count(IsColumnPrinted);
+                    return n;
+                }
+
                 var mergedRowSpans = ParseExcelMergedHorizontalSpans(wsPart.Worksheet);
 
                 // Pre-index numeric cell values so formulas with uncached <v> (SUM/AVERAGE/MIN/MAX/COUNT/arithmetic) evaluate cleanly
@@ -199,23 +177,26 @@ public static class OfficeToPdfService
 
                     int rNum = (int)(r.RowIndex?.Value ?? (uint)(rawRows.Count + 1));
                     var rowVals = new List<string>();
+                    bool isTitle = IsTitleRow((uint)rNum);
+                    if (!isTitle && printArea.Count > 0 && !printArea.Any(a => rNum >= a.FirstRow && rNum <= a.LastRow)) continue;
                     foreach (Ss.Cell c in r.Elements<Ss.Cell>())
                     {
                         int colIdx = ParseExcelColIndex(c.CellReference?.Value);
-                        if (colIdx >= 0 && hiddenCols.Contains(colIdx))
+                        if (colIdx >= 0 && !IsColumnPrinted(colIdx))
                             continue;
                         if (colIdx >= 0)
                         {
-                            int hiddenBefore = hiddenCols.Count(h => h < colIdx);
-                            int targetVis = Math.Max(0, colIdx - hiddenBefore);
+                            int targetVis = PrintedBefore(colIdx);
                             while (rowVals.Count < targetVis) rowVals.Add(string.Empty);
                         }
-                        string cellTxt = ReadExcelCellText(c, sst, dateStyleIndices);
+                        string? format = c.StyleIndex?.Value is uint style && numberFormats.TryGetValue(style, out string? code) ? code : null;
+                        string cellTxt = ReadExcelCellText(c, sst, format, date1904);
                         if (string.IsNullOrWhiteSpace(cellTxt) && !string.IsNullOrWhiteSpace(c.CellFormula?.Text)
                             && TryEvaluateSimpleExcelFormula(c.CellFormula.Text, numericGrid, out double evalVal))
                         {
                             if (colIdx >= 0) numericGrid[(colIdx, rNum)] = evalVal;
-                            cellTxt = Math.Round(evalVal, 6).ToString("0.######", CultureInfo.InvariantCulture);
+                            cellTxt = (format is null ? null : FormatExcelNumber(evalVal, format, date1904))
+                                ?? Math.Round(evalVal, 6).ToString("0.######", CultureInfo.InvariantCulture);
                         }
                         rowVals.Add(cellTxt);
                     }
@@ -229,12 +210,20 @@ public static class OfficeToPdfService
                 }
                 if (rawRows.Count == 0) continue;
 
-                bool landscape = orientation == OfficePdfOrientation.LandscapeA4 || (orientation == OfficePdfOrientation.Auto && maxCols >= 6);
-                using var writer = new VectorFlowWriter(pdf, landscape);
+                // Auto follows the sheet's page setup; a workbook without any keeps the guess from the column count.
+                Ss.PageSetup? setup = wsPart.Worksheet?.GetFirstChild<Ss.PageSetup>();
+                bool fitToPage = wsPart.Worksheet?.GetFirstChild<Ss.SheetProperties>()?.GetFirstChild<Ss.PageSetupProperties>()?.FitToPage?.Value == true;
+                using var writer = new VectorFlowWriter(pdf, ExcelPageLayout(setup, wsPart.Worksheet?.GetFirstChild<Ss.PageMargins>(), fitToPage, orientation, maxCols));
                 string sheetName = sheet.Name?.Value ?? "Sheet";
-                writer.DrawWrappedParagraph(sheetName, 13.5, bold: true, isHeading: true);
+                furniture.StartSheet(wsPart.Worksheet?.GetFirstChild<Ss.HeaderFooter>(), setup, sheetName);
+                writer.PageStarting = furniture.Reserve;
+                // The manual print scale; "fit to page" overrules it.
+                double scale = !fitToPage && setup?.Scale?.Value is uint percent ? Math.Clamp(percent, 10u, 400u) / 100.0 : 1.0;
+                writer.DrawWrappedParagraph(sheetName, 13.5 * scale, bold: true, isHeading: true);
 
                 var tableRows = new List<List<string>>();
+                var banners = new List<(string Text, bool Repeats)>();
+                void DrawBanner(string banner) => writer.DrawWrappedParagraph(banner, 11.2 * scale, bold: true, isHeading: false, alignment: "Center");
                 int startRow = 0;
                 while (startRow < rawRows.Count && startRow < 3)
                 {
@@ -244,28 +233,37 @@ public static class OfficeToPdfService
                     if (isMergedBanner)
                     {
                         string banner = vals.First(v => !string.IsNullOrWhiteSpace(v)).Trim();
-                        writer.DrawWrappedParagraph(banner, 11.2, bold: true, isHeading: false, alignment: "Center");
+                        banners.Add((banner, IsTitleRow(rIdx)));
+                        DrawBanner(banner);
                         startRow++;
                     }
                     else break;
                 }
 
+                var repeatRows = new List<int>();
                 for (int ri = startRow; ri < rawRows.Count; ri++)
                 {
                     var rv = rawRows[ri].Vals;
                     while (rv.Count < maxCols) rv.Add(string.Empty);
+                    if (IsTitleRow(rawRows[ri].RowIndex)) repeatRows.Add(tableRows.Count);
                     tableRows.Add(rv);
                 }
 
                 if (tableRows.Count > 0)
-                    writer.DrawTable(tableRows, firstRowHeader: true, rightAlignNumbers: true);
+                {
+                    // "Fit to N pages tall" shrinks the sheet; 0 means as many pages as it needs. The width always fits one page.
+                    int fitPages = fitToPage ? (int)(setup?.FitToHeight?.Value ?? 1) : 0;
+                    writer.DrawTable(tableRows, firstRowHeader: true, rightAlignNumbers: true, repeatRows, fitPages,
+                        () => { foreach (var (banner, repeats) in banners) if (repeats) DrawBanner(banner); }, scale);
+                }
                 writer.EnsureAtLeastOnePage();
             }
+            furniture.Draw(pdf);
         }
 
         if (pdf.PageCount == 0)
         {
-            using var emptyW = new VectorFlowWriter(pdf, landscape: false);
+            using var emptyW = new VectorFlowWriter(pdf, PageLayout.A4(landscape: false));
             emptyW.DrawWrappedParagraph("(Empty workbook)", 10.5, bold: false);
             emptyW.EnsureAtLeastOnePage();
         }
@@ -309,7 +307,8 @@ public static class OfficeToPdfService
             if (string.IsNullOrEmpty(rId) || presPart is null) continue;
             if (presPart.GetPartById(rId) is not SlidePart slidePart) continue;
             P.Slide? slide = slidePart.Slide;
-            if (slide is null) continue;
+            // A hidden slide is left out, as hidden sheets are.
+            if (slide is null || slide.Show?.Value == false) continue;
 
             PdfPage page = pdf.AddPage();
             page.Width = XUnit.FromPoint(pageWPt);
@@ -325,15 +324,7 @@ public static class OfficeToPdfService
             P.ShapeTree? tree = slide.CommonSlideData?.ShapeTree;
             if (tree is null) continue;
 
-            foreach (var elem in tree.ChildElements)
-            {
-                if (elem is P.Picture pic)
-                    DrawPptxPicture(gfx, slidePart, pic, offX, offY, scale);
-                else if (elem is P.GraphicFrame gf)
-                    DrawPptxGraphicFrame(gfx, gf, offX, offY, scale);
-                else if (elem is P.Shape shp)
-                    DrawPptxShape(gfx, shp, offX, offY, scale, slideWPt, slideHPt);
-            }
+            DrawPptxTree(gfx, slidePart, tree, offX, offY, scale, slideWPt);
         }
 
         if (pdf.PageCount == 0)
@@ -347,6 +338,47 @@ public static class OfficeToPdfService
         byte[] outBytes = SavePdfBytes(pdf);
         AppLogger.Action("Convert", $"PowerPoint (.pptx) -> PDF ({slideCount} slide(s), {outBytes.Length / 1024} KB) in {sw.ElapsedMilliseconds}ms");
         return outBytes;
+    }
+
+    private static void DrawPptxTree(XGraphics gfx, SlidePart slidePart, OpenXmlCompositeElement tree, double offX, double offY, double scale, double slideWPt)
+    {
+        foreach (var elem in tree.ChildElements)
+        {
+            if (elem is P.Picture pic)
+                DrawPptxPicture(gfx, slidePart, pic, offX, offY, scale);
+            else if (elem is P.GraphicFrame gf)
+                DrawPptxGraphicFrame(gfx, gf, offX, offY, scale);
+            else if (elem is P.Shape shp)
+                DrawPptxShape(gfx, shp, offX, offY, scale, slideWPt, shp.ShapeProperties?.Transform2D ?? InheritedPptxTransform(slidePart, shp));
+            else if (elem is P.GroupShape group)
+            {
+                // Children are placed in the group's own coordinates (chOff/chExt), mapped onto its frame (off/ext).
+                DW.TransformGroup? g = group.GroupShapeProperties?.TransformGroup;
+                double k = g?.Extents?.Cx?.Value is long ext && g.ChildExtents?.Cx?.Value is long chExt && ext > 0 && chExt > 0 ? (double)ext / chExt : 1.0;
+                double dx = ((g?.Offset?.X?.Value ?? 0L) - (g?.ChildOffset?.X?.Value ?? 0L) * k) / 12700.0 * scale;
+                double dy = ((g?.Offset?.Y?.Value ?? 0L) - (g?.ChildOffset?.Y?.Value ?? 0L) * k) / 12700.0 * scale;
+                DrawPptxTree(gfx, slidePart, group, offX + dx, offY + dy, scale * k, slideWPt);
+            }
+        }
+    }
+
+    /// <summary>A title or body placeholder usually carries no position of its own: it comes from the layout, else the master.</summary>
+    private static DW.Transform2D? InheritedPptxTransform(SlidePart slidePart, P.Shape shp)
+    {
+        P.PlaceholderShape? ph = shp.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>();
+        if (ph is null) return null;
+        P.PlaceholderValues type = ph.Type?.Value ?? P.PlaceholderValues.Body;
+
+        DW.Transform2D? Find(P.CommonSlideData? data, bool byIndex) => data?.ShapeTree?.Elements<P.Shape>().FirstOrDefault(s =>
+        {
+            var other = s.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>();
+            if (other is null || s.ShapeProperties?.Transform2D is null) return false;
+            return byIndex ? ph.Index is not null && other.Index?.Value == ph.Index.Value : (other.Type?.Value ?? P.PlaceholderValues.Body) == type;
+        })?.ShapeProperties?.Transform2D;
+
+        P.CommonSlideData? layout = slidePart.SlideLayoutPart?.SlideLayout?.CommonSlideData;
+        return Find(layout, byIndex: true) ?? Find(layout, byIndex: false)
+            ?? Find(slidePart.SlideLayoutPart?.SlideMasterPart?.SlideMaster?.CommonSlideData, byIndex: false);
     }
 
     private static void DrawPptxPicture(XGraphics gfx, SlidePart slidePart, P.Picture pic, double offX, double offY, double scale)
@@ -370,9 +402,8 @@ public static class OfficeToPdfService
         catch (Exception ex) { AppLogger.Warn("Convert", "PPTX image render skipped", ex.Message); }
     }
 
-    private static void DrawPptxShape(XGraphics gfx, P.Shape shp, double offX, double offY, double scale, double slideWPt, double slideHPt)
+    private static void DrawPptxShape(XGraphics gfx, P.Shape shp, double offX, double offY, double scale, double slideWPt, DW.Transform2D? xfrm)
     {
-        DW.Transform2D? xfrm = shp.ShapeProperties?.Transform2D;
         double x = offX + (xfrm?.Offset?.X?.Value ?? (long)(36 * 12700)) / 12700.0 * scale;
         double y = offY + (xfrm?.Offset?.Y?.Value ?? (long)(36 * 12700)) / 12700.0 * scale;
         double w = Math.Max(24.0, (xfrm?.Extents?.Cx?.Value ?? (long)((slideWPt - 72) * 12700)) / 12700.0 * scale);
@@ -394,53 +425,72 @@ public static class OfficeToPdfService
 
         if (shp.TextBody is null) return;
         double padX = Math.Max(2.0, 4.0 * scale);
-        double curY = y + Math.Max(2.0, 3.0 * scale);
+        double top = y + Math.Max(2.0, 3.0 * scale);
         double maxW = Math.Max(12.0, w - padX * 2.0);
+        double pageH = gfx.PageSize.Height;
 
-        foreach (DW.Paragraph p in shp.TextBody.Elements<DW.Paragraph>())
+        // Text may run past its box, as on the slide, but never past the page: it is shrunk until it fits.
+        double fit = 1.0;
+        while (fit > 0.3 && Lay(fit, draw: false) > pageH) fit *= 0.92;
+        Lay(fit, draw: true);
+
+        double Lay(double shrink, bool draw)
         {
-            var pRuns = new List<(string Text, double Pt, bool Bold, bool Italic, XColor Color)>();
-            bool hasBullet = p.ParagraphProperties?.GetFirstChild<DW.CharacterBullet>() is not null || p.ParagraphProperties?.GetFirstChild<DW.AutoNumberedBullet>() is not null;
-            DW.TextAlignmentTypeValues? rawAl = p.ParagraphProperties?.Alignment?.Value;
-            string align = rawAl == DW.TextAlignmentTypeValues.Center ? "Center"
-                : rawAl == DW.TextAlignmentTypeValues.Right ? "Right"
-                : "Left";
-
-            foreach (DW.Run r in p.Elements<DW.Run>())
+            double curY = top;
+            foreach (DW.Paragraph p in shp.TextBody.Elements<DW.Paragraph>())
             {
-                string txt = r.Text?.Text ?? string.Empty;
-                if (txt.Length == 0) continue;
-                double pt = Math.Clamp(((r.RunProperties?.FontSize?.Value ?? 1400) / 100.0) * scale, 6.0, 72.0);
-                bool bold = r.RunProperties?.Bold?.Value == true;
-                bool italic = r.RunProperties?.Italic?.Value == true;
-                XColor col = hasDarkFill ? XColors.White : XColor.FromArgb(20, 24, 32);
-                if (r.RunProperties?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex?.Val?.Value is string rHex && TryParseHexColor(rHex, out XColor rc))
-                    col = rc;
-                pRuns.Add((txt, pt, bold, italic, col));
-            }
-            if (pRuns.Count == 0) { curY += 6.0 * scale; continue; }
+                var pRuns = new List<(string Text, double Pt, bool Bold, bool Italic, XColor Color)>();
+                bool hasBullet = p.ParagraphProperties?.GetFirstChild<DW.CharacterBullet>() is not null || p.ParagraphProperties?.GetFirstChild<DW.AutoNumberedBullet>() is not null;
+                DW.TextAlignmentTypeValues? rawAl = p.ParagraphProperties?.Alignment?.Value;
+                string align = rawAl == DW.TextAlignmentTypeValues.Center ? "Center"
+                    : rawAl == DW.TextAlignmentTypeValues.Right ? "Right"
+                    : "Left";
 
-            string fullLine = (hasBullet ? "• " : "") + string.Concat(pRuns.Select(r => r.Text));
-            var primary = pRuns[0];
-            string fontFamily = PdfOperations.ContainsIndic(fullLine) ? "Nirmala UI" : "Segoe UI";
-            XFontStyleEx styleEx = primary.Bold && primary.Italic ? XFontStyleEx.BoldItalic
-                : primary.Bold ? XFontStyleEx.Bold
-                : primary.Italic ? XFontStyleEx.Italic
-                : XFontStyleEx.Regular;
-            var font = new XFont(fontFamily, primary.Pt, styleEx);
-            var brush = new XSolidBrush(primary.Color);
+                foreach (OpenXmlElement child in p.ChildElements)
+                {
+                    (string txt, DW.RunProperties? rPr) = child switch
+                    {
+                        DW.Run r => (r.Text?.Text ?? string.Empty, r.RunProperties),
+                        DW.Field f => (f.Text?.Text ?? string.Empty, f.RunProperties),
+                        DW.Break => ("\n", null),
+                        _ => (string.Empty, null)
+                    };
+                    if (txt.Length == 0) continue;
+                    double pt = Math.Clamp(((rPr?.FontSize?.Value ?? 1400) / 100.0) * scale, 6.0, 72.0) * shrink;
+                    bool bold = rPr?.Bold?.Value == true;
+                    bool italic = rPr?.Italic?.Value == true;
+                    XColor col = hasDarkFill ? XColors.White : XColor.FromArgb(20, 24, 32);
+                    if (rPr?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex?.Val?.Value is string rHex && TryParseHexColor(rHex, out XColor rc))
+                        col = rc;
+                    pRuns.Add((txt, pt, bold, italic, col));
+                }
+                if (pRuns.Count == 0) { curY += 6.0 * scale; continue; }
 
-            foreach (string wrapped in VectorFlowWriter.WrapLines(gfx, fullLine, font, maxW))
-            {
-                double lw = gfx.MeasureString(wrapped, font).Width;
-                double dx = align == "Center" ? x + padX + Math.Max(0, (maxW - lw) * 0.5)
-                    : align == "Right" ? x + padX + Math.Max(0, maxW - lw)
-                    : x + padX;
-                gfx.DrawString(wrapped, font, brush, new XPoint(dx, curY + primary.Pt * 0.88));
-                curY += primary.Pt * 1.28;
-                if (curY > y + h + primary.Pt) break;
+                string fullLine = (hasBullet ? "• " : "") + string.Concat(pRuns.Select(r => r.Text));
+                var primary = pRuns[0];
+                string fontFamily = PdfOperations.ContainsIndic(fullLine) ? "Nirmala UI" : "Segoe UI";
+                XFontStyleEx styleEx = primary.Bold && primary.Italic ? XFontStyleEx.BoldItalic
+                    : primary.Bold ? XFontStyleEx.Bold
+                    : primary.Italic ? XFontStyleEx.Italic
+                    : XFontStyleEx.Regular;
+                var font = new XFont(fontFamily, primary.Pt, styleEx);
+                var brush = new XSolidBrush(primary.Color);
+
+                foreach (string wrapped in VectorFlowWriter.WrapLines(gfx, fullLine, font, maxW))
+                {
+                    if (draw)
+                    {
+                        double lw = gfx.TextWidth(wrapped, font);
+                        double dx = align == "Center" ? x + padX + Math.Max(0, (maxW - lw) * 0.5)
+                            : align == "Right" ? x + padX + Math.Max(0, maxW - lw)
+                            : x + padX;
+                        gfx.DrawText(wrapped, font, brush, new XPoint(dx, curY + primary.Pt * 0.88));
+                    }
+                    curY += primary.Pt * 1.28;
+                }
+                curY += 2.0 * scale;
             }
-            curY += 2.0 * scale;
+            return curY;
         }
     }
 
@@ -477,6 +527,7 @@ public static class OfficeToPdfService
         {
             double rowH = Math.Max(14.0, (rows[r].Height?.Value ?? 254000L) / 12700.0 * scale);
             var cells = rows[r].Elements<DW.TableCell>().ToList();
+            var drawn = new List<(string Text, XFont Font, XBrush Brush, double X, double Width, double Pt, List<string> Lines, XColor? Fill)>();
             for (int c = 0; c < Math.Min(cells.Count, colWs.Length); c++)
             {
                 DW.TableCell cell = cells[c];
@@ -486,15 +537,14 @@ public static class OfficeToPdfService
                 double cw = colXs[c + spanC] - colXs[c];
 
                 bool darkBg = false;
+                XColor? fill = null;
                 if (cell.TableCellProperties?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex?.Val?.Value is string cHex && TryParseHexColor(cHex, out XColor cCol))
                 {
-                    gfx.DrawRectangle(new XSolidBrush(cCol), cx, curY, cw, rowH);
+                    fill = cCol;
                     darkBg = (cCol.R * 299 + cCol.G * 587 + cCol.B * 114) / 1000 < 130;
                 }
-                gfx.DrawRectangle(borderPen, cx, curY, cw, rowH);
 
-                string cellText = string.Join(" ", cell.TextBody?.Elements<DW.Paragraph>().Select(p => p.InnerText) ?? []).Trim();
-                if (cellText.Length == 0) continue;
+                string cellText = string.Join("\n", cell.TextBody?.Elements<DW.Paragraph>().Select(p => p.InnerText) ?? []).Trim();
                 DW.Run? firstRun = cell.TextBody?.Descendants<DW.Run>().FirstOrDefault();
                 double pt = Math.Clamp(((firstRun?.RunProperties?.FontSize?.Value ?? 1000) / 100.0) * scale, 6.0, 24.0);
                 bool bold = firstRun?.RunProperties?.Bold?.Value == true || r == 0;
@@ -503,11 +553,20 @@ public static class OfficeToPdfService
                     fg = fc;
 
                 var f = new XFont(PdfOperations.ContainsIndic(cellText) ? "Nirmala UI" : "Segoe UI", pt, bold ? XFontStyleEx.Bold : XFontStyleEx.Regular);
-                double textY = curY + Math.Max(pt * 0.9, (rowH - pt) * 0.5 + pt * 0.78);
-                foreach (string wl in VectorFlowWriter.WrapLines(gfx, cellText, f, Math.Max(8.0, cw - 6.0)).Take(3))
+                List<string> lines = cellText.Length == 0 ? [] : VectorFlowWriter.WrapLines(gfx, cellText, f, Math.Max(8.0, cw - 6.0));
+                if (lines.Count > 1) rowH = Math.Max(rowH, lines.Count * pt * 1.22 + pt * 0.5);
+                drawn.Add((cellText, f, new XSolidBrush(fg), cx, cw, pt, lines, fill));
+            }
+            foreach (var cell in drawn)
+            {
+                if (cell.Fill is XColor bg) gfx.DrawRectangle(new XSolidBrush(bg), cell.X, curY, cell.Width, rowH);
+                gfx.DrawRectangle(borderPen, cell.X, curY, cell.Width, rowH);
+                // A single line sits in the middle of the row; longer text starts at the top.
+                double textY = curY + (cell.Lines.Count > 1 ? cell.Pt * 0.95 : Math.Max(cell.Pt * 0.9, (rowH - cell.Pt) * 0.5 + cell.Pt * 0.78));
+                foreach (string wl in cell.Lines)
                 {
-                    gfx.DrawString(wl, f, new XSolidBrush(fg), new XPoint(cx + 3.0, textY));
-                    textY += pt * 1.22;
+                    gfx.DrawText(wl, cell.Font, cell.Brush, new XPoint(cell.X + 3.0, textY));
+                    textY += cell.Pt * 1.22;
                 }
             }
             curY += rowH;
@@ -533,7 +592,7 @@ public static class OfficeToPdfService
     public static byte[] ConvertMarkdownToPdf(string markdown, string title, OfficePdfOrientation orientation = OfficePdfOrientation.Auto)
     {
         using var pdf = CreatePdfDoc(title);
-        using var writer = new VectorFlowWriter(pdf, orientation == OfficePdfOrientation.LandscapeA4);
+        using var writer = new VectorFlowWriter(pdf, PageLayout.A4(orientation == OfficePdfOrientation.LandscapeA4));
         string[] lines = (markdown ?? string.Empty).Replace("\r\n", "\n").Split('\n');
 
         int i = 0;
@@ -571,11 +630,13 @@ public static class OfficeToPdfService
             if (trimmed.StartsWith('|') && trimmed.EndsWith('|'))
             {
                 var tableRows = new List<List<string>>();
+                int headerEnd = i + 1;
                 while (i < lines.Length && lines[i].Trim().StartsWith('|'))
                 {
                     string rowLine = lines[i].Trim().Trim('|');
                     i++;
-                    if (Regex.IsMatch(rowLine, @"^[\s\|\-:]+$")) continue;
+                    // Only the line under the header is a separator; a later row of dashes is data ("nil").
+                    if (i - 1 == headerEnd && rowLine.Contains('-') && Regex.IsMatch(rowLine, @"^[\s\|\-:]+$")) continue;
                     tableRows.Add(rowLine.Split('|').Select(s => StripMarkdownInline(s.Trim())).ToList());
                 }
                 if (tableRows.Count > 0)
@@ -619,7 +680,7 @@ public static class OfficeToPdfService
     {
         string cleaned = Regex.Replace(line ?? string.Empty, @"\[([^\]]+)\]\([^)]+\)", "$1");
         var runs = new List<InlineStyledRun>();
-        var rx = new Regex(@"(\*\*\*(.+?)\*\*\*|\*\*(.+?)\*\*|__(.+?)__|\*(.+?)\*|_([^_\s][^_]*?)_|`([^`]+)`)", RegexOptions.CultureInvariant);
+        var rx = new Regex(@"(\*\*\*(.+?)\*\*\*|\*\*(.+?)\*\*|(?<!\w)__(.+?)__(?!\w)|\*(.+?)\*|(?<!\w)_([^_\s][^_]*?)_(?!\w)|`([^`]+)`)", RegexOptions.CultureInvariant);
         int pos = 0;
         foreach (Match m in rx.Matches(cleaned))
         {
@@ -653,7 +714,7 @@ public static class OfficeToPdfService
 
         using var pdf = CreatePdfDoc(title);
         bool landscape = orientation == OfficePdfOrientation.LandscapeA4 || (orientation == OfficePdfOrientation.Auto && maxCols >= 6);
-        using var writer = new VectorFlowWriter(pdf, landscape);
+        using var writer = new VectorFlowWriter(pdf, PageLayout.A4(landscape));
         writer.DrawWrappedParagraph(title, 13.5, bold: true, isHeading: true);
         if (rows.Count > 0) writer.DrawTable(rows, firstRowHeader: true, rightAlignNumbers: true);
         writer.EnsureAtLeastOnePage();
@@ -663,7 +724,7 @@ public static class OfficeToPdfService
     public static byte[] ConvertPlainTextToPdf(string text, string title, OfficePdfOrientation orientation = OfficePdfOrientation.Auto)
     {
         using var pdf = CreatePdfDoc(title);
-        using var writer = new VectorFlowWriter(pdf, orientation == OfficePdfOrientation.LandscapeA4);
+        using var writer = new VectorFlowWriter(pdf, PageLayout.A4(orientation == OfficePdfOrientation.LandscapeA4));
         foreach (string line in (text ?? string.Empty).Replace("\r\n", "\n").Split('\n'))
         {
             if (string.IsNullOrWhiteSpace(line)) writer.AddVerticalGap(6);
@@ -680,24 +741,39 @@ public static class OfficeToPdfService
         "--no-pdf-header-footer",
         "--disable-extensions",
         "--disable-background-networking",
-        "--blink-settings=scriptEnabled=false",
         "--host-resolver-rules=MAP * ~NOTFOUND",
         $"--user-data-dir={tempProfileDir}",
         $"--print-to-pdf={tmpPdfPath}",
         fileUri
     ];
 
+    /// <summary>
+    /// The page with a policy in front of everything else that forbids scripts, frames and everything from the internet. Edge's own switch
+    /// for scripts also stops its printing. Pictures and styles beside the original file are still found.
+    /// </summary>
+    internal static string WithoutScripts(string html, string originalPath)
+    {
+        string folder = new Uri(Path.GetFullPath(originalPath)).AbsoluteUri;
+        // Only a document type right at the start may come first. Skipping comments as well could be tricked into skipping a script.
+        int at = Regex.Match(html, @"^\s*<!doctype[^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Length;
+        return html.Insert(at, "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src file: data:; style-src 'unsafe-inline' file:; font-src file: data:\">"
+            + $"<base href=\"{WebUtility.HtmlEncode(folder)}\">");
+    }
+
     public static byte[] ConvertHtmlFileToPdf(string htmlPath, string title, OfficePdfOrientation orientation, bool preferLocalEdge)
     {
-        // Fast local Edge Headless offline print-to-PDF (blocks outbound DNS/network & JS, isolated temp profile)
-        if (preferLocalEdge && TryFindLocalEdgeExe() is string edgeExe)
+        // Fast local Edge Headless offline print-to-PDF (blocks outbound DNS/network & JS, isolated temp profile).
+        // Edge takes the paper from the page's own CSS, so a chosen orientation needs the converter below.
+        if (preferLocalEdge && orientation == OfficePdfOrientation.Auto && TryFindLocalEdgeExe() is string edgeExe)
         {
             string tmpPdf = Path.Combine(Path.GetTempPath(), $"korakagaz_html_{Guid.NewGuid():N}.pdf");
             string tmpProfile = Path.Combine(Path.GetTempPath(), $"korakagaz_edge_prof_{Guid.NewGuid():N}");
             try
             {
                 Directory.CreateDirectory(tmpProfile);
-                string fileUri = new Uri(Path.GetFullPath(htmlPath)).AbsoluteUri;
+                string safeCopy = Path.Combine(tmpProfile, "page.html");
+                File.WriteAllText(safeCopy, WithoutScripts(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(htmlPath), out _), htmlPath), new UTF8Encoding(true));
+                string fileUri = new Uri(safeCopy).AbsoluteUri;
                 var psi = new ProcessStartInfo
                 {
                     FileName = edgeExe,
@@ -710,21 +786,22 @@ public static class OfficeToPdfService
                 using Process? proc = Process.Start(psi);
                 if (proc is not null)
                 {
-                    if (!proc.WaitForExit(15000))
+                    if (!proc.WaitForExit(45000))
                     {
                         try { proc.Kill(entireProcessTree: true); } catch (Exception) { /* Best-effort resource teardown */ }
-                        AppLogger.Warn("OfficeToPdf", "Local Edge HTML-to-PDF timed out after 15s and was terminated");
+                        AppLogger.Warn("OfficeToPdf", "Local Edge HTML-to-PDF timed out after 45s and was terminated");
                     }
                     else if (File.Exists(tmpPdf) && new FileInfo(tmpPdf).Length > 200)
                     {
                         return File.ReadAllBytes(tmpPdf);
                     }
+                    else AppLogger.Warn("OfficeToPdf", $"Local Edge wrote no PDF (exit code {proc.ExitCode}); using the built-in HTML converter");
                 }
             }
             catch (Exception ex) { AppLogger.Warn("OfficeToPdf", "Local Edge HTML-to-PDF fallback to pure C#", ex.Message); }
             finally
             {
-                try { if (File.Exists(tmpPdf)) File.Delete(tmpPdf); } catch (Exception) { /* Best-effort temp file cleanup */ }
+                SafeFile.TryDelete(tmpPdf, "OfficeToPdf");
                 try { if (Directory.Exists(tmpProfile)) Directory.Delete(tmpProfile, recursive: true); } catch (Exception) { /* Best-effort temp file cleanup */ }
             }
         }
@@ -735,11 +812,21 @@ public static class OfficeToPdfService
 
     public static byte[] ConvertHtmlStringToPdf(string html, string title, OfficePdfOrientation orientation = OfficePdfOrientation.Auto)
     {
-        string clean = Regex.Replace(html ?? string.Empty, @"<(script|style)[^>]*>[\s\S]*?</\1>", "", RegexOptions.IgnoreCase);
-        clean = Regex.Replace(clean, @"<(h[1-3])[^>]*>([\s\S]*?)</\1>", "\n## $2\n", RegexOptions.IgnoreCase);
-        clean = Regex.Replace(clean, @"<li[^>]*>([\s\S]*?)</li>", "\n- $1", RegexOptions.IgnoreCase);
-        clean = Regex.Replace(clean, @"<(?:p|div|br|tr)[^>]*/?>", "\n", RegexOptions.IgnoreCase);
-        clean = Regex.Replace(clean, @"<t[dh][^>]*>", " | ", RegexOptions.IgnoreCase);
+        string clean = Regex.Replace(html ?? string.Empty, @"<(script|style)[^>]*>[\s\S]*?</\1>", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        clean = Regex.Replace(clean, @"<(head|title)(\s[^>]*)?>[\s\S]*?</\1>", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        // One table row per line, closed on both sides, so that it is drawn as a table. Tags inside its cells are dropped.
+        clean = Regex.Replace(clean, @"<tr(?=[\s/>])[^>]*>([\s\S]*?)</tr>", m =>
+        {
+            string cells = Regex.Replace(m.Groups[1].Value, @"<(?:p|div|br)(?=[\s/>])[^>]*>|\s+", " ", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            cells = Regex.Replace(cells, @"\s*<t[dh](?=[\s/>])[^>]*>", " | ", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            return "\n" + Regex.Replace(cells, @"<[^>]+>", "").Trim() + " |";
+        }, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        clean = Regex.Replace(clean, @"<(b|strong|i|em)(?:\s[^>]*)?>([^<*\r\n]*[^<*\s][^<*\r\n]*)</\1>",
+            m => m.Groups[1].Value.ToLowerInvariant() is "b" or "strong" ? $"**{m.Groups[2].Value}**" : $"*{m.Groups[2].Value}*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        clean = Regex.Replace(clean, @"<(h[1-3])[^>]*>([\s\S]*?)</\1>", "\n## $2\n", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        clean = Regex.Replace(clean, @"<li[^>]*>([\s\S]*?)</li>", "\n- $1", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        clean = Regex.Replace(clean, @"<(?:p|div|br|tr)[^>]*/?>", "\n", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        clean = Regex.Replace(clean, @"<t[dh](?=[\s/>])[^>]*>", " | ", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         clean = Regex.Replace(clean, @"<[^>]+>", "");
         clean = WebUtility.HtmlDecode(clean);
         return ConvertMarkdownToPdf(clean, title, orientation);
@@ -818,77 +905,41 @@ public static class OfficeToPdfService
         return any ? col - 1 : -1;
     }
 
-    internal sealed record InlineStyledRun(string Text, bool Bold, bool Italic);
-    private sealed record MergedTableCell(string Text, int ColSpan, bool IsVerticalContinuation);
+    internal sealed record InlineStyledRun(string Text, bool Bold, bool Italic, bool Underline = false, XColor? Color = null);
+    private sealed record MergedTableCell(string Text, int ColSpan, bool IsVerticalContinuation, IReadOnlyList<InlineStyledRun> Runs, XColor? Fill = null);
 
-    private static List<InlineStyledRun> ExtractWordParagraphRuns(Wp.Paragraph para, bool forceBold)
+    /// <summary>The colour itself, or black or white when it could not be seen on this background. A background we do not draw must not hide text.</summary>
+    private static XColor Readable(XColor ink, XColor paper)
     {
-        var runs = new List<InlineStyledRun>();
-        void CollectRun(Wp.Run r)
+        static double Light(XColor c)
         {
-            var rPr = r.RunProperties;
-            bool b = forceBold || (rPr?.Bold is not null && (rPr.Bold.Val is null || rPr.Bold.Val.Value));
-            bool it = rPr?.Italic is not null && (rPr.Italic.Val is null || rPr.Italic.Val.Value);
-            var sb = new StringBuilder();
-            foreach (var ch in r.ChildElements)
-            {
-                if (ch is Wp.Text t) sb.Append(t.Text);
-                else if (ch is Wp.TabChar) sb.Append("    ");
-                else if (ch is Wp.Break) sb.Append('\n');
-            }
-            if (sb.Length > 0)
-                runs.Add(new InlineStyledRun(sb.ToString(), b, it));
+            static double Part(byte v) => v / 255.0 is var x && x <= 0.04045 ? x / 12.92 : Math.Pow((v / 255.0 + 0.055) / 1.055, 2.4);
+            return 0.2126 * Part(c.R) + 0.7152 * Part(c.G) + 0.0722 * Part(c.B);
         }
+        double a = Light(ink), b = Light(paper);
+        if ((Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05) >= 1.6) return ink;
+        return b < 0.18 ? XColors.White : XColor.FromArgb(22, 26, 34);
+    }
+    private sealed record Segment(string Text, XFont Font, double Width, bool Underline, XColor? Color);
+    private readonly record struct CellArea(int FirstCol, int LastCol, uint FirstRow, uint LastRow);
 
-        foreach (var child in para.ChildElements)
-        {
-            if (child is Wp.Run r) CollectRun(r);
-            else if (child is Wp.Hyperlink or Wp.SimpleField or Wp.InsertedRun)
-                foreach (Wp.Run nr in child.Descendants<Wp.Run>()) CollectRun(nr);
-        }
-        if (runs.Count == 0 && !string.IsNullOrWhiteSpace(para.InnerText))
-            runs.Add(new InlineStyledRun(para.InnerText, forceBold, false));
-        return runs;
+    /// <summary>Paper and margins in points.</summary>
+    private sealed record PageLayout(double Width, double Height, double Left = 42, double Top = 42, double Right = 42, double Bottom = 42)
+    {
+        /// <summary>How far header and footer are from the paper's edge.</summary>
+        public double HeaderAt { get; init; } = 36;
+        public double FooterAt { get; init; } = 36;
+        /// <summary>A negative margin in Word: the text stays where it is, also under a tall header or footer.</summary>
+        public bool FixedTop { get; init; }
+        public bool FixedBottom { get; init; }
+        public static PageLayout A4(bool landscape) => landscape ? new(841.89, 595.28) : new(595.28, 841.89);
     }
 
-    private static string GetWordParagraphAlignment(Wp.Paragraph para)
+    /// <summary>Cell style index to number format code, for the styles that show a number other than as typed.</summary>
+    private static Dictionary<uint, string> BuildExcelStyleFormats(Ss.Stylesheet? styles)
     {
-        var jc = para.ParagraphProperties?.Justification?.Val;
-        if (jc is null) return "Left";
-        if (jc.Value == Wp.JustificationValues.Center) return "Center";
-        if (jc.Value == Wp.JustificationValues.Right || jc.Value == Wp.JustificationValues.End) return "Right";
-        return "Left";
-    }
-
-    private static List<byte[]> ExtractWordParagraphImages(MainDocumentPart mainPart, Wp.Paragraph para)
-    {
-        var imgs = new List<byte[]>();
-        try
-        {
-            foreach (DW.Blip blip in para.Descendants<DW.Blip>())
-            {
-                string? relId = blip.Embed?.Value;
-                if (string.IsNullOrWhiteSpace(relId)) continue;
-                if (mainPart.TryGetPartById(relId, out OpenXmlPart? part) && part is ImagePart imgPart)
-                {
-                    using Stream s = imgPart.GetStream(FileMode.Open, FileAccess.Read);
-                    using var ms = new MemoryStream();
-                    s.CopyTo(ms);
-                    if (ms.Length > 16) imgs.Add(ms.ToArray());
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("OfficeToPdf", "Word embedded image extraction skipped", ex.Message);
-        }
-        return imgs;
-    }
-
-    private static HashSet<uint> BuildExcelDateStyleSet(Ss.Stylesheet? styles)
-    {
-        var dateStyleIds = new HashSet<uint>();
-        if (styles?.CellFormats is null) return dateStyleIds;
+        var byStyle = new Dictionary<uint, string>();
+        if (styles?.CellFormats is null) return byStyle;
         var customFormats = new Dictionary<uint, string>();
         if (styles.NumberingFormats is not null)
         {
@@ -900,16 +951,257 @@ public static class OfficeToPdfService
         foreach (Ss.CellFormat cf in styles.CellFormats.Elements<Ss.CellFormat>())
         {
             uint numFmtId = cf.NumberFormatId?.Value ?? 0;
-            bool isDate = (numFmtId is >= 14 and <= 22) || (numFmtId is >= 45 and <= 47);
-            if (!isDate && customFormats.TryGetValue(numFmtId, out string? code))
+            // Excel does not write out its built-in formats; 14 and 22 follow the Windows short date.
+            string? code = customFormats.TryGetValue(numFmtId, out string? custom) ? custom : numFmtId switch
             {
-                string low = Regex.Replace(code, "\"[^\"]*\"", "").ToLowerInvariant();
-                if ((low.Contains('y') || low.Contains('d')) && low.Contains('m')) isDate = true;
-            }
-            if (isDate) dateStyleIds.Add(idx);
+                1 => "0", 2 => "0.00", 3 => "#,##0", 4 => "#,##0.00", 9 => "0%", 10 => "0.00%",
+                14 => ShortDate, 15 => "d-mmm-yy", 16 => "d-mmm", 17 => "mmm-yy", 18 => "h:mm AM/PM", 19 => "h:mm:ss AM/PM",
+                20 => "h:mm", 21 => "h:mm:ss", 22 => ShortDate + " h:mm", 45 => "mm:ss",
+                37 or 38 or 41 => "#,##0;(#,##0)", 39 or 40 or 43 => "#,##0.00;(#,##0.00)",
+                _ => null
+            };
+            if (code is not null) byStyle[idx] = code;
             idx++;
         }
-        return dateStyleIds;
+        return byStyle;
+    }
+
+    private const string ShortDate = "<short date>";
+
+    /// <summary>A number as Excel shows it under the format code, or null for a kind not covered here (scientific, fraction, elapsed time, text).</summary>
+    internal static string? FormatExcelNumber(double value, string code, bool date1904 = false)
+    {
+        if (code.Equals("General", StringComparison.OrdinalIgnoreCase) || !double.IsFinite(value)) return null;
+        List<string> sections = [.. Regex.Matches(code + ";", @"((?:""[^""]*""|\\.|\[[^\]]*\]|[^;""\\\[])*);").Select(m => m.Groups[1].Value)];
+        if (sections.Count == 0) return null;
+        string bare = Regex.Replace(sections[0], @"""[^""]*""|\\.|_.|\*.|\[[^\]]*\]", "");
+        // General with text around it: keep the number as it is rather than print the word.
+        if (Regex.IsMatch(Regex.Replace(code, @"""[^""]*""|\\.", ""), "General", RegexOptions.IgnoreCase)) return null;
+        if (code.StartsWith(ShortDate, StringComparison.Ordinal) || Regex.IsMatch(bare, "[ydhs]", RegexOptions.IgnoreCase)
+            || (bare.Contains('m', StringComparison.OrdinalIgnoreCase) && bare.IndexOfAny(['0', '#']) < 0))
+        {
+            // A workbook in the 1904 date system (old Mac files) counts its days from 1462 days later.
+            double serial = date1904 ? value + 1462 : value;
+            return value >= 0 && serial <= 2958465 ? FormatExcelDate(serial, sections[0]) : null;
+        }
+
+        // Which section: by its condition ([>=100000]) where there are any, else positive; negative; zero.
+        static Match Condition(string s) => Regex.Match(s, @"\[(<=|>=|<>|<|>|=)(-?\d+(?:\.\d+)?)\]");
+        string section;
+        bool minus = value < 0;
+        if (sections.Any(s => Condition(s).Success))
+        {
+            string? match = sections.FirstOrDefault(s =>
+            {
+                Match c = Condition(s);
+                if (!c.Success) return false;
+                double limit = double.Parse(c.Groups[2].Value, CultureInfo.InvariantCulture);
+                return c.Groups[1].Value switch { "<" => value < limit, "<=" => value <= limit, ">" => value > limit, ">=" => value >= limit, "=" => value == limit, _ => value != limit };
+            }) ?? sections.FirstOrDefault(s => !Condition(s).Success);
+            if (match is null) return null;
+            section = match;
+        }
+        else if (value < 0 && sections.Count >= 2) { section = sections[1]; minus = false; }
+        else if (value == 0 && sections.Count >= 3) section = sections[2];
+        else section = sections[0];
+
+        // Tokens: digit places (0 # ?), the point, grouping commas, and literal text.
+        var tokens = new List<(char Kind, string Text)>();
+        int percents = 0;
+        for (int i = 0; i < section.Length; i++)
+        {
+            char c = section[i];
+            if (c == '"')
+            {
+                int end = section.IndexOf('"', i + 1);
+                if (end < 0) return null;
+                tokens.Add(('t', section[(i + 1)..end]));
+                i = end;
+            }
+            else if (c == '\\' && i + 1 < section.Length) tokens.Add(('t', section[++i].ToString()));
+            else if (c == '_' && i + 1 < section.Length) { tokens.Add(('t', " ")); i++; }
+            else if (c == '*' && i + 1 < section.Length) i++;
+            else if (c == '[')
+            {
+                int end = section.IndexOf(']', i + 1);
+                if (end < 0) return null;
+                string inner = section[(i + 1)..end];
+                if (inner.StartsWith('$')) tokens.Add(('t', inner[1..].Split('-')[0]));
+                i = end;
+            }
+            else if (c is '0' or '#' or '?' or '.' or ',') tokens.Add((c, c.ToString()));
+            else if (c is '@' or '/' || (c is 'E' or 'e' && i + 1 < section.Length && section[i + 1] is '+' or '-')) return null;
+            else
+            {
+                if (c == '%') percents++;
+                tokens.Add(('t', c.ToString()));
+            }
+        }
+
+        static bool IsPlace((char Kind, string Text) t) => t.Kind is '0' or '#' or '?';
+        int first = tokens.FindIndex(IsPlace), last = tokens.FindLastIndex(IsPlace);
+        if (first < 0) return (minus ? "-" : "") + string.Concat(tokens.Select(t => t.Text));
+
+        // Commas straight after the last digit place divide by a thousand each.
+        int scaling = 0;
+        while (last + 1 < tokens.Count && tokens[last + 1].Kind == ',') { tokens.RemoveAt(last + 1); scaling++; }
+        int point = tokens.FindIndex(t => t.Kind == '.');
+        int intEnd = point < 0 ? tokens.Count : point;
+        bool grouping = tokens.Skip(first).Take(Math.Max(0, intEnd - first)).Any(t => t.Kind == ',');
+        List<(char Kind, string Text)> fraction = point < 0 ? [] : tokens.Skip(point + 1).ToList();
+        int places = fraction.Count(IsPlace);
+        double scaled = Math.Abs(value) * Math.Pow(100, percents) / Math.Pow(1000, scaling);
+        if (scaled >= 1e15 || places > 15) return null;
+        string[] digits = Math.Round((decimal)scaled, places, MidpointRounding.AwayFromZero).ToString("F" + places, CultureInfo.InvariantCulture).Split('.');
+        string whole = digits[0] == "0" ? "" : digits[0];
+
+        var intTokens = tokens.Take(intEnd).Where(t => t.Kind != ',').ToList();
+        int firstPlace = intTokens.FindIndex(IsPlace), lastPlace = intTokens.FindLastIndex(IsPlace);
+        var result = new StringBuilder();
+        if (firstPlace < 0) result.Append(string.Concat(intTokens.Select(t => t.Text))).Append(whole);
+        else if (grouping)
+        {
+            int zeros = intTokens.Count(t => t.Kind == '0');
+            whole = whole.PadLeft(zeros, '0');
+            // Excel groups as Windows is set (lakh and crore in India), or as the format's own Indian locale says.
+            bool lakh = CultureInfo.CurrentCulture.NumberFormat.NumberGroupSizes is [3, 2, ..] || Regex.IsMatch(code, @"-[0-9A-Fa-f]*(4009|439)\]");
+            var grouped = new StringBuilder(whole);
+            for (int at = whole.Length - 3; at > 0; at -= lakh ? 2 : 3) grouped.Insert(at, ',');
+            result.Append(string.Concat(intTokens.Take(firstPlace).Select(t => t.Text))).Append(grouped)
+                  .Append(string.Concat(intTokens.Skip(lastPlace + 1).Select(t => t.Text)));
+        }
+        else
+        {
+            // Fill the places from the right; a literal between places (12\,345) shows only while digits remain to its left.
+            int next = whole.Length - 1;
+            for (int i = intTokens.Count - 1; i >= 0; i--)
+            {
+                var t = intTokens[i];
+                if (IsPlace(t))
+                {
+                    if (next >= 0) result.Insert(0, whole[next--]);
+                    else if (t.Kind != '#') result.Insert(0, t.Kind == '0' ? '0' : ' ');
+                    if (i == firstPlace && next >= 0) { result.Insert(0, whole[..(next + 1)]); next = -1; }
+                }
+                else if (i < firstPlace || i > lastPlace || next >= 0 || intTokens.Take(i).Any(x => x.Kind == '0')) result.Insert(0, t.Text);
+            }
+        }
+
+        if (point >= 0)
+        {
+            string decimals = digits.Length > 1 ? digits[1] : "";
+            int keep = decimals.Length, place = places;
+            for (int i = fraction.Count - 1; i >= 0; i--)
+                if (IsPlace(fraction[i]))
+                {
+                    if (fraction[i].Kind != '#' || place != keep || keep == 0 || decimals[keep - 1] != '0') break;
+                    keep--; place--;
+                }
+            result.Append('.');
+            int used = 0;
+            foreach (var t in fraction)
+                if (!IsPlace(t)) result.Append(t.Text);
+                else if (used < keep) result.Append(decimals[used++]);
+        }
+        return (minus ? "-" : "") + result;
+    }
+
+    private static string? FormatExcelDate(double serial, string section)
+    {
+        DateTime date = DateTime.FromOADate(serial);
+        if (section == ShortDate) return WindowsDateTime.FormatDate(date);
+        if (section.StartsWith(ShortDate, StringComparison.Ordinal))
+            return WindowsDateTime.FormatDate(date) + " " + date.ToString("H:mm", CultureInfo.InvariantCulture);
+        if (Regex.IsMatch(section, @"\[(h+|m+|s+)\]", RegexOptions.IgnoreCase)) return null;
+
+        // Month and day names in English where the format says so, else in the Windows language.
+        CultureInfo names = Regex.IsMatch(section, @"-[0-9A-Fa-f]*(409|809|4009)\]") ? CultureInfo.InvariantCulture : CultureInfo.CurrentCulture;
+        bool twelveHour = Regex.IsMatch(section, "AM/PM|A/P", RegexOptions.IgnoreCase);
+        List<string> parts = [.. Regex.Matches(section, @"""[^""]*""|\\.|_.|\*.|\[[^\]]*\]|AM/PM|A/P|y+|m+|d+|h+|s+|\.0+|.", RegexOptions.IgnoreCase).Select(m => m.Value)];
+        static bool Is(string part, char letter) => char.ToLowerInvariant(part[0]) == letter;
+        var result = new StringBuilder();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            string p = parts[i];
+            int n = p.Length;
+            if (p[0] == '"') result.Append(p.Trim('"'));
+            else if (p[0] == '\\') result.Append(p[1..]);
+            else if (p[0] == '_') result.Append(' ');
+            else if (p[0] is '*' or '[') continue;
+            else if (p.Equals("AM/PM", StringComparison.OrdinalIgnoreCase)) result.Append(date.Hour < 12 ? "AM" : "PM");
+            else if (p.Equals("A/P", StringComparison.OrdinalIgnoreCase)) result.Append(date.Hour < 12 ? "A" : "P");
+            else if (Is(p, 'y')) result.Append(date.ToString(n > 2 ? "yyyy" : "yy", CultureInfo.InvariantCulture));
+            else if (Is(p, 'd')) result.Append(n >= 3 ? date.ToString(n == 3 ? "ddd" : "dddd", names) : date.Day.ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
+            else if (Is(p, 'h')) result.Append((twelveHour ? (date.Hour + 11) % 12 + 1 : date.Hour).ToString(n >= 2 ? "00" : "0", CultureInfo.InvariantCulture));
+            else if (Is(p, 's')) result.Append(date.Second.ToString(n >= 2 ? "00" : "0", CultureInfo.InvariantCulture));
+            else if (Is(p, 'm'))
+            {
+                // "m" means minutes after an hour or before a second, otherwise the month.
+                string? before = parts.Take(i).LastOrDefault(x => Is(x, 'h') || Is(x, 'y') || Is(x, 'd') || Is(x, 's') || Is(x, 'm'));
+                string? after = parts.Skip(i + 1).FirstOrDefault(x => Is(x, 'h') || Is(x, 'y') || Is(x, 'd') || Is(x, 's') || Is(x, 'm'));
+                if (n <= 2 && ((before is not null && Is(before, 'h')) || (after is not null && Is(after, 's'))))
+                    result.Append(date.Minute.ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
+                else if (n <= 2) result.Append(date.Month.ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
+                else if (n == 4) result.Append(date.ToString("MMMM", names));
+                else
+                {
+                    string month = date.ToString("MMM", names);
+                    result.Append(n == 5 ? month[..1] : month);
+                }
+            }
+            else result.Append(p);
+        }
+        return result.ToString();
+    }
+
+    /// <summary>The cell ranges of a print area or print title name, such as 'Sheet one'!$A$1:$D$20 or Sheet1!$1:$2.</summary>
+    private static List<CellArea> ReadExcelDefinedAreas(Ss.Workbook workbook, string name, int sheetIndex)
+    {
+        var areas = new List<CellArea>();
+        string? text = workbook.DefinedNames?.Elements<Ss.DefinedName>()
+            .FirstOrDefault(n => n.Name?.Value == name && n.LocalSheetId?.Value == sheetIndex)?.Text;
+        foreach (Match m in Regex.Matches(text ?? string.Empty, @"!\$?([A-Z]{0,3})\$?(\d*)(?::\$?([A-Z]{0,3})\$?(\d*))?(?=,|$)"))
+        {
+            string c1 = m.Groups[1].Value, r1 = m.Groups[2].Value;
+            if (c1.Length + r1.Length == 0) continue;   // #REF! and the like
+            string c2 = m.Groups[3].Success ? m.Groups[3].Value : c1, r2 = m.Groups[4].Success ? m.Groups[4].Value : r1;
+            areas.Add(new CellArea(
+                c1.Length > 0 ? ParseExcelColIndex(c1) : 0, c2.Length > 0 ? ParseExcelColIndex(c2) : int.MaxValue,
+                uint.TryParse(r1, out uint first) ? first : 0, uint.TryParse(r2, out uint lastRow) ? lastRow : uint.MaxValue));
+        }
+        return areas;
+    }
+
+    private static PageLayout ExcelPageLayout(Ss.PageSetup? setup, Ss.PageMargins? margins, bool fitToPage, OfficePdfOrientation orientation, int columns)
+    {
+        if (orientation != OfficePdfOrientation.Auto)
+            return PageLayout.A4(orientation == OfficePdfOrientation.LandscapeA4) with { HeaderAt = 18, FooterAt = 18 };
+        PageLayout layout;
+        if (setup is null && !fitToPage) layout = PageLayout.A4(columns >= 6);
+        else
+        {
+            (double w, double h) = setup?.PaperSize?.Value switch
+            {
+                1 => (612.0, 792.0),          // Letter
+                3 => (792.0, 1224.0),         // Tabloid
+                5 => (612.0, 1008.0),         // Legal
+                7 => (522.0, 756.0),          // Executive
+                8 => (841.89, 1190.55),       // A3
+                11 => (419.53, 595.28),       // A5
+                12 => (728.50, 1031.81),      // B4 (JIS)
+                13 => (515.91, 728.50),       // B5 (JIS)
+                _ => (595.28, 841.89)         // A4, also when the file names no paper
+            };
+            layout = setup?.Orientation?.Value == Ss.OrientationValues.Landscape ? new PageLayout(h, w) : new PageLayout(w, h);
+        }
+
+        // Excel gives margins in inches.
+        layout = layout with { HeaderAt = (margins?.Header?.Value ?? 0.3) * 72, FooterAt = (margins?.Footer?.Value ?? 0.3) * 72 };
+        if (margins?.Left?.Value is double l && margins.Right?.Value is double r && l >= 0 && r >= 0 && (l + r) * 72 <= layout.Width - 72)
+            layout = layout with { Left = l * 72, Right = r * 72 };
+        if (margins?.Top?.Value is double t && margins.Bottom?.Value is double below && t >= 0 && below >= 0 && (t + below) * 72 <= layout.Height - 72)
+            layout = layout with { Top = t * 72, Bottom = below * 72 };
+        return layout;
     }
 
     private static Dictionary<uint, int> ParseExcelMergedHorizontalSpans(Ss.Worksheet? ws)
@@ -954,7 +1246,7 @@ public static class OfficeToPdfService
         }
 
         // Aggregate functions: SUM / AVERAGE / MIN / MAX / COUNT over ranges or comma-separated refs
-        Match fnM = Regex.Match(expr, @"^(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^()]+)\)$", RegexOptions.IgnoreCase);
+        Match fnM = Regex.Match(expr, @"^(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^()]+)\)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (fnM.Success)
         {
             string fn = fnM.Groups[1].Value.ToUpperInvariant();
@@ -1014,16 +1306,20 @@ public static class OfficeToPdfService
         return false;
     }
 
-    private static string ReadExcelCellText(Ss.Cell cell, Ss.SharedStringTable? sst, HashSet<uint>? dateStyleIndices = null)
+    /// <summary>A shared or inline string without the phonetic guides stored beside it.</summary>
+    private static string ExcelStringText(OpenXmlElement item) =>
+        string.Concat(item.Descendants<Ss.Text>().Where(t => t.Parent is not Ss.PhoneticRun).Select(t => t.Text));
+
+    private static string ReadExcelCellText(Ss.Cell cell, Ss.SharedStringTable? sst, string? format = null, bool date1904 = false)
     {
         if (cell.DataType?.Value == Ss.CellValues.SharedString &&
             int.TryParse(cell.CellValue?.Text, out int idx) &&
             sst is not null && idx >= 0 && idx < sst.ChildElements.Count)
         {
-            return sst.ChildElements[idx].InnerText ?? string.Empty;
+            return ExcelStringText(sst.ChildElements[idx]);
         }
         if (cell.DataType?.Value == Ss.CellValues.InlineString)
-            return cell.InlineString?.InnerText ?? string.Empty;
+            return cell.InlineString is { } inline ? ExcelStringText(inline) : string.Empty;
         if (cell.DataType?.Value == Ss.CellValues.Boolean)
             return cell.CellValue?.Text == "1" ? "TRUE" : "FALSE";
 
@@ -1031,16 +1327,116 @@ public static class OfficeToPdfService
         if ((cell.DataType is null || cell.DataType.Value == Ss.CellValues.Number) &&
             double.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out double dVal))
         {
-            if (dateStyleIndices is not null && cell.StyleIndex is not null && dateStyleIndices.Contains(cell.StyleIndex.Value) && dVal is >= 1.0 and <= 2958465.0)
+            if (format is not null)
             {
-                try { return WindowsDateTime.FormatDate(DateTime.FromOADate(dVal)); }
-                catch (Exception ex) { AppLogger.Warn("OfficeToPdf", "Excel date serial conversion fallback", ex.Message); }
+                try { if (FormatExcelNumber(dVal, format, date1904) is string shown) return shown; }
+                catch (Exception ex) { AppLogger.Warn("OfficeToPdf", "Excel number format fallback", ex.Message); }
             }
             if (Math.Abs(dVal) >= 1e9 && Math.Abs(dVal - Math.Round(dVal)) < 1e-6)
                 return ((long)Math.Round(dVal)).ToString(CultureInfo.InvariantCulture);
             return Math.Round(dVal, 6).ToString("0.######", CultureInfo.InvariantCulture);
         }
         return raw;
+    }
+
+    /// <summary>The headers and footers of the sheets. Room is kept while the cells are laid out; they are drawn afterwards, when the page count is known.</summary>
+    private sealed class ExcelHeadersFooters(string title)
+    {
+        private const double Size = 9, LineH = Size * 1.3;
+        private sealed record Page(PdfPage Sheet, PageLayout Layout, string Name, int Number, string? Header, string? Footer);
+        private readonly string _file = title.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) ? title : title + ".xlsx";
+        private readonly List<Page> _pages = [];
+        private Ss.HeaderFooter? _codes;
+        private string _name = "";
+        private int? _firstNumber;
+        private int _onSheet;
+
+        public void StartSheet(Ss.HeaderFooter? codes, Ss.PageSetup? setup, string name)
+        {
+            (_codes, _name, _onSheet) = (codes, name, 0);
+            _firstNumber = setup?.UseFirstPageNumber?.Value == true && setup.FirstPageNumber?.Value is uint n ? (int)n : null;
+        }
+
+        public (double Top, double Bottom) Reserve(PdfPage sheet, PageLayout layout)
+        {
+            int number = _onSheet == 0 && _firstNumber is int first ? first : _pages.Count == 0 ? 1 : _pages[^1].Number + 1;
+            bool isFirst = _onSheet++ == 0 && _codes?.DifferentFirst?.Value == true;
+            bool isEven = !isFirst && _codes?.DifferentOddEven?.Value == true && number % 2 == 0;
+            var page = new Page(sheet, layout, _name, number,
+                isFirst ? _codes?.FirstHeader?.Text : isEven ? _codes?.EvenHeader?.Text : _codes?.OddHeader?.Text,
+                isFirst ? _codes?.FirstFooter?.Text : isEven ? _codes?.EvenFooter?.Text : _codes?.OddFooter?.Text);
+            _pages.Add(page);
+
+            // Text never runs into a header or footer, however small the margin.
+            double Room(string? code, double at, double margin) =>
+                code is null ? margin : Math.Max(margin, Math.Min(layout.Height * 0.4, at + Parts(code, page, 99).Max(p => p.Split('\n').Length) * LineH + 4));
+            return (Room(page.Header, layout.HeaderAt, layout.Top), Room(page.Footer, layout.FooterAt, layout.Bottom));
+        }
+
+        /// <summary>The left, centre and right text of a header or footer code; fonts, colours and pictures are left out.</summary>
+        private string[] Parts(string code, Page page, int pages)
+        {
+            StringBuilder[] parts = [new(), new(), new()];
+            int at = 1; // text before any &L, &C or &R is centred
+            for (int i = 0; i < code.Length; i++)
+            {
+                if (code[i] != '&' || i + 1 >= code.Length) { parts[at].Append(code[i]); continue; }
+                char c = code[++i];
+                switch (char.ToUpperInvariant(c))
+                {
+                    case '&': parts[at].Append('&'); break;
+                    case 'L': at = 0; break;
+                    case 'C': at = 1; break;
+                    case 'R': at = 2; break;
+                    case 'P': parts[at].Append(page.Number); break;
+                    case 'N': parts[at].Append(pages); break;
+                    case 'D': parts[at].Append(WindowsDateTime.FormatDate(DateTime.Now)); break;
+                    case 'T': parts[at].Append(DateTime.Now.ToString("H:mm", CultureInfo.InvariantCulture)); break;
+                    case 'A': parts[at].Append(page.Name); break;
+                    case 'F': parts[at].Append(_file); break;
+                    case '"': // &"font,style"
+                        int end = code.IndexOf('"', i + 1);
+                        i = end < 0 ? code.Length : end;
+                        break;
+                    case 'K': i += 6; break; // colour
+                    default:
+                        // Font size: &14. Other codes (bold, underline, picture, path) add no text.
+                        while (char.IsAsciiDigit(c) && i + 1 < code.Length && char.IsAsciiDigit(code[i + 1])) i++;
+                        break;
+                }
+            }
+            return [.. parts.Select(p => p.ToString().Replace("\r", "").Trim('\n'))];
+        }
+
+        public void Draw(PdfDocument doc)
+        {
+            var brush = new XSolidBrush(XColor.FromArgb(24, 28, 36));
+            foreach (Page page in _pages)
+            {
+                if (page.Header is null && page.Footer is null) continue;
+                using XGraphics gfx = XGraphics.FromPdfPage(page.Sheet);
+                double width = page.Layout.Width - page.Layout.Left - page.Layout.Right;
+                foreach (var (code, isFooter) in new[] { (page.Header, false), (page.Footer, true) })
+                {
+                    if (code is null) continue;
+                    string[] parts = Parts(code, page, doc.PageCount);
+                    for (int at = 0; at < 3; at++)
+                    {
+                        if (parts[at].Length == 0) continue;
+                        var font = new XFont(PdfOperations.ContainsIndic(parts[at]) ? "Nirmala UI" : "Segoe UI", Size);
+                        List<string> lines = VectorFlowWriter.WrapLines(gfx, parts[at], font, width);
+                        // A footer ends at its margin, a header starts at it.
+                        double y = isFooter ? page.Layout.Height - page.Layout.FooterAt - lines.Count * LineH : page.Layout.HeaderAt;
+                        foreach (string line in lines)
+                        {
+                            double spare = Math.Max(0, width - gfx.TextWidth(line, font));
+                            gfx.DrawText(line, font, brush, new XPoint(page.Layout.Left + spare * at / 2, y + Size * 0.85));
+                            y += LineH;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static PdfDocument CreatePdfDoc(string title)
@@ -1064,30 +1460,99 @@ public static class OfficeToPdfService
     private sealed class VectorFlowWriter : IDisposable
     {
         private readonly PdfDocument _doc;
-        private readonly bool _landscape;
-        private readonly double _pageW;
-        private readonly double _pageH;
-        private const double Margin = 42.0;
+        private PageLayout _layout;
+        private double _pageW;
+        private double _pageH;
         private PdfPage? _page;
         private XGraphics? _gfx;
         private double _y;
+        private double _tableTop;
+        private double _top;
+        private double _bottomEdge;
+        private readonly bool _boxed;
 
-        public VectorFlowWriter(PdfDocument doc, bool landscape)
+        public VectorFlowWriter(PdfDocument doc, PageLayout layout)
         {
             _doc = doc;
-            _landscape = landscape;
-            _pageW = landscape ? 841.89 : 595.28;
-            _pageH = landscape ? 595.28 : 841.89;
+            _layout = layout;
+            _pageW = layout.Width;
+            _pageH = layout.Height;
+            _top = layout.Top;
+            _bottomEdge = layout.Height - layout.Bottom;
         }
+
+        /// <summary>Draws one block, such as a header, from <paramref name="y"/> down on a page that exists already; it never starts another.</summary>
+        public VectorFlowWriter(PdfDocument doc, PdfPage page, PageLayout layout, double y) : this(doc, layout)
+        {
+            _boxed = true;
+            _page = page;
+            _gfx = XGraphics.FromPdfPage(page);
+            _y = y;
+            _top = y;
+            _bottomEdge = double.MaxValue / 4;
+        }
+
+        /// <summary>Asked for each new page how far down its text starts and ends, to leave room for header and footer.</summary>
+        public Func<PdfPage, PageLayout, (double Top, double Bottom)>? PageStarting { get; set; }
+
+        /// <summary>Where the next thing would be drawn.</summary>
+        public double Y => _y;
+
+        /// <summary>A short rule, such as the one above footnotes.</summary>
+        public void DrawRule()
+        {
+            if (_page is null || _gfx is null) StartNewPage();
+            if (_y + 24 > Bottom) StartNewPage();
+            _gfx!.DrawLine(new XPen(XColor.FromArgb(150, 158, 170), 0.6), _layout.Left, _y + 4, _layout.Left + 120, _y + 4);
+            _y += 10;
+        }
+
+        /// <summary>Paper and margins for what follows; without a new page only the side margins take effect at once.</summary>
+        public void SetLayout(PageLayout layout, bool newPage)
+        {
+            _layout = layout;
+            _pageW = layout.Width;
+            _pageH = layout.Height;
+            if (newPage) NewPage();
+        }
+
+        /// <summary>The next thing drawn starts a new page.</summary>
+        public void NewPage()
+        {
+            if (_boxed) return;
+            _gfx?.Dispose();
+            _gfx = null;
+            _page = null;
+        }
+
+        private double ContentW => _pageW - _layout.Left - _layout.Right;
+        private double Bottom => _bottomEdge;
 
         private void StartNewPage()
         {
+            if (_boxed) return;
             _gfx?.Dispose();
             _page = _doc.AddPage();
             _page.Width = XUnit.FromPoint(_pageW);
             _page.Height = XUnit.FromPoint(_pageH);
+            (_top, double below) = PageStarting?.Invoke(_page, _layout) ?? (_layout.Top, _layout.Bottom);
+            _bottomEdge = _pageH - below;
             _gfx = XGraphics.FromPdfPage(_page);
-            _y = Margin;
+            _y = _top;
+        }
+
+        /// <summary>How many of a table row's remaining lines go on this page, starting a new one first where that is better.</summary>
+        private int LinesThatFit(int remaining, double lineH, double padding, Action startPage)
+        {
+            double space = Bottom - _y - padding;
+            if (remaining * lineH <= space) return remaining;
+            // A row that fits a page moves over whole; a taller one is split.
+            if (_y > _tableTop + 0.1 && (remaining * lineH <= Bottom - _top - padding || space < lineH))
+            {
+                startPage();
+                space = Bottom - _y - padding;
+            }
+            return Math.Clamp((int)(space / lineH), 1, remaining);
         }
 
         public void EnsureAtLeastOnePage()
@@ -1124,7 +1589,7 @@ public static class OfficeToPdfService
             return new XFont(family, size, style);
         }
 
-        public void DrawEmbeddedImage(byte[] imageBytes)
+        public void DrawEmbeddedImage(byte[] imageBytes, XSize? shown = null)
         {
             if (imageBytes is not { Length: > 16 }) return;
             if (_page is null || _gfx is null) StartNewPage();
@@ -1132,15 +1597,15 @@ public static class OfficeToPdfService
             {
                 using var ms = new MemoryStream(imageBytes, writable: false);
                 using var xImg = XImage.FromStream(ms);
-                double maxW = _pageW - Margin * 2.0;
-                double maxH = Math.Min(320.0, (_pageH - Margin * 2.0) * 0.55);
-                double ptW = xImg.PointWidth > 1 ? xImg.PointWidth : xImg.PixelWidth * 0.75;
-                double ptH = xImg.PointHeight > 1 ? xImg.PointHeight : xImg.PixelHeight * 0.75;
+                double maxW = ContentW;
+                double maxH = Math.Min(320.0, (_pageH - _layout.Top - _layout.Bottom) * 0.55);
+                double ptW = shown?.Width ?? (xImg.PointWidth > 1 ? xImg.PointWidth : xImg.PixelWidth * 0.75);
+                double ptH = shown?.Height ?? (xImg.PointHeight > 1 ? xImg.PointHeight : xImg.PixelHeight * 0.75);
                 double scale = Math.Min(1.0, Math.Min(maxW / Math.Max(1.0, ptW), maxH / Math.Max(1.0, ptH)));
                 double drawW = Math.Max(20.0, ptW * scale);
                 double drawH = Math.Max(16.0, ptH * scale);
-                if (_y + drawH > _pageH - Margin) StartNewPage();
-                double x = Margin + (maxW - drawW) * 0.5;
+                if (_y + drawH > Bottom) StartNewPage();
+                double x = _layout.Left + (maxW - drawW) * 0.5;
                 _gfx!.DrawImage(xImg, x, _y, drawW, drawH);
                 _y += drawH + 8.0;
             }
@@ -1154,20 +1619,20 @@ public static class OfficeToPdfService
         {
             if (_page is null || _gfx is null) StartNewPage();
             XFont font = MakeFont(text, fontSize, bold, monospace);
-            double maxW = _pageW - Margin * 2.0;
+            double maxW = ContentW;
             double lineH = fontSize * 1.38;
-            if (isHeading && _y > Margin + 4) _y += 6;
+            if (isHeading && _y > _top + 4) _y += 6;
 
             List<string> lines = WrapLines(_gfx!, text, font, maxW);
             XBrush brush = isHeading ? new XSolidBrush(XColor.FromArgb(18, 36, 72)) : new XSolidBrush(XColor.FromArgb(24, 28, 36));
             foreach (string ln in lines)
             {
-                if (_y + lineH > _pageH - Margin) StartNewPage();
-                double lw = _gfx!.MeasureString(ln, font).Width;
-                double dx = alignment == "Center" ? Margin + Math.Max(0, (maxW - lw) * 0.5)
-                          : alignment == "Right" ? Margin + Math.Max(0, maxW - lw)
-                          : Margin;
-                _gfx.DrawString(ln, font, brush, new XPoint(dx, _y + fontSize * 0.85));
+                if (_y + lineH > Bottom) StartNewPage();
+                double lw = _gfx!.TextWidth(ln, font);
+                double dx = alignment == "Center" ? _layout.Left + Math.Max(0, (maxW - lw) * 0.5)
+                          : alignment == "Right" ? _layout.Left + Math.Max(0, maxW - lw)
+                          : _layout.Left;
+                _gfx!.DrawText(ln, font, brush, new XPoint(dx, _y + fontSize * 0.85));
                 _y += lineH;
             }
             _y += isHeading ? 5.0 : 3.5;
@@ -1177,79 +1642,109 @@ public static class OfficeToPdfService
         {
             if (runs.Count == 0) return;
             if (_page is null || _gfx is null) StartNewPage();
-            double maxW = _pageW - Margin * 2.0;
+            double maxW = ContentW;
             double lineH = fontSize * 1.38;
-            if (isHeading && _y > Margin + 4) _y += 6;
+            if (isHeading && _y > _top + 4) _y += 6;
 
-            var tokens = new List<(string Text, bool Bold, bool Italic, bool BreakLine)>();
+            XBrush brush = isHeading ? new XSolidBrush(XColor.FromArgb(18, 36, 72)) : new XSolidBrush(XColor.FromArgb(24, 28, 36));
+            foreach (var ln in LayoutRuns(runs, fontSize, maxW, forceBold: false, keepBlankLines: false))
+            {
+                if (ln is null) { StartNewPage(); continue; }
+                if (_y + lineH > Bottom) StartNewPage();
+                double totalW = ln.Sum(seg => seg.Width);
+                double x = alignment == "Center" ? _layout.Left + Math.Max(0, (maxW - totalW) * 0.5)
+                         : alignment == "Right" ? _layout.Left + Math.Max(0, maxW - totalW)
+                         : _layout.Left;
+                DrawSegments(ln, x, _y + fontSize * 0.85, brush);
+                _y += lineH;
+            }
+            _y += isHeading ? 5.0 : 3.5;
+        }
+
+        private void DrawSegments(IReadOnlyList<Segment> line, double x, double baseline, XBrush brush, XColor? paper = null)
+        {
+            foreach (Segment seg in line)
+            {
+                XBrush ink = new XSolidBrush(Readable(seg.Color ?? (brush as XSolidBrush)?.Color ?? XColors.Black, paper ?? XColors.White));
+                _gfx!.DrawText(seg.Text, seg.Font, ink, new XPoint(x, baseline));
+                if (seg.Underline)
+                {
+                    XColor colour = ((XSolidBrush)ink).Color;
+                    double under = baseline + seg.Font.Size * 0.12;
+                    _gfx!.DrawLine(new XPen(colour, seg.Font.Size * 0.06), x, under, x + seg.Width, under);
+                }
+                x += seg.Width;
+            }
+        }
+
+        /// <summary>Wraps styled runs into lines; a null line stands for a manual page break.</summary>
+        private List<List<Segment>?> LayoutRuns(IReadOnlyList<InlineStyledRun> runs, double fontSize, double maxW, bool forceBold, bool keepBlankLines)
+        {
+            // A word is every piece up to the next blank, also where its style changes on the way.
+            var words = new List<(List<(string Text, InlineStyledRun Style)> Pieces, char Kind)>(); // w word, s space, n new line, f new page
             foreach (InlineStyledRun run in runs)
             {
-                string[] parts = run.Text.Replace("\r\n", "\n").Split('\n');
+                // A form feed marks a manual page break.
+                string[] parts = run.Text.Replace("\r\n", "\n").Replace("\f", "\n\f\n").Split('\n');
                 for (int pi = 0; pi < parts.Length; pi++)
                 {
-                    if (pi > 0) tokens.Add((string.Empty, run.Bold, run.Italic, true));
+                    if (pi > 0) words.Add(([], 'n'));
+                    if (parts[pi] == "\f") { words.Add(([], 'f')); continue; }
                     string clean = new string(parts[pi].Replace("\t", "    ").Where(ch => ch >= 32).ToArray());
-                    if (clean.Length == 0) continue;
                     foreach (Match m in Regex.Matches(clean, @"\S+|\s+"))
-                        tokens.Add((m.Value, run.Bold, run.Italic, false));
+                    {
+                        char kind = char.IsWhiteSpace(m.Value[0]) ? 's' : 'w';
+                        if (kind == 'w' && words.Count > 0 && words[^1].Kind == 'w') words[^1].Pieces.Add((m.Value, run));
+                        else words.Add(([(m.Value, run)], kind));
+                    }
                 }
             }
 
-            var lines = new List<List<(string Text, XFont Font, double Width)>>();
-            var curLine = new List<(string Text, XFont Font, double Width)>();
+            var lines = new List<List<Segment>?>();
+            var curLine = new List<Segment>();
             double curW = 0.0;
 
-            void FlushLine()
+            void FlushLine(bool keepBlank = false)
             {
                 while (curLine.Count > 0 && string.IsNullOrWhiteSpace(curLine[^1].Text))
                     curLine.RemoveAt(curLine.Count - 1);
-                if (curLine.Count > 0) lines.Add(curLine);
+                if (curLine.Count > 0 || keepBlank) lines.Add(curLine);
                 curLine = [];
                 curW = 0.0;
             }
 
-            foreach (var tok in tokens)
+            Segment Measure(string text, InlineStyledRun style)
             {
-                if (tok.BreakLine) { FlushLine(); continue; }
-                if (curLine.Count == 0 && string.IsNullOrWhiteSpace(tok.Text)) continue;
-                XFont f = MakeFont(tok.Text, fontSize, tok.Bold, monospace: false, italic: tok.Italic);
-                double tw = _gfx!.MeasureString(tok.Text, f).Width;
-                if (curLine.Count > 0 && curW + tw > maxW && !string.IsNullOrWhiteSpace(tok.Text))
+                XFont f = MakeFont(text, fontSize, style.Bold || forceBold, monospace: false, italic: style.Italic);
+                return new Segment(text, f, _gfx!.TextWidth(text, f), style.Underline, style.Color);
+            }
+
+            foreach (var (pieces, kind) in words)
+            {
+                if (kind == 'n') { FlushLine(keepBlankLines); continue; }
+                if (kind == 'f') { FlushLine(); lines.Add(null); continue; }
+                if (curLine.Count == 0 && kind == 's') continue;
+                List<Segment> segments = [.. pieces.Select(p => Measure(p.Text, p.Style))];
+                double width = segments.Sum(x => x.Width);
+                if (curLine.Count > 0 && curW + width > maxW && kind == 'w')
                     FlushLine();
-                if (curLine.Count == 0 && string.IsNullOrWhiteSpace(tok.Text)) continue;
-                if (tw > maxW && tok.Text.Length > 1 && !string.IsNullOrWhiteSpace(tok.Text))
+                if (width <= maxW || kind == 's')
                 {
-                    foreach (string chunk in BreakOverlongToken(_gfx!, tok.Text, f, maxW))
-                    {
-                        double cw = _gfx!.MeasureString(chunk, f).Width;
-                        if (curLine.Count > 0 && curW + cw > maxW) FlushLine();
-                        curLine.Add((chunk, f, cw));
-                        curW += cw;
-                    }
+                    curLine.AddRange(segments);
+                    curW += width;
                     continue;
                 }
-                curLine.Add((tok.Text, f, tw));
-                curW += tw;
+                foreach (var (text, style) in pieces)
+                    foreach (string chunk in BreakOverlongToken(_gfx!, text, Measure(text, style).Font, maxW))
+                    {
+                        Segment part = Measure(chunk, style);
+                        if (curLine.Count > 0 && curW + part.Width > maxW) FlushLine();
+                        curLine.Add(part);
+                        curW += part.Width;
+                    }
             }
             FlushLine();
-
-            XBrush brush = isHeading ? new XSolidBrush(XColor.FromArgb(18, 36, 72)) : new XSolidBrush(XColor.FromArgb(24, 28, 36));
-            foreach (var ln in lines)
-            {
-                if (_y + lineH > _pageH - Margin) StartNewPage();
-                double totalW = ln.Sum(seg => seg.Width);
-                double x = alignment == "Center" ? Margin + Math.Max(0, (maxW - totalW) * 0.5)
-                         : alignment == "Right" ? Margin + Math.Max(0, maxW - totalW)
-                         : Margin;
-                double baseline = _y + fontSize * 0.85;
-                foreach (var seg in ln)
-                {
-                    _gfx!.DrawString(seg.Text, seg.Font, brush, new XPoint(x, baseline));
-                    x += seg.Width;
-                }
-                _y += lineH;
-            }
-            _y += isHeading ? 5.0 : 3.5;
+            return lines;
         }
 
         public void DrawMergedTable(List<List<MergedTableCell>> rows, bool firstRowHeader)
@@ -1260,7 +1755,7 @@ public static class OfficeToPdfService
             int cols = rows.Max(r => r.Sum(c => Math.Max(1, c.ColSpan)));
             if (cols <= 0) return;
 
-            double tableW = _pageW - Margin * 2.0;
+            double tableW = ContentW;
             double fontSize = cols >= 9 ? 7.5 : cols >= 7 ? 8.3 : 9.0;
             double cellPadX = 4.5, cellPadY = 3.5;
 
@@ -1288,11 +1783,12 @@ public static class OfficeToPdfService
             var altBg = new XSolidBrush(XColor.FromArgb(250, 251, 253));
             var textBrush = new XSolidBrush(XColor.FromArgb(22, 26, 34));
 
+            _tableTop = _top;
             for (int rIdx = 0; rIdx < rows.Count; rIdx++)
             {
                 bool isHdr = firstRowHeader && rIdx == 0;
                 var row = rows[rIdx];
-                var wrapped = new List<(int StartCol, int Span, double Width, List<string> Lines, MergedTableCell Cell)>(row.Count);
+                var wrapped = new List<(double Width, List<List<Segment>?> Lines, MergedTableCell Cell)>(row.Count);
                 int colCursor = 0, maxLines = 1;
 
                 foreach (MergedTableCell cell in row)
@@ -1300,49 +1796,56 @@ public static class OfficeToPdfService
                     int sp = Math.Clamp(cell.ColSpan, 1, Math.Max(1, cols - colCursor));
                     double spanW = 0;
                     for (int k = 0; k < sp && colCursor + k < cols; k++) spanW += colW[colCursor + k];
-                    XFont f = MakeFont(cell.Text, fontSize, isHdr, monospace: false);
-                    List<string> wLines = WrapLines(_gfx!, cell.Text, f, Math.Max(16.0, spanW - cellPadX * 2.0));
-                    maxLines = Math.Max(maxLines, Math.Min(6, Math.Max(1, wLines.Count)));
-                    wrapped.Add((colCursor, sp, spanW, wLines, cell));
+                    List<List<Segment>?> wLines = LayoutRuns(cell.Runs, fontSize, Math.Max(16.0, spanW - cellPadX * 2.0), forceBold: isHdr, keepBlankLines: true);
+                    wLines.RemoveAll(l => l is null); // a page break inside a cell is not followed
+                    maxLines = Math.Max(maxLines, wLines.Count);
+                    wrapped.Add((spanW, wLines, cell));
                     colCursor += sp;
                 }
 
                 double lineH = fontSize * 1.28;
-                double rowH = maxLines * lineH + cellPadY * 2.0;
-                if (_y + rowH > _pageH - Margin) StartNewPage();
-
-                double x = Margin;
-                foreach (var (_, _, spanW, wLines, cell) in wrapped)
+                int done = 0;
+                do
                 {
-                    var cellRect = new XRect(x, _y, spanW, rowH);
-                    if (isHdr) _gfx!.DrawRectangle(hdrBg, cellRect);
-                    else if (rIdx % 2 == 0) _gfx!.DrawRectangle(altBg, cellRect);
+                    int take = LinesThatFit(maxLines - done, lineH, cellPadY * 2.0, StartNewPage);
+                    double rowH = take * lineH + cellPadY * 2.0;
 
-                    // Draw outer borders cleanly; omit top border on vertical-merge continuations
-                    _gfx!.DrawLine(gridPen, x, _y, x, _y + rowH);
-                    _gfx.DrawLine(gridPen, x + spanW, _y, x + spanW, _y + rowH);
-                    _gfx.DrawLine(gridPen, x, _y + rowH, x + spanW, _y + rowH);
-                    if (!cell.IsVerticalContinuation)
-                        _gfx.DrawLine(gridPen, x, _y, x + spanW, _y);
-
-                    if (!cell.IsVerticalContinuation && !string.IsNullOrEmpty(cell.Text))
+                    double x = _layout.Left;
+                    foreach (var (spanW, wLines, cell) in wrapped)
                     {
-                        XFont f = MakeFont(cell.Text, fontSize, isHdr, monospace: false);
-                        double cy = _y + cellPadY + fontSize * 0.84;
-                        foreach (string ln in wLines.Take(6))
+                        var cellRect = new XRect(x, _y, spanW, rowH);
+                        XSolidBrush? back = cell.Fill is XColor fill ? new XSolidBrush(fill) : isHdr ? hdrBg : rIdx % 2 == 0 ? altBg : null;
+                        if (back is not null) _gfx!.DrawRectangle(back, cellRect);
+
+                        // Draw outer borders cleanly; omit top border on vertical-merge continuations
+                        _gfx!.DrawLine(gridPen, x, _y, x, _y + rowH);
+                        _gfx.DrawLine(gridPen, x + spanW, _y, x + spanW, _y + rowH);
+                        _gfx.DrawLine(gridPen, x, _y + rowH, x + spanW, _y + rowH);
+                        if (!cell.IsVerticalContinuation)
+                            _gfx.DrawLine(gridPen, x, _y, x + spanW, _y);
+
+                        if (!cell.IsVerticalContinuation)
                         {
-                            _gfx.DrawString(ln, f, textBrush, new XPoint(x + cellPadX, cy));
-                            cy += lineH;
+                            double cy = _y + cellPadY + fontSize * 0.84;
+                            foreach (List<Segment>? ln in wLines.Skip(done).Take(take))
+                            {
+                                DrawSegments(ln!, x + cellPadX, cy, textBrush, back?.Color);
+                                cy += lineH;
+                            }
                         }
+                        x += spanW;
                     }
-                    x += spanW;
-                }
-                _y += rowH;
+                    _y += rowH;
+                    done += take;
+                } while (done < maxLines);
             }
             _y += 8.0;
         }
 
-        public void DrawTable(List<List<string>> rows, bool firstRowHeader, bool rightAlignNumbers = false)
+        /// <param name="repeatRows">Rows printed again at the top of every later page (Excel print titles), with <paramref name="pageTop"/> above them.</param>
+        /// <param name="fitPages">Shrink until the table needs no more than this many pages; 0 leaves the size alone.</param>
+        public void DrawTable(List<List<string>> rows, bool firstRowHeader, bool rightAlignNumbers = false,
+            IReadOnlyList<int>? repeatRows = null, int fitPages = 0, Action? pageTop = null, double scale = 1.0)
         {
             if (rows.Count == 0) return;
             if (_page is null || _gfx is null) StartNewPage();
@@ -1350,9 +1853,10 @@ public static class OfficeToPdfService
             int cols = rows.Max(r => r.Count);
             if (cols <= 0) return;
 
-            double tableW = _pageW - Margin * 2.0;
-            double fontSize = cols >= 9 ? 7.5 : cols >= 7 ? 8.3 : 9.0;
-            double cellPadX = 4.5, cellPadY = 3.5;
+            // A sheet printed smaller is also narrower; printed larger it can only be as wide as the page.
+            double tableW = ContentW * Math.Min(1.0, scale);
+            double fontSize = (cols >= 9 ? 7.5 : cols >= 7 ? 8.3 : 9.0) * scale;
+            double cellPadX = 4.5 * scale, cellPadY = 3.5 * scale;
 
             // Compute proportional column widths from sample content lengths
             double[] weights = new double[cols];
@@ -1364,7 +1868,7 @@ public static class OfficeToPdfService
                 weights[c] = maxLen;
             }
             double wSum = Math.Max(1.0, weights.Sum());
-            double[] colW = weights.Select(w => Math.Max(28.0, tableW * (w / wSum))).ToArray();
+            double[] colW = weights.Select(w => Math.Max(28.0 * scale, tableW * (w / wSum))).ToArray();
             double actualSum = colW.Sum();
             if (actualSum > tableW)
                 for (int c = 0; c < cols; c++) colW[c] *= tableW / actualSum;
@@ -1374,54 +1878,94 @@ public static class OfficeToPdfService
             var altBg = new XSolidBrush(XColor.FromArgb(250, 251, 253));
             var textBrush = new XSolidBrush(XColor.FromArgb(22, 26, 34));
 
-            for (int rIdx = 0; rIdx < rows.Count; rIdx++)
+            List<List<string>> Wrap(int rIdx)
+            {
+                bool isHdr = firstRowHeader && rIdx == 0;
+                return [.. Enumerable.Range(0, cols).Select(c =>
+                {
+                    string val = c < rows[rIdx].Count ? rows[rIdx][c] : string.Empty;
+                    return WrapLines(_gfx!, val, MakeFont(val, fontSize, isHdr, monospace: false), Math.Max(16.0 * Math.Min(1.0, scale), colW[c] - cellPadX * 2.0));
+                })];
+            }
+            double RowHeight(int lines) => lines * fontSize * 1.28 + cellPadY * 2.0;
+
+            if (fitPages > 0)
+            {
+                double full = fontSize, fullPadX = cellPadX, fullPadY = cellPadY;
+                for (double fit = 1.0; fit > 0.3; fit *= 0.95)
+                {
+                    (fontSize, cellPadX, cellPadY) = (full * fit, fullPadX * fit, fullPadY * fit);
+                    double y = _y, repeated = repeatRows?.Sum(r => RowHeight(Wrap(r).Max(l => l.Count))) ?? 0;
+                    int pages = 1;
+                    for (int r = 0; r < rows.Count; r++)
+                    {
+                        double h = RowHeight(Wrap(r).Max(l => l.Count));
+                        if (y + h > Bottom) { pages++; y = _top + repeated; }
+                        y += h;
+                    }
+                    if (pages <= fitPages) break;
+                }
+            }
+
+            void DrawRow(int rIdx, bool canBreak)
             {
                 bool isHdr = firstRowHeader && rIdx == 0;
                 List<string> row = rows[rIdx];
-                var wrappedCols = new List<List<string>>(cols);
-                int maxLines = 1;
-
-                for (int c = 0; c < cols; c++)
-                {
-                    string val = c < row.Count ? row[c] : string.Empty;
-                    XFont f = MakeFont(val, fontSize, isHdr, monospace: false);
-                    List<string> wLines = WrapLines(_gfx!, val, f, Math.Max(16.0, colW[c] - cellPadX * 2.0));
-                    maxLines = Math.Max(maxLines, Math.Min(6, Math.Max(1, wLines.Count)));
-                    wrappedCols.Add(wLines);
-                }
-
+                List<List<string>> wrappedCols = Wrap(rIdx);
+                int maxLines = Math.Max(1, wrappedCols.Max(l => l.Count));
                 double lineH = fontSize * 1.28;
-                double rowH = maxLines * lineH + cellPadY * 2.0;
-                if (_y + rowH > _pageH - Margin) StartNewPage();
-
-                double x = Margin;
-                for (int c = 0; c < cols; c++)
+                int done = 0;
+                do
                 {
-                    var cellRect = new XRect(x, _y, colW[c], rowH);
-                    if (isHdr) _gfx!.DrawRectangle(hdrBg, cellRect);
-                    else if (rIdx % 2 == 0) _gfx!.DrawRectangle(altBg, cellRect);
-                    _gfx!.DrawRectangle(gridPen, cellRect);
+                    int take = canBreak ? LinesThatFit(maxLines - done, lineH, cellPadY * 2.0, () => NextPage(rIdx)) : maxLines;
+                    double rowH = take * lineH + cellPadY * 2.0;
 
-                    string rawVal = c < row.Count ? row[c] : string.Empty;
-                    bool isNum = rightAlignNumbers && !isHdr && Regex.IsMatch(rawVal.Trim(), @"^[\(₹\$€£\-+]?\d[\d,\.]*[%)]?$");
-                    XFont f = MakeFont(rawVal, fontSize, isHdr, monospace: false);
-
-                    double cy = _y + cellPadY + fontSize * 0.84;
-                    foreach (string ln in wrappedCols[c].Take(6))
+                    double x = _layout.Left;
+                    for (int c = 0; c < cols; c++)
                     {
-                        double tx = x + cellPadX;
-                        if (isNum)
+                        var cellRect = new XRect(x, _y, colW[c], rowH);
+                        if (isHdr) _gfx!.DrawRectangle(hdrBg, cellRect);
+                        else if (rIdx % 2 == 0) _gfx!.DrawRectangle(altBg, cellRect);
+                        _gfx!.DrawRectangle(gridPen, cellRect);
+
+                        string rawVal = c < row.Count ? row[c] : string.Empty;
+                        bool isNum = rightAlignNumbers && !isHdr && Regex.IsMatch(rawVal.Trim(), @"^[\(₹\$€£\-+]?\d[\d,\.]*[%)]?$");
+                        XFont f = MakeFont(rawVal, fontSize, isHdr, monospace: false);
+
+                        double cy = _y + cellPadY + fontSize * 0.84;
+                        foreach (string ln in wrappedCols[c].Skip(done).Take(take))
                         {
-                            double tw = _gfx.MeasureString(ln, f).Width;
-                            tx = Math.Max(x + cellPadX, x + colW[c] - cellPadX - tw);
+                            double tx = x + cellPadX;
+                            if (isNum)
+                            {
+                                double tw = _gfx.TextWidth(ln, f);
+                                tx = Math.Max(x + cellPadX, x + colW[c] - cellPadX - tw);
+                            }
+                            _gfx.DrawText(ln, f, textBrush, new XPoint(tx, cy));
+                            cy += lineH;
                         }
-                        _gfx.DrawString(ln, f, textBrush, new XPoint(tx, cy));
-                        cy += lineH;
+                        x += colW[c];
                     }
-                    x += colW[c];
-                }
-                _y += rowH;
+                    _y += rowH;
+                    done += take;
+                } while (done < maxLines);
             }
+
+            void NextPage(int current)
+            {
+                StartNewPage();
+                // Titles taller than half the page are printed once only.
+                if (repeatRows is not null && repeatRows.Count > 0 && current > repeatRows[0]
+                    && repeatRows.Sum(r => RowHeight(Wrap(r).Max(l => l.Count))) < (_pageH - _layout.Top - _layout.Bottom) / 2)
+                {
+                    pageTop?.Invoke();
+                    foreach (int r in repeatRows.Where(r => r < current)) DrawRow(r, canBreak: false);
+                }
+                _tableTop = _y;
+            }
+
+            _tableTop = _top;
+            for (int rIdx = 0; rIdx < rows.Count; rIdx++) DrawRow(rIdx, canBreak: true);
             _y += 8.0;
         }
 
@@ -1435,7 +1979,7 @@ public static class OfficeToPdfService
                 while (lo <= hi)
                 {
                     int mid = (lo + hi) >> 1;
-                    if (gfx.MeasureString(token.Substring(pos, mid), font).Width <= maxW) { best = mid; lo = mid + 1; }
+                    if (gfx.TextWidth(token.Substring(pos, mid), font) <= maxW) { best = mid; lo = mid + 1; }
                     else hi = mid - 1;
                 }
                 parts.Add(token.Substring(pos, best));
@@ -1448,20 +1992,26 @@ public static class OfficeToPdfService
         {
             var result = new List<string>();
             if (string.IsNullOrEmpty(text)) { result.Add(string.Empty); return result; }
+            if (text.Contains('\n'))
+            {
+                foreach (string line in text.Replace("\r", "").Split('\n'))
+                    result.AddRange(WrapLines(gfx, line, font, maxW));
+                return result;
+            }
             string clean = new string(text.Replace("\t", "    ").Where(ch => ch >= 32).ToArray());
             if (string.IsNullOrEmpty(clean)) { result.Add(string.Empty); return result; }
             string[] words = clean.Split(' ');
             var cur = new StringBuilder();
             foreach (string w in words)
             {
-                if (w.Length > 1 && gfx.MeasureString(w, font).Width > maxW)
+                if (w.Length > 1 && gfx.TextWidth(w, font) > maxW)
                 {
                     if (cur.Length > 0) { result.Add(cur.ToString()); cur.Clear(); }
                     result.AddRange(BreakOverlongToken(gfx, w, font, maxW));
                     continue;
                 }
                 string candidate = cur.Length == 0 ? w : $"{cur} {w}";
-                if (gfx.MeasureString(candidate, font).Width <= maxW || cur.Length == 0)
+                if (gfx.TextWidth(candidate, font) <= maxW || cur.Length == 0)
                 {
                     cur.Clear();
                     cur.Append(candidate);
@@ -1477,222 +2027,35 @@ public static class OfficeToPdfService
             return result;
         }
     }
-}
 
-// ===========================================================================
-// Offline Office / Web -> PDF Converter Dialog
-// ===========================================================================
-public sealed class OfficeToPdfDialog : FluentWindow
-{
-    private readonly List<string> _files = [];
-    private readonly ListBox _listBox;
-    private readonly ComboBox _orientCombo;
-    private readonly CheckBox _chkOpenAfter;
-    private readonly TextBlock _statusText;
-    private readonly Button _convertBtn;
-    private readonly CancellationTokenSource _dlgCts = new();
-    private bool _isClosed;
-    private bool _isConverting;
-
-    public List<string> GeneratedPdfPaths { get; } = [];
-    public bool OpenAfterConvert => _chkOpenAfter.IsChecked == true;
-
-    public OfficeToPdfDialog()
+    /// <summary>PDFsharp cannot read a font collection, and Windows 11 ships Nirmala UI (Hindi and the other Indian scripts) only as
+    /// Nirmala.ttc: without this any such text stopped the conversion. Asked only when PDFsharp's own lookup has failed.</summary>
+    private sealed class NirmalaFontResolver : IFontResolver
     {
-        Grid body = DialogChrome.CreateShell(this, "Office & Web to PDF (100% Offline)", 720, 560, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        private static readonly string Collection = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "Nirmala.ttc");
 
-        var filesGrid = new Grid();
-        filesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        filesGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        public FontResolverInfo? ResolveTypeface(string familyName, bool isBold, bool isItalic) =>
+            familyName.Equals("Nirmala UI", StringComparison.OrdinalIgnoreCase) && File.Exists(Collection)
+                ? new FontResolverInfo(isBold ? "Nirmala#1" : "Nirmala#0", mustSimulateBold: false, mustSimulateItalic: isItalic)
+                : null;
 
-        var topBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        var addBtn = new Button { Content = "+ Add Word / Excel / PPTX / MD / HTML...", Padding = new Thickness(12, 6, 12, 6), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 8, 4) };
-        addBtn.Click += (_, _) => AddFiles();
-        var removeBtn = new Button { Content = "Remove", Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 8, 4), ToolTip = "Remove selected file (Del)" };
-        var clearBtn = new Button { Content = "Clear List", Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 8, 4) };
-        clearBtn.Click += (_, _) => { _files.Clear(); RefreshList(); };
-        topBar.Children.Add(addBtn);
-        topBar.Children.Add(removeBtn);
-        topBar.Children.Add(clearBtn);
-        Grid.SetRow(topBar, 0);
-        filesGrid.Children.Add(topBar);
-
-        _listBox = new ListBox { Tag = "Add Word, Excel, PowerPoint, Markdown, HTML, CSV, or Text files to convert offline" };
-        void RemoveSelectedFile()
+        /// <summary>Copies one face of the collection (0 regular, 1 bold) into a plain TrueType font.</summary>
+        public byte[]? GetFont(string faceName)
         {
-            int idx = _listBox.SelectedIndex;
-            if (idx >= 0 && idx < _files.Count) { _files.RemoveAt(idx); RefreshList(); }
-        }
-        removeBtn.Click += (_, _) => RemoveSelectedFile();
-        _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete) { e.Handled = true; RemoveSelectedFile(); } };
-        Grid.SetRow(_listBox, 1);
-        filesGrid.Children.Add(_listBox);
-
-        Border filesCard = DialogChrome.SectionCard(
-            "1. Source Files",
-            "100% offline conversion — no Word, Excel, or cloud required",
-            filesGrid);
-        Grid.SetRow(filesCard, 0);
-        body.Children.Add(filesCard);
-
-        var opts = new StackPanel();
-        var orientRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-        var lbl = new TextBlock { Text = "Page Orientation:", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Margin = new Thickness(0, 0, 10, 0) };
-        DockPanel.SetDock(lbl, Dock.Left);
-        _orientCombo = new ComboBox { FontSize = 12 };
-        _orientCombo.Items.Add("Auto (Portrait for Word/Text, Landscape for wide Excel tables)");
-        _orientCombo.Items.Add("Portrait ISO A4");
-        _orientCombo.Items.Add("Landscape ISO A4");
-        _orientCombo.SelectedIndex = 0;
-        orientRow.Children.Add(lbl);
-        orientRow.Children.Add(_orientCombo);
-        opts.Children.Add(orientRow);
-
-        _chkOpenAfter = new CheckBox { Content = "Open converted PDF(s) in KoraKagaz immediately", IsChecked = true, FontSize = 12 };
-        opts.Children.Add(_chkOpenAfter);
-
-        Border optsCard = DialogChrome.SectionCard("2. Page Setup", null, opts, margin: new Thickness(0, 0, 0, 2));
-        Grid.SetRow(optsCard, 1);
-        body.Children.Add(optsCard);
-
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
-        _convertBtn = new Button { Content = "Convert to PDF...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
-        _convertBtn.Click += async (_, _) => await RunConvertAsync();
-
-        _statusText = new TextBlock
-        {
-            Text = "Add .docx, .xlsx, .pptx, .md, .html, .csv, or .txt files to convert offline.",
-            FontSize = 11.5,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 0, 12, 0)
-        };
-        _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-
-        Border actionBar = DialogChrome.CreateActionBar([_statusText], [cancelBtn, _convertBtn]);
-        Grid.SetRow(actionBar, 2);
-        body.Children.Add(actionBar);
-        Closed += (_, _) => { _isClosed = true; _dlgCts.Cancel(); _dlgCts.Dispose(); };
-    }
-
-    private void AddFiles()
-    {
-        var ofd = new OpenFileDialog
-        {
-            Multiselect = true,
-            Filter = "Office, Slides, Markdown & Web Files|*.docx;*.xlsx;*.pptx;*.md;*.html;*.htm;*.csv;*.txt|PowerPoint (*.pptx)|*.pptx|Word (*.docx)|*.docx|Excel (*.xlsx)|*.xlsx|Web / Markdown / Text|*.html;*.htm;*.md;*.csv;*.txt"
-        };
-        DialogPathMemory.ApplyOpenDirectory(ofd);
-        if (ofd.ShowDialog(this) != true) return;
-        if (ofd.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(ofd.FileNames[0]);
-        foreach (string f in ofd.FileNames)
-            if (!_files.Contains(f, StringComparer.OrdinalIgnoreCase)) _files.Add(f);
-        RefreshList();
-    }
-
-    private void RefreshList()
-    {
-        _listBox.Items.Clear();
-        foreach (string f in _files)
-            _listBox.Items.Add($"{Path.GetFileName(f)}   ({Path.GetExtension(f).ToUpperInvariant()})");
-        _convertBtn.IsEnabled = _files.Count > 0;
-        _statusText.Text = _files.Count == 0 ? "Add files to convert offline." : $"{_files.Count} file(s) ready for offline PDF conversion.";
-    }
-
-    private async Task RunConvertAsync()
-    {
-        if (_isConverting || _files.Count == 0) return;
-        string? outDir = null;
-        if (_files.Count == 1)
-        {
-            var sfd = new SaveFileDialog
+            byte[] ttc = File.ReadAllBytes(Collection);
+            int At(int offset) => (int)BinaryPrimitives.ReadUInt32BigEndian(ttc.AsSpan(offset));
+            int directory = At(12 + 4 * (faceName.EndsWith('1') ? 1 : 0));
+            int tables = BinaryPrimitives.ReadUInt16BigEndian(ttc.AsSpan(directory + 4));
+            byte[] header = ttc.AsSpan(directory, 12 + 16 * tables).ToArray();
+            using var body = new MemoryStream();
+            for (int t = 0; t < tables; t++)
             {
-                FileName = Path.GetFileNameWithoutExtension(_files[0]) + ".pdf",
-                Filter = "PDF Document (*.pdf)|*.pdf"
-            };
-            DialogPathMemory.ApplySaveDirectory(sfd, _files[0]);
-            if (sfd.ShowDialog(this) != true) return;
-            DialogPathMemory.RememberSavePath(sfd.FileName);
-            await ConvertBatchAsync([( _files[0], sfd.FileName )]);
-            return;
-        }
-
-        var fbd = new OpenFolderDialog { Title = "Choose Output Folder for Converted PDFs" };
-        DialogPathMemory.ApplyOutputFolder(fbd);
-        if (fbd.ShowDialog(this) != true) return;
-        DialogPathMemory.RememberOutputFolder(fbd.FolderName);
-        outDir = fbd.FolderName;
-        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pairs = new List<(string Src, string Dst)>(_files.Count);
-        foreach (string f in _files)
-        {
-            string baseName = Path.GetFileNameWithoutExtension(f);
-            string cand = Path.Combine(outDir, baseName + ".pdf");
-            int n = 2;
-            while (!usedNames.Add(cand))
-                cand = Path.Combine(outDir, $"{baseName} ({n++}).pdf");
-            pairs.Add((f, cand));
-        }
-        await ConvertBatchAsync(pairs);
-    }
-
-    private async Task ConvertBatchAsync(List<(string Src, string Dst)> pairs)
-    {
-        OfficePdfOrientation orient = _orientCombo.SelectedIndex switch
-        {
-            1 => OfficePdfOrientation.PortraitA4,
-            2 => OfficePdfOrientation.LandscapeA4,
-            _ => OfficePdfOrientation.Auto
-        };
-        _isConverting = true;
-        _convertBtn.IsEnabled = false;
-        GeneratedPdfPaths.Clear();
-        int failed = 0;
-
-        try
-        {
-        CancellationToken ct = _dlgCts.Token;
-        for (int i = 0; i < pairs.Count; i++)
-        {
-            if (_isClosed || ct.IsCancellationRequested) return;
-            var (src, dst) = pairs[i];
-            _statusText.Text = $"Converting {i + 1}/{pairs.Count}: {Path.GetFileName(src)}...";
-            try
-            {
-                await Task.Run(() =>
-                {
-                    byte[] pdfBytes = OfficeToPdfService.ConvertFileToPdf(src, orient);
-                    PdfOperations.SaveAtomic(dst, pdfBytes);
-                }, ct);
-                GeneratedPdfPaths.Add(dst);
+                int record = 12 + 16 * t;
+                BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(record + 8), (uint)(header.Length + body.Length));
+                body.Write(ttc, At(directory + record + 8), At(directory + record + 12));
+                while (body.Length % 4 != 0) body.WriteByte(0);
             }
-            catch (OperationCanceledException) { return; }
-            catch (Exception ex)
-            {
-                failed++;
-                AppLogger.Error("Convert", $"Office->PDF failed on {src}", ex);
-            }
-        }
-
-        if (_isClosed) return;
-        if (GeneratedPdfPaths.Count > 0 && failed == 0)
-        {
-            DialogResult = true;
-        }
-        else
-        {
-            MessageBox.Show(this, $"Converted {GeneratedPdfPaths.Count} file(s); {failed} failed (check Audit Log for details).", "Office to PDF", MessageBoxButton.OK, MessageBoxImage.Information);
-            if (!_isClosed && GeneratedPdfPaths.Count > 0) DialogResult = true;
-        }
-        }
-        finally
-        {
-            _isConverting = false;
-            if (!_isClosed) _convertBtn.IsEnabled = _files.Count > 0;
+            return [.. header, .. body.ToArray()];
         }
     }
-
 }

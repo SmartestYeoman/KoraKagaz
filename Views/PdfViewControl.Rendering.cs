@@ -1,12 +1,9 @@
-using System.Globalization;
-using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
-using System.Windows.Threading;
 
 namespace KoraKagaz;
 
@@ -18,6 +15,7 @@ public partial class PdfViewControl
         try
         {
             var all = await Task.Run(() => engine.ReadAllAnnotations(), ct);
+            engine.CachedAnnotations = all;
             if (ct.IsCancellationRequested || _engine != engine) return;
             _annotations = all;
             _stickyNotes = all
@@ -29,8 +27,8 @@ public partial class PdfViewControl
                 RedrawAllAnnotOverlays();
             StateChanged?.Invoke();
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex) { AppLogger.Warn("Viewer", "Background annotation load skipped", ex.Message); }
     }
 
@@ -50,8 +48,8 @@ public partial class PdfViewControl
             CancellationToken ct = cts.Token;
             await Task.Run(() => engine.GetTextLayout(pageIdx), ct);
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex) { AppLogger.Warn("Viewer", "Background text prewarm skipped", ex.Message); }
         finally
         {
@@ -67,13 +65,20 @@ public partial class PdfViewControl
             var (bookmarks, formFields, xfaForm) = await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
+                engine.LoadReadingAids();
+                ct.ThrowIfCancellationRequested();
                 List<BookmarkItem> bm = engine.GetBookmarks();
                 ct.ThrowIfCancellationRequested();
                 List<PdfFormFieldInfo> ff = engine.HasInteractiveForm ? engine.ReadFormFields() : [];
                 ct.ThrowIfCancellationRequested();
-                XfaFormInfo? xfa = engine.HasXfaForm ? PdfXfaService.ParseXfa(engine.RawBytes, engine.OpenedPassword) : null;
+                XfaFormInfo? xfa = engine.HasXfaForm ? PdfXfaService.ParseXfaFromEngine(engine) : null;
                 return (bm, ff, xfa);
             }, ct);
+
+            engine.CachedBookmarks = bookmarks;
+            engine.CachedFormFields = formFields;
+            engine.CachedXfaForm = xfaForm;
+            engine.HasCachedMetadata = true;
 
             if (ct.IsCancellationRequested || !ReferenceEquals(_engine, engine)) return;
 
@@ -82,65 +87,99 @@ public partial class PdfViewControl
             _formFields = formFields;
             _xfaForm = xfaForm;
             UpdateFormBanner();
+            UpdateAttachmentsBar();
             UpdateXfaBanner();
             if (_formFields.Count > 0) RedrawAllAnnotOverlays();
             StateChanged?.Invoke();
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex) { AppLogger.Warn("Viewer", "Background metadata load skipped", ex.Message); }
     }
 
     private void LoadBookmarks()
     {
-        var items = _engine!.GetBookmarks();
+        PdfEngine? eng = _engine;
+        if (eng is null)
+        {
+            BookmarkTree.ItemsSource = null;
+            NoBookmarksText.Visibility = Visibility.Visible;
+            return;
+        }
+        var items = eng.GetBookmarks();
         BookmarkTree.ItemsSource = items;
         NoBookmarksText.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void UpdateSlotSizes()
+    private void UpdateSlotSizes(bool preserveHighResPlaceholder = false)
     {
         DpiScale dpi = VisualTreeHelper.GetDpi(this);
         for (int i = 0; i < _slots.Count; i++)
         {
             (double w, double h, _, _) = GetSnappedPageSize(i, dpi);
-            _slots[i].Surface.Width = w;
-            _slots[i].Surface.Height = h;
-            _slots[i].HasCoordMap = false;
-            _slots[i].SelectionBox.Visibility = Visibility.Collapsed;
+            PageSlot s = _slots[i];
+            double oldW = s.Width;
+            double oldH = s.Height;
+            s.Width = w;
+            s.Height = h;
+            s.HasCoordMap = false;
+            s.HasBackingBitmap = false;
+            s.HighResCropDip = Rect.Empty;
+            s.HighResZoom = 0;
+            if (s.IsRealized)
+            {
+                s.Surface.Width = w;
+                s.Surface.Height = h;
+                s.SelectionBox.Visibility = Visibility.Collapsed;
+                if (preserveHighResPlaceholder && s.HighResImage.Source is not null && oldW > 1.0 && oldH > 1.0)
+                {
+                    double sx = w / oldW;
+                    double sy = h / oldH;
+                    double curL = Canvas.GetLeft(s.HighResImage);
+                    double curT = Canvas.GetTop(s.HighResImage);
+                    if (!double.IsNaN(curL)) Canvas.SetLeft(s.HighResImage, curL * sx);
+                    if (!double.IsNaN(curT)) Canvas.SetTop(s.HighResImage, curT * sy);
+                    if (!double.IsNaN(s.HighResImage.Width) && s.HighResImage.Width > 0) s.HighResImage.Width *= sx;
+                    if (!double.IsNaN(s.HighResImage.Height) && s.HighResImage.Height > 0) s.HighResImage.Height *= sy;
+                    RenderOptions.SetBitmapScalingMode(s.HighResImage, BitmapScalingMode.HighQuality);
+                }
+                else
+                {
+                    s.HighResImage.Source = null;
+                }
+            }
         }
 
-        double y = PagesTopMargin;
-        if (_layoutMode == PdfPageLayoutMode.TwoPageSpread && _slots.Count >= 2)
-        {
-            for (int i = 0; i < _slots.Count; i += 2)
-            {
-                _slotTops[i] = y;
-                double rowH = _slots[i].Surface.Height + 2.0;
-                if (i + 1 < _slots.Count)
-                {
-                    _slotTops[i + 1] = y;
-                    rowH = Math.Max(rowH, _slots[i + 1].Surface.Height + 2.0);
-                }
-                y += rowH + PageGap;
-            }
-        }
-        else
-        {
-            for (int i = 0; i < _slots.Count; i++)
-            {
-                _slotTops[i] = y;
-                y += _slots[i].Surface.Height + PageGap + 2.0;
-            }
-        }
+        RebuildPageContainerLayout();
     }
 
     private void ClearRenderedPages(bool blankBitmaps = false)
     {
         if (blankBitmaps)
         {
-            foreach (int idx in _renderedPages)
-                _slots[idx].Image.Source = null;
+            foreach (int idx in _realizedPages)
+            {
+                if (idx >= 0 && idx < _slots.Count && _slots[idx].IsRealized)
+                {
+                    _slots[idx].Image.Source = null;
+                    _slots[idx].HighResImage.Source = null;
+                    _slots[idx].HasBackingBitmap = false;
+                    _slots[idx].HighResCropDip = Rect.Empty;
+                    _slots[idx].HighResZoom = 0;
+                }
+            }
+        }
+        else
+        {
+            foreach (int idx in _realizedPages)
+            {
+                if (idx >= 0 && idx < _slots.Count)
+                {
+                    _slots[idx].HasBackingBitmap = false;
+                    _slots[idx].HighResCropDip = Rect.Empty;
+                    _slots[idx].HighResZoom = 0;
+                }
+            }
         }
         _renderedPages.Clear();
         _lruPages.Clear();
@@ -170,7 +209,7 @@ public partial class PdfViewControl
 
         // In Two-Page Spread, both pages in a row share the same Y; report the left page of the pair (1, 3, 5...).
         if (_layoutMode == PdfPageLayoutMode.TwoPageSpread)
-            bestIdx = (bestIdx / 2) * 2;
+            bestIdx = PairStart(bestIdx);
 
         SetActivePage(bestIdx + 1, scrollSidebar: true);
     }
@@ -178,7 +217,7 @@ public partial class PdfViewControl
     private double PageOverlap(int idx, double viewTop, double viewBottom)
     {
         double top = _slotTops[idx];
-        double bottom = top + _slots[idx].Surface.Height;
+        double bottom = top + _slots[idx].Height;
         return Math.Min(bottom, viewBottom) - Math.Max(top, viewTop);
     }
 
@@ -201,7 +240,7 @@ public partial class PdfViewControl
 
         if (_highlightedThumbIndex != pageIdx)
         {
-            if (_highlightedThumbIndex >= 0 && _highlightedThumbIndex < _thumbs.Count)
+            if (_highlightedThumbIndex >= 0 && _highlightedThumbIndex < _thumbs.Count && _thumbs[_highlightedThumbIndex].IsRealized)
             {
                 ThumbSlot prev = _thumbs[_highlightedThumbIndex];
                 prev.Outer.BorderBrush = Brushes.Transparent;
@@ -210,20 +249,20 @@ public partial class PdfViewControl
                 prev.Label.Opacity = 0.78;
             }
 
-            _cachedAccentBrush ??= TryFindResource("AccentFillColorDefaultBrush") as Brush
-                ?? TryFindResource("SystemAccentColorPrimaryBrush") as Brush
-                ?? Brushes.DodgerBlue;
-            _cachedThumbActiveBg ??= TryFindResource("SubtleFillColorSecondaryBrush") as Brush
-                ?? new SolidColorBrush(Color.FromArgb(40, 56, 152, 255));
-            Brush accent = _cachedAccentBrush;
-            Brush activeBg = _cachedThumbActiveBg;
-
-            ThumbSlot cur = _thumbs[pageIdx];
-            cur.Outer.BorderBrush = accent;
-            cur.Outer.Background = activeBg;
-            cur.Label.FontWeight = FontWeights.Bold;
-            cur.Label.Opacity = 1.0;
             _highlightedThumbIndex = pageIdx;
+            if (_thumbs[pageIdx].IsRealized)
+            {
+                _cachedAccentBrush ??= TryFindResource("AccentFillColorDefaultBrush") as Brush
+                    ?? TryFindResource("SystemAccentColorPrimaryBrush") as Brush
+                    ?? Brushes.DodgerBlue;
+                _cachedThumbActiveBg ??= TryFindResource("SubtleFillColorSecondaryBrush") as Brush
+                    ?? new SolidColorBrush(Color.FromArgb(40, 56, 152, 255));
+                ThumbSlot cur = _thumbs[pageIdx];
+                cur.Outer.BorderBrush = _cachedAccentBrush;
+                cur.Outer.Background = _cachedThumbActiveBg;
+                cur.Label.FontWeight = FontWeights.Bold;
+                cur.Label.Opacity = 1.0;
+            }
         }
 
         if (scrollSidebar && _sidebarVisible)
@@ -237,11 +276,6 @@ public partial class PdfViewControl
         ThumbSlot slot = _thumbs[pageIdx];
         double top = _thumbTops[pageIdx];
         double height = slot.EstimatedHeight;
-        if (slot.Outer.ActualHeight > 0 && slot.Outer.IsDescendantOf(ThumbPanel))
-        {
-            top = slot.Outer.TransformToAncestor(ThumbPanel).Transform(new Point(0, 0)).Y;
-            height = slot.Outer.ActualHeight;
-        }
 
         double viewTop = ThumbScroller.VerticalOffset;
         double viewH = ThumbScroller.ViewportHeight;
@@ -251,6 +285,7 @@ public partial class PdfViewControl
         {
             double target = Math.Max(0, top - (viewH - height) / 2.0);
             ThumbScroller.ScrollToVerticalOffset(target);
+            RealizeVisibleThumbs();
             ScheduleThumbRender();
         }
     }
@@ -270,26 +305,52 @@ public partial class PdfViewControl
     private bool IsFastScrolling()
         => _scrollVelocityDipPerSec > 2600.0 && (Environment.TickCount64 - _lastScrollEventMs) < 110;
 
-    private List<int> GetVisiblePageIndices(double padPx)
+    // A page that takes long to draw is given up as soon as the reader has left it, so that the page they went to comes at once
+    private void StopDrawingLeftPage()
+    {
+        if (!_isDrawingPage || _drawingPageIndex < 0 || _drawingPageIndex >= _slots.Count) return;
+        double top = PageScroller.VerticalOffset, bottom = top + Math.Max(400, PageScroller.ViewportHeight), at = _slotTops[_drawingPageIndex];
+        double above = _scrollsDown ? 500 : ReadAheadDip + 200, below = _scrollsDown ? ReadAheadDip + 200 : 500;
+        if (at + _slots[_drawingPageIndex].Height >= top - above && at <= bottom + below) return;
+        _renderAgainRequested = true;
+        CancelZoomRenderCts();
+    }
+
+    // How far ahead pages are drawn: more in the direction of reading, and more the quicker it goes
+    private double ReadAheadDip => Math.Clamp(_scrollVelocityDipPerSec * 0.3, 1000.0, 4000.0);
+
+    // The small picture from the page list stands in until the page is drawn, so that no page is ever plain white
+    private void ShowPreviewUntilDrawn(PageSlot slot)
+    {
+        if (slot.Image.Source is not null || _nightPages || _rotationSteps != 0 || slot.PageIndex >= _thumbs.Count) return;
+        ThumbSlot small = _thumbs[slot.PageIndex];
+        if (!small.IsRealized || small.Image.Source is not BitmapSource picture) return;
+        RenderOptions.SetBitmapScalingMode(slot.Image, BitmapScalingMode.HighQuality);
+        slot.Image.Source = slot.Preview = picture;
+    }
+
+    private List<int> GetVisiblePageIndices(double padPx) => GetVisiblePageIndices(padPx, padPx);
+
+    private List<int> GetVisiblePageIndices(double padAbove, double padBelow)
     {
         var visible = new List<int>();
         if (_slots.Count == 0) return visible;
 
-        double viewTop = PageScroller.VerticalOffset - padPx;
-        double viewBottom = PageScroller.VerticalOffset + Math.Max(400, PageScroller.ViewportHeight) + padPx;
+        double viewTop = PageScroller.VerticalOffset - padAbove;
+        double viewBottom = PageScroller.VerticalOffset + Math.Max(400, PageScroller.ViewportHeight) + padBelow;
 
         int lo = 0, hi = _slots.Count - 1;
         while (lo < hi)
         {
             int mid = (lo + hi) >> 1;
-            if (_slotTops[mid] + _slots[mid].Surface.Height < viewTop) lo = mid + 1;
+            if (_slotTops[mid] + _slots[mid].Height < viewTop) lo = mid + 1;
             else hi = mid;
         }
 
         for (int i = lo; i < _slots.Count; i++)
         {
             if (_slotTops[i] > viewBottom) break;
-            if (_slotTops[i] + _slots[i].Surface.Height >= viewTop)
+            if (_slotTops[i] + _slots[i].Height >= viewTop)
                 visible.Add(i);
         }
 
@@ -299,8 +360,87 @@ public partial class PdfViewControl
         return visible;
     }
 
+    private Rect ComputeVisiblePageCropDip(PageSlot slot, double overscanDip)
+    {
+        double vpW = Math.Max(200.0, PageScroller.ViewportWidth);
+        double vpH = Math.Max(200.0, PageScroller.ViewportHeight);
+        double panelOriginX = PagesPanel.Margin.Left;
+        if (PageScroller.ViewportWidth > PagesPanel.Width + PagesPanel.Margin.Left + PagesPanel.Margin.Right)
+            panelOriginX = (PageScroller.ViewportWidth - PagesPanel.Width) * 0.5;
+        double panelOriginY = PagesPanel.Margin.Top;
+
+        double pageScreenLeft = panelOriginX + slot.Left + 1.0 - PageScroller.HorizontalOffset;
+        double pageScreenTop = panelOriginY + slot.Top + 1.0 - PageScroller.VerticalOffset;
+
+        double visL = Math.Clamp(-pageScreenLeft - overscanDip, 0.0, slot.Width);
+        double visT = Math.Clamp(-pageScreenTop - overscanDip, 0.0, slot.Height);
+        double visR = Math.Clamp(vpW - pageScreenLeft + overscanDip, 0.0, slot.Width);
+        double visB = Math.Clamp(vpH - pageScreenTop + overscanDip, 0.0, slot.Height);
+        if (visR - visL < 4.0 || visB - visT < 4.0) return Rect.Empty;
+        return new Rect(visL, visT, visR - visL, visB - visT);
+    }
+
+    // Settled 1:1 physical-pixel bitmaps copy straight to LCD subpixels without Fant softening at ANY DPI (100/125/150/175/200%).
+    internal static BitmapScalingMode ChooseCrispScalingMode(BitmapSource bmp, int fullPxW, int fullPxH)
+        => (bmp.PixelWidth == fullPxW && bmp.PixelHeight == fullPxH)
+            ? BitmapScalingMode.NearestNeighbor
+            : BitmapScalingMode.HighQuality;
+
+    private bool TryHydrateSlotFromGlobalCache(PageSlot slot, PdfEngine? engine, DpiScale dpi)
+    {
+        if (engine is null || !slot.IsRealized) return false;
+        int fullPxW = Math.Max(32, (int)Math.Round(slot.Width * dpi.DpiScaleX));
+        int fullPxH = Math.Max(32, (int)Math.Round(slot.Height * dpi.DpiScaleY));
+        bool enhance = HighClaritySupersampling;
+
+        if (!TryGetGlobalPageCache(engine.InstanceId, slot.PageIndex, fullPxW, fullPxH, _rotationSteps, _nightPages, enhance, out var cached, out bool exact))
+            return false;
+
+        if (exact)
+        {
+            slot.CoordMap = cached.CoordMap;
+            slot.MapW = cached.MapW;
+            slot.MapH = cached.MapH;
+            slot.MapRot = cached.MapRot;
+            slot.HasCoordMap = cached.CoordMap.IsValid;
+            slot.HighResImage.Source = null;
+            slot.HighResCropDip = Rect.Empty;
+            slot.HighResZoom = 0;
+            slot.HasBackingBitmap = true;
+            RenderOptions.SetBitmapScalingMode(slot.Image, ChooseCrispScalingMode(cached.Bitmap, fullPxW, fullPxH));
+            slot.Image.Source = cached.Bitmap;
+            _renderedPages.Add(slot.PageIndex);
+            TouchLru(_lruPages, slot.PageIndex);
+            return true;
+        }
+
+        // Zero-flash placeholder from another zoom level until exact DPI finishes
+        if (slot.Image.Source is null)
+        {
+            RenderOptions.SetBitmapScalingMode(slot.Image, BitmapScalingMode.HighQuality);
+            slot.Image.Source = cached.Bitmap;
+        }
+        return false;
+    }
+
+    private async Task<T> DrawPageAsync<T>(int pageIndex, Func<Task<T>> draw)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        _drawingPageIndex = pageIndex;
+        _isDrawingPage = true;
+        _thumbDrawCts?.Cancel(); // the page on screen goes before the small picture of another one
+        try { return await draw(); }
+        finally
+        {
+            _isDrawingPage = false;
+            _lastDrawMs = sw.ElapsedMilliseconds;
+            DrawLateOverlays();
+        }
+    }
+
     private async Task PumpVisiblePagesAsync()
     {
+        if (_isInteractiveZooming) return;
         if (_isRenderingPages)
         {
             _renderAgainRequested = true;
@@ -312,80 +452,225 @@ public partial class PdfViewControl
             do
             {
                 _renderAgainRequested = false;
-                if (_engine is null || _slots.Count == 0 || _docCts is null) break;
+                if (_engine is null || _slots.Count == 0 || _docCts is null || _isInteractiveZooming) break;
 
-                CancellationToken ct = _docCts.Token;
+                RealizeVisiblePages();
+                CancellationToken ct = ResetZoomRenderToken();
                 PdfEngine engine = _engine;
                 int rot = _rotationSteps;
                 double zoomSnapshot = _zoom;
                 DpiScale dpi = VisualTreeHelper.GetDpi(this);
                 bool fast = IsFastScrolling();
-                double pad = fast ? 80.0 : 600.0;
-                List<int> visible = GetVisiblePageIndices(pad);
+                List<int> onScreen = GetVisiblePageIndices(0.0);
+                var onScreenSet = new HashSet<int>(onScreen);
+                double ahead = ReadAheadDip, behind = fast ? 0.0 : 450.0;
+                List<int> visible = GetVisiblePageIndices(_scrollsDown ? behind : ahead, _scrollsDown ? ahead : behind);
+                // Always finish strictly on-screen pages before touching off-screen prefetch neighbors.
+                if (visible.Count > onScreen.Count)
+                {
+                    var ordered = new List<int>(visible.Count);
+                    ordered.AddRange(onScreen);
+                    foreach (int idx0 in visible)
+                    {
+                        if (!onScreenSet.Contains(idx0)) ordered.Add(idx0);
+                    }
+                    visible = ordered;
+                }
+                int maxCapPx = HardwareProfile.Current.MaxBitmapSidePx;
 
                 foreach (int idx in visible)
                 {
                     if (ct.IsCancellationRequested || _engine != engine || Math.Abs(_zoom - zoomSnapshot) > 0.001 || _rotationSteps != rot)
                         break;
 
-                    if (_renderedPages.Contains(idx))
-                    {
-                        TouchLru(_lruPages, idx);
+                    PageSlot slot = _slots[idx];
+
+                    double liveTop = PageScroller.VerticalOffset;
+                    double liveBottom = liveTop + Math.Max(400, PageScroller.ViewportHeight);
+                    bool inLiveViewport = _slotTops[idx] + slot.Height >= liveTop && _slotTops[idx] <= liveBottom;
+                    // During active pinch or scroll, finish only strictly on-screen pages and abort off-screen prefetch immediately.
+                    // Pages that are drawn in no time may be drawn ahead even then: they are the next ones on screen.
+                    bool comesNext = _scrollsDown ? _slotTops[idx] > liveBottom : _slotTops[idx] + slot.Height < liveTop;
+                    if (_isInteractiveZooming && !inLiveViewport)
+                        break;
+                    if (_renderAgainRequested && !inLiveViewport && !(comesNext && _lastDrawMs < 40))
+                        break;
+                    double padBehind = IsFastScrolling() ? 20.0 : 500.0, padAhead = ReadAheadDip + 200.0;
+                    if (_slotTops[idx] + slot.Height < liveTop - (_scrollsDown ? padBehind : padAhead) || _slotTops[idx] > liveBottom + (_scrollsDown ? padAhead : padBehind))
                         continue;
-                    }
 
-                    double recheckPad = IsFastScrolling() ? 120.0 : 700.0;
-                    double curTop = PageScroller.VerticalOffset - recheckPad;
-                    double curBottom = PageScroller.VerticalOffset + Math.Max(400, PageScroller.ViewportHeight) + recheckPad;
-                    if (_slotTops[idx] + _slots[idx].Surface.Height < curTop || _slotTops[idx] > curBottom)
-                        continue;
+                    EnsurePageRealized(idx);
 
-                    // Exact 1:1 physical device-pixel rendering with PDFium FPDF_LCD_TEXT (ClearType RGB subpixel text)
-                    // + FPDF_RENDER_FORCEHALFTONE (bicubic image scaling) + NearestNeighbor 1:1 blit (zero WPF resampling blur).
-                    double dipW = _slots[idx].Surface.Width;
-                    double dipH = _slots[idx].Surface.Height;
-                    int pxW = Math.Max(32, (int)Math.Round(dipW * dpi.DpiScaleX));
-                    int pxH = Math.Max(32, (int)Math.Round(dipH * dpi.DpiScaleY));
-                    bool isNative1To1 = true;
+                    double dipW = slot.Width;
+                    double dipH = slot.Height;
+                    int fullPxW = Math.Max(32, (int)Math.Round(dipW * dpi.DpiScaleX));
+                    int fullPxH = Math.Max(32, (int)Math.Round(dipH * dpi.DpiScaleY));
+                    // Switch to bounded viewport-clipped 1:1 tiles above ~2400px so 200%-800% zoom stays ~15ms and low-RAM.
+                    int highZoomTriggerPx = Math.Min(maxCapPx, 2400);
+                    bool needsHighZoomCrop = Math.Max(fullPxW, fullPxH) > highZoomTriggerPx;
 
-                    // Hardware-adaptive bitmap cap bounds RAM smoothly across low/mid/high devices.
-                    int maxCapPx = HardwareProfile.Current.MaxBitmapSidePx;
-                    int maxSide = Math.Max(pxW, pxH);
-                    if (maxSide > maxCapPx)
+                    if (!needsHighZoomCrop)
                     {
-                        double shrink = (double)maxCapPx / maxSide;
-                        pxW = Math.Max(32, (int)Math.Round(pxW * shrink));
-                        pxH = Math.Max(32, (int)Math.Round(pxH * shrink));
-                        isNative1To1 = false;
-                    }
-                    double renderDpi = 96.0 * (pxW / Math.Max(1.0, dipW));
-
-                    try
-                    {
-                        bool night = _nightPages;
-                        (BitmapSource bmp, PageCoordMap coordMap) = await Task.Run(() =>
+                        if (_renderedPages.Contains(idx))
                         {
-                            BitmapSource b = engine.RenderPage(idx, pxW, pxH, rot, renderDpi, forPrint: false, lcdText: isNative1To1 && !night, nightMode: night);
-                            PageCoordMap cm = engine.GetPageCoordMap(idx, dipW, dipH, rot);
-                            return (b, cm);
-                        }, ct);
-                        if (ct.IsCancellationRequested || _engine != engine || Math.Abs(_zoom - zoomSnapshot) > 0.001 || _rotationSteps != rot)
-                            break;
+                            TouchLru(_lruPages, idx);
+                            continue;
+                        }
 
-                        _slots[idx].CoordMap = coordMap;
-                        _slots[idx].MapW = dipW;
-                        _slots[idx].MapH = dipH;
-                        _slots[idx].MapRot = rot;
-                        _slots[idx].HasCoordMap = coordMap.IsValid;
-                        RenderOptions.SetBitmapScalingMode(_slots[idx].Image, isNative1To1 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
-                        _slots[idx].Image.Source = bmp;
-                        _renderedPages.Add(idx);
-                        TouchLru(_lruPages, idx);
-                        EvictPagesIfNeeded(visible);
-                        RedrawSearchOverlayForPage(idx);
+                        if (TryHydrateSlotFromGlobalCache(slot, engine, dpi))
+                        {
+                            EvictPagesIfNeeded(visible);
+                            if (_matches.Count > 0) RedrawSearchOverlayForPage(idx);
+                            continue;
+                        }
+
+                        bool enhance = HighClaritySupersampling;
+                        double renderDpi = 96.0 * dpi.DpiScaleX;
+                        bool night = _nightPages;
+                        var renderKey = new GlobalPageCacheKey(engine.InstanceId, idx, fullPxW, fullPxH, rot, night, enhance);
+                        if (_inFlightRenderKey == renderKey)
+                            continue;
+                        _inFlightRenderKey = renderKey;
+                        try
+                        {
+                            var renderSw = System.Diagnostics.Stopwatch.StartNew();
+                            (BitmapSource bmp, PageCoordMap coordMap) = await DrawPageAsync(idx, () => Task.Run(() =>
+                                engine.RenderPageWithCoordMap(idx, fullPxW, fullPxH, dipW, dipH, rot, renderDpi, forPrint: false, lcdText: !night, nightMode: night, enhanceContrast: enhance, ct: ct), ct));
+                            renderSw.Stop();
+                            StoreGlobalPageCache(engine.InstanceId, idx, fullPxW, fullPxH, rot, night, enhance, bmp, coordMap, dipW, dipH);
+                            if (ct.IsCancellationRequested || _engine != engine || Math.Abs(_zoom - zoomSnapshot) > 0.001 || _rotationSteps != rot)
+                                break;
+                            if (!slot.IsRealized) continue;
+                            if (renderSw.ElapsedMilliseconds >= 120)
+                                AppLogger.Warn("Perf.Render", $"Slow page render: p.{idx + 1} ({fullPxW}x{fullPxH}px @ {Math.Round(zoomSnapshot * 100)}%) took {renderSw.ElapsedMilliseconds} ms");
+
+                            slot.CoordMap = coordMap;
+                            slot.MapW = dipW;
+                            slot.MapH = dipH;
+                            slot.MapRot = rot;
+                            slot.HasCoordMap = coordMap.IsValid;
+                            slot.HighResImage.Source = null;
+                            slot.HighResCropDip = Rect.Empty;
+                            slot.HighResZoom = 0;
+                            slot.HasBackingBitmap = true;
+                            RenderOptions.SetBitmapScalingMode(slot.Image, _isInteractiveZooming ? BitmapScalingMode.HighQuality : ChooseCrispScalingMode(bmp, fullPxW, fullPxH));
+                            slot.Image.Source = bmp;
+                            _renderedPages.Add(idx);
+                            TouchLru(_lruPages, idx);
+                            EvictPagesIfNeeded(visible);
+                            if (_matches.Count > 0) RedrawSearchOverlayForPage(idx);
+                        }
+                        catch (OperationCanceledException) { break; }
+                        catch (ObjectDisposedException) { break; }
+                        finally
+                        {
+                            if (_inFlightRenderKey == renderKey)
+                                _inFlightRenderKey = null;
+                        }
+                        continue;
                     }
-                    catch (OperationCanceledException) { break; }
-                    catch (ObjectDisposedException) { break; }
+
+                    // High-Zoom Mode (>~175%-800%):
+                    // Step 1 (Tile-First): Render exact 1:1 device-pixel viewport crop immediately so zoom sharpens in ~15ms
+                    // without waiting for a redundant full-page backing pass when a previous zoom bitmap already covers the page.
+                    Rect tightVisible = ComputeVisiblePageCropDip(slot, overscanDip: 0.0);
+                    bool needTile = !tightVisible.IsEmpty && !(
+                        Math.Abs(slot.HighResZoom - zoomSnapshot) < 0.001 &&
+                        !slot.HighResCropDip.IsEmpty &&
+                        slot.HighResCropDip.Contains(tightVisible));
+
+                    if (needTile)
+                    {
+                        Rect cropDip = ComputeVisiblePageCropDip(slot, overscanDip: 160.0);
+                        if (!cropDip.IsEmpty)
+                        {
+                            int cropPxX = Math.Clamp((int)Math.Floor(cropDip.X * dpi.DpiScaleX), 0, fullPxW - 1);
+                            int cropPxY = Math.Clamp((int)Math.Floor(cropDip.Y * dpi.DpiScaleY), 0, fullPxH - 1);
+                            int cropPxW = Math.Clamp((int)Math.Ceiling(cropDip.Width * dpi.DpiScaleX), 1, Math.Min(fullPxW - cropPxX, maxCapPx));
+                            int cropPxH = Math.Clamp((int)Math.Ceiling(cropDip.Height * dpi.DpiScaleY), 1, Math.Min(fullPxH - cropPxY, maxCapPx));
+                            double nativeDpi = 96.0 * dpi.DpiScaleX;
+                            bool needMap = !slot.HasCoordMap;
+
+                            try
+                            {
+                                bool night = _nightPages;
+                                bool enhance = HighClaritySupersampling;
+                                (BitmapSource hiBmp, PageCoordMap coordMap) = await DrawPageAsync(idx, () => Task.Run(() =>
+                                    engine.RenderPageClippedWithCoordMap(idx, fullPxW, fullPxH, cropPxX, cropPxY, cropPxW, cropPxH, needMap ? dipW : 0, needMap ? dipH : 0, rot, nativeDpi, forPrint: false, lcdText: !night, nightMode: night, enhanceContrast: enhance, ct: ct), ct));
+                                if (ct.IsCancellationRequested || _engine != engine || Math.Abs(_zoom - zoomSnapshot) > 0.001 || _rotationSteps != rot)
+                                    break;
+                                if (!slot.IsRealized) continue;
+
+                                if (needMap && coordMap.IsValid)
+                                {
+                                    slot.CoordMap = coordMap;
+                                    slot.MapW = dipW;
+                                    slot.MapH = dipH;
+                                    slot.MapRot = rot;
+                                    slot.HasCoordMap = true;
+                                }
+
+                                double placedX = cropPxX / dpi.DpiScaleX;
+                                double placedY = cropPxY / dpi.DpiScaleY;
+                                double placedW = cropPxW / dpi.DpiScaleX;
+                                double placedH = cropPxH / dpi.DpiScaleY;
+                                Canvas.SetLeft(slot.HighResImage, placedX);
+                                Canvas.SetTop(slot.HighResImage, placedY);
+                                slot.HighResImage.Width = placedW;
+                                slot.HighResImage.Height = placedH;
+                                RenderOptions.SetBitmapScalingMode(slot.HighResImage, _isInteractiveZooming ? BitmapScalingMode.HighQuality : BitmapScalingMode.NearestNeighbor);
+                                slot.HighResImage.Source = hiBmp;
+                                slot.HighResCropDip = new Rect(placedX, placedY, placedW, placedH);
+                                slot.HighResZoom = zoomSnapshot;
+                                _renderedPages.Add(idx);
+                                TouchLru(_lruPages, idx);
+                                EvictPagesIfNeeded(visible);
+                                if (_matches.Count > 0) RedrawSearchOverlayForPage(idx);
+                            }
+                            catch (OperationCanceledException) { break; }
+                            catch (ObjectDisposedException) { break; }
+                        }
+                    }
+
+                    // Step 2: Only render a capped backing bitmap if the slot has NO base image yet (e.g., cold scroll into a page at 300%)
+                    if (!slot.HasBackingBitmap && (slot.Image.Source is null || ReferenceEquals(slot.Image.Source, slot.Preview)))
+                    {
+                        int backingCapPx = Math.Min(maxCapPx, 1400);
+                        double shrink = (double)backingCapPx / Math.Max(fullPxW, fullPxH);
+                        int basePxW = Math.Max(32, (int)Math.Round(fullPxW * shrink));
+                        int basePxH = Math.Max(32, (int)Math.Round(fullPxH * shrink));
+                        double baseDpi = 96.0 * (basePxW / Math.Max(1.0, dipW));
+                        try
+                        {
+                            bool night = _nightPages;
+                            bool enhance = HighClaritySupersampling;
+                            (BitmapSource baseBmp, PageCoordMap coordMap) = await DrawPageAsync(idx, () => Task.Run(() =>
+                                engine.RenderPageWithCoordMap(idx, basePxW, basePxH, dipW, dipH, rot, baseDpi, forPrint: false, lcdText: false, nightMode: night, enhanceContrast: enhance, ct: ct), ct));
+                            if (ct.IsCancellationRequested || _engine != engine || Math.Abs(_zoom - zoomSnapshot) > 0.001 || _rotationSteps != rot)
+                                break;
+                            if (!slot.IsRealized) continue;
+
+                            slot.CoordMap = coordMap;
+                            slot.MapW = dipW;
+                            slot.MapH = dipH;
+                            slot.MapRot = rot;
+                            slot.HasCoordMap = coordMap.IsValid;
+                            RenderOptions.SetBitmapScalingMode(slot.Image, BitmapScalingMode.HighQuality);
+                            slot.Image.Source = baseBmp;
+                            slot.HasBackingBitmap = true;
+                            _renderedPages.Add(idx);
+                            TouchLru(_lruPages, idx);
+                            EvictPagesIfNeeded(visible);
+                            if (_matches.Count > 0) RedrawSearchOverlayForPage(idx);
+                        }
+                        catch (OperationCanceledException) { break; }
+                        catch (ObjectDisposedException) { break; }
+                    }
+                    else
+                    {
+                        slot.HasBackingBitmap = true;
+                        TouchLru(_lruPages, idx);
+                    }
                 }
             }
             while (_renderAgainRequested && _engine is not null);
@@ -411,6 +696,7 @@ public partial class PdfViewControl
                 _thumbAgainRequested = false;
                 if (_engine is null || !_sidebarVisible || _thumbs.Count == 0 || _docCts is null) break;
 
+                RealizeVisibleThumbs();
                 CancellationToken ct = _docCts.Token;
                 PdfEngine engine = _engine;
                 double viewTop = ThumbScroller.VerticalOffset - 260;
@@ -419,7 +705,14 @@ public partial class PdfViewControl
                 if (IsFastScrolling()) break;
 
                 var visibleThumbs = new List<int>();
-                for (int i = 0; i < _thumbs.Count; i++)
+                int lo = 0, hi = _thumbs.Count - 1;
+                while (lo < hi)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (_thumbTops[mid] + _thumbs[mid].EstimatedHeight < viewTop) lo = mid + 1;
+                    else hi = mid;
+                }
+                for (int i = lo; i < _thumbs.Count; i++)
                 {
                     double top = _thumbTops[i];
                     if (top > viewBottom) break;
@@ -438,6 +731,7 @@ public partial class PdfViewControl
                         continue;
                     }
 
+                    EnsureThumbRealized(idx);
                     ThumbSlot t = _thumbs[idx];
                     try
                     {
@@ -445,14 +739,21 @@ public partial class PdfViewControl
                         int tw = Math.Clamp((int)Math.Round(t.Width * tDpi.DpiScaleX * 2.0), 200, 560);
                         int th = Math.Clamp((int)Math.Round(t.Height * tDpi.DpiScaleY * 2.0), 120, 760);
                         double tdpi = Math.Clamp(96.0 * tDpi.DpiScaleX * 2.0, 192.0, 320.0);
-                        BitmapSource bmp = await Task.Run(() => engine.RenderPage(t.PageIndex, tw, th, 0, tdpi, forPrint: false, lcdText: false), ct);
-                        if (ct.IsCancellationRequested || _engine != engine) break;
+                        _thumbDrawCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        CancellationToken own = _thumbDrawCts.Token;
+                        BitmapSource bmp = await Task.Run(() => engine.RenderPage(t.PageIndex, tw, th, 0, tdpi, forPrint: false, lcdText: false, ct: own), own);
+                        if (ct.IsCancellationRequested || _engine != engine || !t.IsRealized) break;
                         t.Image.Source = bmp;
+                        if (_slots[idx].IsRealized) ShowPreviewUntilDrawn(_slots[idx]);
                         _renderedThumbs.Add(idx);
                         TouchLru(_lruThumbs, idx);
                         EvictThumbsIfNeeded(visibleThumbs);
                     }
-                    catch (OperationCanceledException) { break; }
+                    catch (OperationCanceledException)
+                    {
+                        if (!ct.IsCancellationRequested) ScheduleThumbRender(); // it only stepped aside
+                        break;
+                    }
                     catch (ObjectDisposedException) { break; }
                 }
             }
@@ -470,19 +771,34 @@ public partial class PdfViewControl
         lru.AddFirst(idx);
     }
 
+    private long DrawnBytes(int page)
+    {
+        if (page < 0 || page >= _slots.Count) return 0;
+        static long Of(ImageSource? s) => s is BitmapSource b ? 4L * b.PixelWidth * b.PixelHeight : 0;
+        return Of(_slots[page].Image.Source) + Of(_slots[page].HighResImage.Source);
+    }
+
     private void EvictPagesIfNeeded(List<int> keepVisible)
     {
         LinkedListNode<int>? node = _lruPages.Last;
-        while (_lruPages.Count > MaxCachedPages && node is not null)
+        long bytes = _lruPages.Sum(DrawnBytes);
+        while ((_lruPages.Count > MaxCachedPages || bytes > MaxCachedPageBytes) && node is not null)
         {
             LinkedListNode<int>? prev = node.Previous;
             int idx = node.Value;
             if (!keepVisible.Contains(idx))
             {
+                bytes -= DrawnBytes(idx);
                 _lruPages.Remove(node);
                 _renderedPages.Remove(idx);
-                if (idx >= 0 && idx < _slots.Count)
+                if (idx >= 0 && idx < _slots.Count && _slots[idx].IsRealized)
+                {
                     _slots[idx].Image.Source = null;
+                    _slots[idx].HighResImage.Source = null;
+                    _slots[idx].HasBackingBitmap = false;
+                    _slots[idx].HighResCropDip = Rect.Empty;
+                    _slots[idx].HighResZoom = 0;
+                }
             }
             node = prev;
         }
@@ -505,7 +821,7 @@ public partial class PdfViewControl
             {
                 _lruThumbs.Remove(node);
                 _renderedThumbs.Remove(idx);
-                if (idx >= 0 && idx < _thumbs.Count)
+                if (idx >= 0 && idx < _thumbs.Count && _thumbs[idx].IsRealized)
                     _thumbs[idx].Image.Source = null;
             }
             node = prev;
@@ -574,7 +890,7 @@ public partial class PdfViewControl
             catch (ArgumentException rxEx)
             {
                 SearchCountText.Text = "Regex!";
-                ShowToast($"Invalid regex: {rxEx.Message}");
+                ShowToast($"This search pattern does not work: {rxEx.Message}");
                 return;
             }
         }
@@ -605,7 +921,7 @@ public partial class PdfViewControl
                             if (allHits.Count >= 2500) break;
                         }
                     }
-                    catch (ObjectDisposedException) { }
+                    catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
                     if (allHits.Count >= 2500) break;
                 }
                 return (curHits, allHits);
@@ -618,8 +934,8 @@ public partial class PdfViewControl
             UpdateSearchDisplay(jumpToActive: jumpToFirst);
             RebuildSearchResultsList();
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
     }
 
     private void RebuildSearchResultsList()
@@ -649,7 +965,7 @@ public partial class PdfViewControl
                     Margin = new Thickness(0, 0, 10, 0),
                     VerticalAlignment = VerticalAlignment.Center
                 };
-                badge.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazAccentBrush");
+                badge.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazAccentTextBrush");
                 DockPanel.SetDock(badge, Dock.Left);
                 row.Children.Add(badge);
                 row.Children.Add(new TextBlock
@@ -667,7 +983,7 @@ public partial class PdfViewControl
                 int tabCount = source.Select(x => x.TabFilePath ?? x.TabFileName ?? "").Distinct(StringComparer.OrdinalIgnoreCase).Count();
                 SearchResultsSummaryText.Text = source.Count == 0
                     ? "0 matches across open tabs"
-                    : $"{source.Count} match(es) across {tabCount} tab(s)" + (source.Count > displayCap ? $" (showing first {displayCap})" : "");
+                    : $"{source.Count} match(es) across {Words.N(tabCount, "tab")}" + (source.Count > displayCap ? $" (showing first {displayCap})" : "");
             }
             else
             {
@@ -739,18 +1055,22 @@ public partial class PdfViewControl
     private void RedrawAllSearchOverlays()
     {
         for (int i = 0; i < _slots.Count; i++)
-            RedrawSearchOverlayForPage(i);
+        {
+            if (_slots[i].IsRealized)
+                RedrawSearchOverlayForPage(i);
+        }
     }
 
     private void RedrawSearchOverlayForPage(int pageIdx)
     {
         if (_engine is null || pageIdx < 0 || pageIdx >= _slots.Count) return;
         PageSlot slot = _slots[pageIdx];
+        if (!slot.IsRealized) return;
+        if (_matches.Count > 0 && !TryMapWithoutWaiting(slot, out _)) return;
         slot.SearchLayer.Children.Clear();
         if (_matches.Count == 0) return;
 
         PageCoordMap map = GetOrBuildCoordMap(slot);
-        if (!map.IsValid) return;
 
         for (int m = 0; m < _matches.Count; m++)
         {
@@ -785,7 +1105,7 @@ public partial class PdfViewControl
         _toastTimer.Start();
     }
 
-    private void HideToast()
+    internal void HideToast()
     {
         _toastTimer.Stop();
         SelectionToast.Visibility = Visibility.Collapsed;
@@ -794,18 +1114,20 @@ public partial class PdfViewControl
     private void ResetPendingWork()
     {
         StopScrollChase();
+        ResetInteractiveZoomTransform();
         _renderTimer.Stop();
         _thumbTimer.Stop();
         _resizeRefitTimer.Stop();
         _liveSearchTimer.Stop();
         _dragAutoScrollTimer.Stop();
         _scrollSettleTimer.Stop();
-        _toastTimer.Stop();
+        HideToast();
         _dscHoverTimer.Stop();
         _scrollVelocityDipPerSec = 0;
         _docCts?.Cancel();
         _docCts?.Dispose();
         _docCts = null;
+        CancelZoomRenderCts();
         _searchCts?.Cancel();
         _searchCts?.Dispose();
         _searchCts = null;
@@ -841,7 +1163,7 @@ public partial class PdfViewControl
     {
         if (_scrollChaseActive) return;
         _scrollChaseActive = true;
-        _lastChaseTickMs = Environment.TickCount64;
+        _lastChaseTime = TimeSpan.Zero;
         CompositionTarget.Rendering += OnScrollChaseFrame;
     }
 
@@ -862,9 +1184,11 @@ public partial class PdfViewControl
             return;
         }
 
-        long now = Environment.TickCount64;
-        double dtSec = Math.Clamp((now - _lastChaseTickMs) / 1000.0, 0.004, 0.05);
-        _lastChaseTickMs = now;
+        // The time of the picture that is being made. The system clock only moves every 10 to 16 ms, which made every step a different size.
+        TimeSpan now = (e as RenderingEventArgs)?.RenderingTime ?? TimeSpan.Zero;
+        if (now == _lastChaseTime && now != TimeSpan.Zero) return; // raised twice for one picture
+        double dtSec = _lastChaseTime == TimeSpan.Zero ? 1.0 / 60.0 : Math.Clamp((now - _lastChaseTime).TotalSeconds, 0.002, 0.1);
+        _lastChaseTime = now;
 
         double maxY = PageScroller.ScrollableHeight;
         _targetScrollY = Math.Clamp(_targetScrollY, 0.0, maxY);
@@ -906,7 +1230,7 @@ public partial class PdfViewControl
 
         if (Math.Abs(e.VerticalChange) > 0.5 || Math.Abs(e.HorizontalChange) > 0.5)
         {
-            HideSelectionActionBar();
+            if (SelectionActionBar.Visibility == Visibility.Visible) HideSelectionActionBar();
             if (_selectedAnnot is PdfAnnotInfo selS)
                 PositionAnnotActionBar(selS);
         }
@@ -916,13 +1240,16 @@ public partial class PdfViewControl
             long now = Environment.TickCount64;
             long dt = Math.Max(8, now - _lastScrollEventMs);
             _lastScrollEventMs = now;
+            _scrollsDown = e.VerticalChange > 0;
             double instVel = Math.Abs(e.VerticalChange) / (dt / 1000.0);
             _scrollVelocityDipPerSec = _scrollVelocityDipPerSec * 0.4 + instVel * 0.6;
             _scrollSettleTimer.Stop();
             _scrollSettleTimer.Start();
         }
 
+        RealizeVisiblePages();
         UpdateCurrentPageFromScroll();
+        StopDrawingLeftPage();
         SchedulePageRender();
     }
 
@@ -945,12 +1272,14 @@ public partial class PdfViewControl
     private void ThumbScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         if (_engine is null) return;
+        RealizeVisibleThumbs();
         ScheduleThumbRender();
     }
 
     private void ThumbScroller_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (_engine is null || !_sidebarVisible) return;
+        RealizeVisibleThumbs();
         ScheduleThumbRender();
     }
 
@@ -964,9 +1293,13 @@ public partial class PdfViewControl
             Point mouseInViewport = e.GetPosition(PageScroller);
             double notches = Math.Clamp(e.Delta / 120.0, -3.0, 3.0);
             double factor = Math.Pow(1.12, notches);
-            SetZoom(_zoom * factor, mouseInViewport, PdfFitMode.None);
+            double curZoom = _isInteractiveZooming ? _interactiveTargetZoom : _zoom;
+            BeginOrUpdateInteractiveZoom(curZoom * factor, mouseInViewport);
             return;
         }
+
+        if (_isInteractiveZooming)
+            CommitInteractiveZoom();
 
         if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
         {
@@ -1002,7 +1335,7 @@ public partial class PdfViewControl
     private void BookmarkTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
         if (e.NewValue is BookmarkItem bm && bm.PageIndex >= 0)
-            ScrollToPage(bm.PageIndex + 1);
+            ScrollToPagePdfY(bm.PageIndex + 1, bm.TargetY, recordHistory: true);
     }
 
     private void BookmarkTree_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -1012,7 +1345,7 @@ public partial class PdfViewControl
         while (cur is not null && cur is not TreeViewItem)
             cur = VisualTreeHelper.GetParent(cur);
         if (cur is TreeViewItem tvi && tvi.IsSelected && tvi.DataContext is BookmarkItem bm && bm.PageIndex >= 0)
-            ScrollToPage(bm.PageIndex + 1);
+            ScrollToPagePdfY(bm.PageIndex + 1, bm.TargetY, recordHistory: true);
     }
 
     private void SearchInput_TextChanged(object sender, TextChangedEventArgs e)
@@ -1030,7 +1363,7 @@ public partial class PdfViewControl
         if (e.Key == Key.Enter)
         {
             e.Handled = true;
-            bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+            bool shift = (e.KeyboardDevice.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
             _ = HandleSearchAdvanceAsync(shift ? -1 : 1);
         }
         else if (e.Key == Key.Escape)

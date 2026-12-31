@@ -391,7 +391,7 @@ public static class PdfFormService
                 {
                     PdfPageSize sz = engine.PageSizes[p];
                     if (sz.WidthPt > sz.HeightPt + 2.0) landscape++; else portrait++;
-                    uniqueSizes.Add($"{Math.Round(sz.WidthPt / 72.0 * 25.4)}×{Math.Round(sz.HeightPt / 72.0 * 25.4)}mm");
+                    uniqueSizes.Add($"{Math.Round(sz.WidthPt / 72.0 * 25.4)} × {Math.Round(sz.HeightPt / 72.0 * 25.4)} mm");
 
                     lock (PdfiumNative.SyncRoot)
                     {
@@ -430,7 +430,7 @@ public static class PdfFormService
             0 => "Unknown",
             1 => uniqueSizes.First(),
             <= 3 => string.Join(", ", uniqueSizes),
-            _ => $"{uniqueSizes.First()} + {uniqueSizes.Count - 1} other size(s)"
+            _ => $"{uniqueSizes.First()} + {Words.N(uniqueSizes.Count - 1, "other size")}"
         };
 
         return new PdfDocumentInspection(
@@ -542,11 +542,15 @@ public static class PdfFormService
                 foreach (BitmapSource src in pageBitmaps)
                 {
                     exported++;
-                    string outPath = Path.Combine(outputFolder, $"{safeBase}_p{p + 1}_{exported:D3}.png");
+                    string outPath = SafeFile.FreePath(outputFolder, $"{safeBase}_p{p + 1}_{exported:D3}.png");
                     var enc = new PngBitmapEncoder();
                     enc.Frames.Add(BitmapFrame.Create(src));
-                    using var fs = File.Create(outPath);
-                    enc.Save(fs);
+                    SafeFile.WriteViaTemp(outPath, tmpImg =>
+                    {
+                        using var fs = new FileStream(tmpImg, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
+                        enc.Save(fs);
+                        fs.Flush(flushToDisk: true);
+                    });
                 }
             }
         }
@@ -628,9 +632,13 @@ public static class PdfFormService
             double r = Math.Max(sp.Rect.Left, sp.Rect.Right);
             double b = Math.Min(sp.Rect.Bottom, sp.Rect.Top);
             double t = Math.Max(sp.Rect.Bottom, sp.Rect.Top);
-            double w = Math.Max(sp.FieldType == FormDesignerFieldType.CheckBox ? 14.0 : 48.0, r - l);
-            double h = Math.Max(sp.FieldType == FormDesignerFieldType.CheckBox ? 14.0 : 18.0, t - b);
-            r = l + w; t = b + h;
+            // Sizes as the reader sees them. The page may be stored sideways.
+            int turn = ((page.Rotate / 90 % 4) + 4) % 4;
+            bool onSide = turn % 2 == 1;
+            double w = Math.Max(sp.FieldType == FormDesignerFieldType.CheckBox ? 14.0 : 48.0, onSide ? t - b : r - l);
+            double h = Math.Max(sp.FieldType == FormDesignerFieldType.CheckBox ? 14.0 : 18.0, onSide ? r - l : t - b);
+            if (turn is 1 or 2) l = r - (onSide ? h : w); else r = l + (onSide ? h : w);
+            if (turn is 2 or 3) b = t - (onSide ? w : h); else t = b + (onSide ? w : h);
 
             string safeName = string.IsNullOrWhiteSpace(sp.FieldName) ? $"Field_{seq}_{Guid.NewGuid().ToString("N")[..4]}" : sp.FieldName.Trim();
             string safeTip = string.IsNullOrWhiteSpace(sp.TooltipOrPlaceholder) ? safeName : sp.TooltipOrPlaceholder.Trim();
@@ -647,6 +655,7 @@ public static class PdfFormService
             var mk = new PdfDictionary(doc);
             mk.Elements["/BC"] = new PdfArray(doc, new PdfReal(0.24), new PdfReal(0.42), new PdfReal(0.68));
             mk.Elements["/BG"] = new PdfArray(doc, new PdfReal(0.96), new PdfReal(0.98), new PdfReal(1.0));
+            if (turn != 0) mk.Elements["/R"] = new PdfInteger(turn * 90);
             widget.Elements["/MK"] = mk;
 
             switch (sp.FieldType)
@@ -677,8 +686,8 @@ public static class PdfFormService
                     string onCmd = string.Create(CultureInfo.InvariantCulture, $"q 0.96 0.98 1 rg 0 0 {w:0.##} {h:0.##} re f 0.15 0.42 0.78 RG 1.1 w 0.6 0.6 {w - 1.2:0.##} {h - 1.2:0.##} re S 0.10 0.36 0.72 RG 1.8 w 1 J 1 j {w * 0.22:0.##} {h * 0.48:0.##} m {w * 0.42:0.##} {h * 0.24:0.##} l {w * 0.80:0.##} {h * 0.76:0.##} l S Q");
                     string offCmd = string.Create(CultureInfo.InvariantCulture, $"q 0.98 0.99 1 rg 0 0 {w:0.##} {h:0.##} re f 0.35 0.45 0.62 RG 1.0 w 0.6 0.6 {w - 1.2:0.##} {h - 1.2:0.##} re S Q");
 
-                    var apOn = CreateFormXObjectStream(doc, w, h, onCmd, helvFont.Reference);
-                    var apOff = CreateFormXObjectStream(doc, w, h, offCmd, helvFont.Reference);
+                    var apOn = CreateFormXObjectStream(doc, w, h, onCmd, helvFont.Reference, turn);
+                    var apOff = CreateFormXObjectStream(doc, w, h, offCmd, helvFont.Reference, turn);
                     var apN = new PdfDictionary(doc);
                     apN.Elements["/Yes"] = apOn.Reference!;
                     apN.Elements["/Off"] = apOff.Reference!;
@@ -742,20 +751,27 @@ public static class PdfFormService
                         string optKey = optKeys[ri];
                         bool isSel = ri == chosenIdx;
 
-                        double rx = l + ri * stepX;
+                        // Beside each other from the left, as seen; each circle on the lower edge
+                        (double rx, double ry) = turn switch
+                        {
+                            1 => (r - rSize, b + ri * stepX),
+                            2 => (r - ri * stepX - rSize, t - rSize),
+                            3 => (l, t - ri * stepX - rSize),
+                            _ => (l + ri * stepX, b),
+                        };
                         var kid = new PdfDictionary(doc);
                         kid.Elements["/Type"] = new PdfName("/Annot");
                         kid.Elements["/Subtype"] = new PdfName("/Widget");
                         kid.Elements["/Parent"] = parentRadio.Reference!;
                         kid.Elements["/P"] = page.Reference!;
                         kid.Elements["/F"] = new PdfInteger(4);
-                        kid.Elements["/Rect"] = new PdfArray(doc, new PdfReal(rx), new PdfReal(b), new PdfReal(rx + rSize), new PdfReal(b + rSize));
+                        kid.Elements["/Rect"] = new PdfArray(doc, new PdfReal(rx), new PdfReal(ry), new PdfReal(rx + rSize), new PdfReal(ry + rSize));
                         kid.Elements["/AS"] = new PdfName(isSel ? optKey : "/Off");
 
                         string onCmd = string.Create(CultureInfo.InvariantCulture, $"q 0.96 0.98 1 rg 0 0 {rSize:0.##} {rSize:0.##} re f 0.15 0.42 0.78 RG 1.1 w 1 1 {rSize - 2:0.##} {rSize - 2:0.##} re S 0.10 0.36 0.72 rg {rSize * 0.28:0.##} {rSize * 0.28:0.##} {rSize * 0.44:0.##} {rSize * 0.44:0.##} re f Q");
                         string offCmd = string.Create(CultureInfo.InvariantCulture, $"q 0.98 0.99 1 rg 0 0 {rSize:0.##} {rSize:0.##} re f 0.35 0.45 0.62 RG 1.0 w 1 1 {rSize - 2:0.##} {rSize - 2:0.##} re S Q");
-                        var apOn = CreateFormXObjectStream(doc, rSize, rSize, onCmd, helvFont.Reference);
-                        var apOff = CreateFormXObjectStream(doc, rSize, rSize, offCmd, helvFont.Reference);
+                        var apOn = CreateFormXObjectStream(doc, rSize, rSize, onCmd, helvFont.Reference, turn);
+                        var apOff = CreateFormXObjectStream(doc, rSize, rSize, offCmd, helvFont.Reference, turn);
                         var apN = new PdfDictionary(doc);
                         apN.Elements[optKey] = apOn.Reference!;
                         apN.Elements["/Off"] = apOff.Reference!;
@@ -782,7 +798,7 @@ public static class PdfFormService
                         $"q 0.965 0.985 1 rg 0 0 {w:0.##} {h:0.##} re f " +
                         $"0.20 0.45 0.78 RG 0.9 w [4 3] 0 d 0.8 0.8 {w - 1.6:0.##} {h - 1.6:0.##} re S [] 0 d " +
                         $"BT /Helv {fs:0.##} Tf 0.16 0.34 0.62 rg 10 {Math.Max(6.0, (h - fs) * 0.5):0.##} Td ({asciiLabel}) Tj ET Q");
-                    var apSig = CreateFormXObjectStream(doc, w, h, sigApCmd, helvFont.Reference);
+                    var apSig = CreateFormXObjectStream(doc, w, h, sigApCmd, helvFont.Reference, turn);
                     var ap = new PdfDictionary(doc);
                     ap.Elements["/N"] = apSig.Reference!;
                     widget.Elements["/AP"] = ap;
@@ -804,13 +820,18 @@ public static class PdfFormService
         return outMs.ToArray();
     }
 
-    private static PdfDictionary CreateFormXObjectStream(PdfDocument doc, double w, double h, string asciiContent, PdfReference? helvFontRef)
+    private static PdfDictionary CreateFormXObjectStream(PdfDocument doc, double w, double h, string asciiContent, PdfReference? helvFontRef, int turn = 0)
     {
         var xobj = new PdfDictionary(doc);
         xobj.Elements["/Type"] = new PdfName("/XObject");
         xobj.Elements["/Subtype"] = new PdfName("/Form");
         xobj.Elements["/FormType"] = new PdfInteger(1);
         xobj.Elements["/BBox"] = new PdfArray(doc, new PdfReal(0), new PdfReal(0), new PdfReal(w), new PdfReal(h));
+        if (turn != 0)
+        {
+            (int cos, int sin) = turn switch { 1 => (0, 1), 2 => (-1, 0), _ => (0, -1) };
+            xobj.Elements["/Matrix"] = new PdfArray(doc, new PdfInteger(cos), new PdfInteger(sin), new PdfInteger(-sin), new PdfInteger(cos), new PdfInteger(0), new PdfInteger(0));
+        }
         if (helvFontRef is not null)
         {
             var res = new PdfDictionary(doc);

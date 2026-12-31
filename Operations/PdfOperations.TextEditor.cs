@@ -130,6 +130,7 @@ public static partial class PdfOperations
             byte[]? ttf = TryReadWindowsFontBytes(bold, candidates);
             if (ttf is { Length: > 1024 })
             {
+                ttf = PdfFontReducer.ForText(ttf, sampleText);
                 IntPtr cidFont = PdfiumNative.FPDFText_LoadFont(doc, ttf, (uint)ttf.Length, PdfiumNative.FPDF_FONT_TRUETYPE, cid: true);
                 if (cidFont != IntPtr.Zero) return cidFont;
             }
@@ -330,6 +331,7 @@ public static partial class PdfOperations
             byte[]? ttf = TryReadWindowsFontBytes(isBold, ttfCandidates);
             if (ttf is { Length: > 1024 })
             {
+                ttf = PdfFontReducer.ForText(ttf, sampleText);
                 IntPtr cidFont = PdfiumNative.FPDFText_LoadFont(doc, ttf, (uint)ttf.Length, PdfiumNative.FPDF_FONT_TRUETYPE, cid: true);
                 if (cidFont != IntPtr.Zero) return cidFont;
             }
@@ -508,7 +510,7 @@ public static partial class PdfOperations
             while (len > 0 && buf[len - 1] == 0) len--;
             return len > 0 ? Encoding.UTF8.GetString(buf, 0, len).Trim() : string.Empty;
         }
-        catch { return string.Empty; }
+        catch { /* Font name is cosmetic: callers fall back to a default family. */ return string.Empty; }
     }
 
     private static (string Family, bool Bold, bool Italic) DetectFontFromTextObjectLocked(
@@ -535,7 +537,7 @@ public static partial class PdfOperations
                 hasItalicAngle = PdfiumNative.FPDFFont_GetItalicAngle(fnt, out italicAngle);
             }
         }
-        catch (EntryPointNotFoundException) { }
+        catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
         catch (Exception ex) { AppLogger.Warn("EditText", "Font descriptor probe fallback", ex.Message); }
 
         string probeName = !string.IsNullOrWhiteSpace(rawBase) ? rawBase : rawFam;
@@ -544,7 +546,7 @@ public static partial class PdfOperations
 
         bool fauxBold = false;
         try { fauxBold = PdfiumNative.FPDFTextObj_GetTextRenderMode(textObj) == PdfiumNative.FPDF_TEXTRENDERMODE_FILL_STROKE; }
-        catch (EntryPointNotFoundException) { }
+        catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
 
         double angleDeg = Math.Atan2(effMat.B, effMat.A) * (180.0 / Math.PI);
         bool matrixSlantItalic = Math.Abs(angleDeg) < 1.5
@@ -782,19 +784,27 @@ public static partial class PdfOperations
                         SelectionLineRects: bands.ToList());
                 }
 
-                int hitIdx = -1;
-                double bestDist = double.MaxValue;
-                for (int k = 0; k < textObjs.Count; k++)
+                int Nearest()
                 {
-                    PdfRect b = textObjs[k].Box;
-                    double dx = pdfPoint.X < b.Left ? b.Left - pdfPoint.X : pdfPoint.X > b.Right ? pdfPoint.X - b.Right : 0.0;
-                    double dy = pdfPoint.Y < b.Bottom ? b.Bottom - pdfPoint.Y : pdfPoint.Y > b.Top ? pdfPoint.Y - b.Top : 0.0;
-                    double d = Math.Sqrt(dx * dx + dy * dy);
-                    if (d <= 3.5 && d < bestDist)
+                    int at = -1;
+                    double bestDist = double.MaxValue;
+                    for (int k = 0; k < textObjs.Count; k++)
                     {
-                        bestDist = d;
-                        hitIdx = k;
+                        PdfRect b = textObjs[k].Box;
+                        double dx = pdfPoint.X < b.Left ? b.Left - pdfPoint.X : pdfPoint.X > b.Right ? pdfPoint.X - b.Right : 0.0;
+                        double dy = pdfPoint.Y < b.Bottom ? b.Bottom - pdfPoint.Y : pdfPoint.Y > b.Top ? pdfPoint.Y - b.Top : 0.0;
+                        double d = Math.Sqrt(dx * dx + dy * dy);
+                        if (d <= 3.5 && d < bestDist) { bestDist = d; at = k; }
                     }
+                    return at;
+                }
+
+                int hitIdx = Nearest();
+                if (hitIdx < 0)
+                {
+                    // On a scan the words are part of the picture; the recognised text under it says what they are
+                    textObjs = [.. CollectAllPageTextRunsLocked(page, textPage, includeInvisible: true).Where(r => r.IsInvisible && r.Text.Trim().Length > 0)];
+                    hitIdx = Nearest();
                 }
 
                 if (hitIdx < 0)
@@ -848,15 +858,15 @@ public static partial class PdfOperations
                     cluster.Min(c => c.Box.Bottom));
 
                 var detHit = SampleFontStyleAtBoundsLocked(textPage, lineBox, hitSeed);
-                bool hitInForm = cluster.Any(c => c.InForm);
+                bool hitInForm = cluster.Any(c => c.InForm), overPicture = hitSeed.IsInvisible;
                 return new EditableTextBlock(
                     PageIndex: pageIndex,
-                    ObjectIndices: hitInForm ? [] : cluster.Where(c => c.Idx >= 0).Select(c => c.Idx).Distinct().ToArray(),
+                    ObjectIndices: hitInForm || overPicture ? [] : cluster.Where(c => c.Idx >= 0).Select(c => c.Idx).Distinct().ToArray(),
                     Bounds: lineBox,
                     Text: sbCluster.ToString().Trim(),
                     FontSizePt: detHit.FontSizePt,
                     FillColor: detHit.FillColor,
-                    IsScannedFallback: hitInForm,
+                    IsScannedFallback: hitInForm || overPicture,
                     DetectedFontFamily: detHit.FontFamily,
                     DetectedBold: detHit.IsBold,
                     DetectedItalic: detHit.IsItalic,
@@ -871,6 +881,41 @@ public static partial class PdfOperations
                 if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
                 PdfiumNative.FPDF_ClosePage(page);
             }
+        }
+    }
+
+    /// <summary>
+    /// The place of the drawn letters that belong to an unseen text, or -1. <see cref="ShapedText.Placed"/> puts them right before their text.
+    /// Without them, deleting or changing Hindi text would leave the old letters on the page.
+    /// </summary>
+    private static int DrawnLettersLocked(IntPtr page, int textIndex)
+    {
+        if (textIndex < 1) return -1;
+        IntPtr text = PdfiumNative.FPDFPage_GetObject(page, textIndex), shapes = PdfiumNative.FPDFPage_GetObject(page, textIndex - 1);
+        if (text == IntPtr.Zero || shapes == IntPtr.Zero || PdfiumNative.FPDFPageObj_GetType(text) != PdfiumNative.FPDF_PAGEOBJ_TEXT
+            || PdfiumNative.FPDFPageObj_GetType(shapes) != PdfiumNative.FPDF_PAGEOBJ_PATH
+            || !PdfiumNative.FPDFPageObj_GetFillColor(text, out _, out _, out _, out uint alpha) || alpha > 10
+            || !PdfiumNative.FPDFPageObj_GetBounds(text, out float tl, out float tb, out float tr, out float tt)
+            || !PdfiumNative.FPDFPageObj_GetBounds(shapes, out float sl, out float sb, out float sr, out float st)) return -1;
+        bool together = Math.Min(tr, sr) - Math.Max(tl, sl) >= Math.Max(tr - tl, sr - sl) * 0.6 && Math.Min(tt, st) - Math.Max(tb, sb) >= Math.Min(tt - tb, st - sb) * 0.3;
+        return together ? textIndex - 1 : -1;
+    }
+
+    /// <summary>Takes texts off the page, each with the letters drawn for it.</summary>
+    private static void RemoveTextsLocked(IntPtr page, IEnumerable<int> textIndices)
+    {
+        var gone = new SortedSet<int>();
+        foreach (int i in textIndices)
+        {
+            IntPtr text = PdfiumNative.FPDFPage_GetObject(page, i);
+            if (text == IntPtr.Zero || PdfiumNative.FPDFPageObj_GetType(text) != PdfiumNative.FPDF_PAGEOBJ_TEXT) continue;
+            gone.Add(i);
+            if (DrawnLettersLocked(page, i) is >= 0 and int drawn) gone.Add(drawn);
+        }
+        foreach (int i in gone.Reverse())
+        {
+            IntPtr old = PdfiumNative.FPDFPage_GetObject(page, i);
+            if (old != IntPtr.Zero && PdfiumNative.FPDFPage_RemoveObject(page, old)) PdfiumNative.FPDFPageObj_Destroy(old);
         }
     }
 
@@ -918,7 +963,7 @@ public static partial class PdfOperations
             if (br - bl < 0.5 || bt - bb < 0.5) return;
             bool isInvisible = false;
             try { isInvisible = PdfiumNative.FPDFTextObj_GetTextRenderMode(obj) == PdfiumNative.FPDF_TEXTRENDERMODE_INVISIBLE; }
-            catch (EntryPointNotFoundException) { }
+            catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
             if (isInvisible && !includeInvisible) return;
             string txt = ReadTextObjStringLocked(obj, textPage);
             if (string.IsNullOrWhiteSpace(txt) && !includeInvisible) return;
@@ -948,7 +993,9 @@ public static partial class PdfOperations
 
             Color col = PdfiumNative.FPDFPageObj_GetFillColor(obj, out uint r, out uint g, out uint b, out uint a) && a > 10
                 ? Color.FromRgb((byte)r, (byte)g, (byte)b)
-                : Colors.Black;
+                : !insideForm && DrawnLettersLocked(page, topLevelIdx) is >= 0 and int drawn && PdfiumNative.FPDFPageObj_GetFillColor(PdfiumNative.FPDFPage_GetObject(page, drawn), out r, out g, out b, out _)
+                    ? Color.FromRgb((byte)r, (byte)g, (byte)b)
+                    : Colors.Black;
 
             var (fam, isBold, isItalic) = DetectFontFromTextObjectLocked(obj, effMat, txt);
             textObjs.Add(new CollectedTextRun(topLevelIdx, obj, parentForm, new PdfRect(bl, bt, br, bb), txt, fsz, col, angleDeg, insideForm, effMat.E, effMat.F, fam, isBold, isItalic, isInvisible));
@@ -1063,7 +1110,7 @@ public static partial class PdfOperations
                     }
                 }
             }
-            catch (EntryPointNotFoundException) { }
+            catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
             if (visSz is >= 4.0 and <= 144.0) sizes.Add(visSz);
 
             if (PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double ox, out double oy))
@@ -1077,7 +1124,7 @@ public static partial class PdfOperations
 
             int charWeight = -1;
             try { charWeight = PdfiumNative.FPDFText_GetFontWeight(textPage, i); }
-            catch (EntryPointNotFoundException) { }
+            catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
 
             uint fLen = PdfiumNative.FPDFText_GetFontInfo(textPage, i, fontBuf, (uint)fontBuf.Length, out int fFlags);
             if (fLen > 1)
@@ -1152,7 +1199,7 @@ public static partial class PdfOperations
     /// FPDFPage_RemoveObject + FPDFPage_GenerateContent can cleanly delete/edit text inside Form XObjects with
     /// zero ghost selectable text remaining.
     /// </summary>
-    private static bool TryUnwrapFormXObjectsOnPage(byte[] pdfBytes, string? password, int pageIndex, out byte[] unwrappedBytes)
+    internal static bool TryUnwrapFormXObjectsOnPage(byte[] pdfBytes, string? password, int pageIndex, out byte[] unwrappedBytes)
     {
         unwrappedBytes = pdfBytes;
         try
@@ -1161,7 +1208,13 @@ public static partial class PdfOperations
             if (pageIndex < 0 || pageIndex >= doc.PageCount) return false;
 
             PdfPage page = doc.Pages[pageIndex];
-            byte[] rawPageStream = ReadCombinedPageContentBytes(page);
+            // The result replaces the page's /Contents, so one undecodable part must abort the rewrite instead of vanishing.
+            byte[]? rawPageStream = ReadCombinedPageContentBytes(page);
+            if (rawPageStream is null)
+            {
+                AppLogger.Warn("EditText", $"Form XObject unwrap skipped on page {pageIndex + 1}: a content stream could not be decoded");
+                return false;
+            }
             if (rawPageStream.Length == 0) return false;
 
             // Ensure page has its own /Resources (copying any inherited /Parent /Resources without overwriting existing indirect refs)
@@ -1334,9 +1387,7 @@ public static partial class PdfOperations
                                     string.Equals(formDict.Elements.GetName("/Subtype"), "/Form", StringComparison.Ordinal) &&
                                     formDict.Stream is not null)
                                 {
-                                    byte[]? formBytes = null;
-                                    try { formBytes = formDict.Stream.UnfilteredValue; }
-                                    catch { formBytes = null; }
+                                    byte[]? formBytes = TryDecodeStream(formDict);
 
                                     if (formBytes is { Length: > 0 })
                                     {
@@ -1435,14 +1486,32 @@ public static partial class PdfOperations
         }
     }
 
-    private static byte[] ReadCombinedPageContentBytes(PdfPage page)
+    /// <summary>Decoded stream bytes, or null when any filter is unsupported or the data is corrupt.</summary>
+    internal static byte[]? TryDecodeStream(PdfDictionary dict)
+    {
+        try
+        {
+            byte[]? decoded = dict.Stream?.UnfilteredValue;
+            // PDFsharp does not throw for an unsupported filter: it returns this placeholder text as if it were the content.
+            return decoded is null || Encoding.Latin1.GetString(decoded, 0, Math.Min(decoded.Length, 40)).Contains("Cannot decode filter", StringComparison.Ordinal)
+                ? null
+                : decoded;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("TextEditor", "Content stream could not be decoded", ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>All content stream parts joined, or null when any part cannot be decoded.</summary>
+    private static byte[]? ReadCombinedPageContentBytes(PdfPage page)
     {
         PdfItem? raw = page.Elements["/Contents"];
         if (raw is PdfReference rawRef) raw = rawRef.Value;
         if (raw is PdfDictionary single && single.Stream is not null)
         {
-            try { return single.Stream.UnfilteredValue ?? []; }
-            catch { return []; }
+            return TryDecodeStream(single);
         }
         if (raw is PdfArray arr)
         {
@@ -1451,16 +1520,10 @@ public static partial class PdfOperations
             {
                 if (arr.Elements.GetObject(i) is PdfDictionary part && part.Stream is not null)
                 {
-                    try
-                    {
-                        byte[]? b = part.Stream.UnfilteredValue;
-                        if (b is { Length: > 0 })
-                        {
-                            ms.Write(b, 0, b.Length);
-                            ms.WriteByte((byte)'\n');
-                        }
-                    }
-                    catch (Exception ex) { AppLogger.Warn("TextEditor", "Skipped unreadable content stream part", ex.Message); }
+                    byte[]? b = TryDecodeStream(part);
+                    if (b is null) return null;
+                    ms.Write(b, 0, b.Length);
+                    ms.WriteByte((byte)'\n');
                 }
             }
             return ms.ToArray();
@@ -1659,15 +1722,7 @@ public static partial class PdfOperations
                     }
                 }
 
-                foreach (int objIdx in toRemoveTopIds.OrderByDescending(i => i))
-                {
-                    IntPtr oldObj = PdfiumNative.FPDFPage_GetObject(page, objIdx);
-                    if (oldObj != IntPtr.Zero && PdfiumNative.FPDFPageObj_GetType(oldObj) == PdfiumNative.FPDF_PAGEOBJ_TEXT)
-                    {
-                        if (PdfiumNative.FPDFPage_RemoveObject(page, oldObj))
-                            PdfiumNative.FPDFPageObj_Destroy(oldObj);
-                    }
-                }
+                RemoveTextsLocked(page, toRemoveTopIds);
 
                 // Surgically remove matching text objects inside Form XObjects so deleted words cannot be ghost-selected
                 foreach (var (parentForm, formTextObj) in toRemoveFormObjs)
@@ -1697,26 +1752,25 @@ public static partial class PdfOperations
                     string fKey = $"{frag.FontChoice}|{(ContainsNonAscii(frag.Text) ? "U" : "A")}|{(ContainsIndic(frag.Text) ? "I" : "L")}";
                     if (!loadedFonts.TryGetValue(fKey, out IntPtr fnt))
                     {
-                        fnt = LoadFontForEditLocked(src.Doc, frag.Text, frag.FontChoice);
+                        // One font serves all parts of this kind, so it needs the letters of all of them
+                        string shared = string.Concat(preservedFragments.Where(f => f.FontChoice == frag.FontChoice && ContainsNonAscii(f.Text) == ContainsNonAscii(frag.Text) && ContainsIndic(f.Text) == ContainsIndic(frag.Text)).Select(f => f.Text));
+                        fnt = LoadFontForEditLocked(src.Doc, shared, frag.FontChoice);
                         if (fnt != IntPtr.Zero) loadedFonts[fKey] = fnt;
                     }
                     if (fnt == IntPtr.Zero) continue;
 
-                    IntPtr txtObj = PdfiumNative.FPDFPageObj_CreateTextObj(src.Doc, fnt, frag.SizePt);
-                    if (txtObj == IntPtr.Zero) continue;
-                    PdfiumNative.FPDFText_SetText(txtObj, frag.Text);
-                    PdfiumNative.FPDFPageObj_SetFillColor(txtObj, frag.Color.R, frag.Color.G, frag.Color.B, 255);
+                    var txtObj = new ShapedText.Placed(src.Doc, fnt, frag.SizePt, frag.Text, frag.FontChoice.Contains("Bold", StringComparison.Ordinal), frag.Color, 255);
                     if (Math.Abs(frag.AngleDeg) >= 0.75)
                     {
                         double rad = frag.AngleDeg * (Math.PI / 180.0);
                         double cos = Math.Cos(rad), sin = Math.Sin(rad);
-                        PdfiumNative.FPDFPageObj_Transform(txtObj, cos, sin, -sin, cos, frag.OriginX, frag.BaselineY);
+                        txtObj.Transform(cos, sin, -sin, cos, frag.OriginX, frag.BaselineY);
                     }
                     else
                     {
-                        PdfiumNative.FPDFPageObj_Transform(txtObj, 1, 0, 0, 1, frag.OriginX, frag.BaselineY);
+                        txtObj.Transform(1, 0, 0, 1, frag.OriginX, frag.BaselineY);
                     }
-                    PdfiumNative.FPDFPage_InsertObject(page, txtObj);
+                    txtObj.InsertInto(page);
                 }
 
                 PdfiumNative.FPDFPage_GenerateContent(page);
@@ -1729,7 +1783,7 @@ public static partial class PdfOperations
                 if (page != IntPtr.Zero) PdfiumNative.FPDF_ClosePage(page);
             }
 
-            byte[] result = SavePdfiumDocLocked(src.Doc);
+            byte[] result = QpdfGraphicsStates.Keep(pdfBytes, SavePdfiumDocLocked(src.Doc), password);
             AppLogger.Action("EditText", $"Deleted selected passage on page {pageIndex + 1} ({selectionRects.Count} band(s)) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
@@ -1829,6 +1883,333 @@ public static partial class PdfOperations
         }
     }
 
+    public sealed record SmartErasePlan(
+        PdfRect RawBox,
+        PdfRect AdjustedBox,
+        List<PdfRect> SafeEraseSubRects,
+        List<PdfRect> AutoProtectedLines,
+        List<PdfRect> ManualProtectZones);
+
+    private static PdfRect NormalizePdfRect(PdfRect r)
+        => new(Math.Min(r.Left, r.Right), Math.Max(r.Bottom, r.Top), Math.Max(r.Left, r.Right), Math.Min(r.Bottom, r.Top));
+
+    /// <summary>
+    /// Exact 2D axis-aligned rectangle subtraction: computes <paramref name="source"/> \ union(<paramref name="cutouts"/>)
+    /// as a clean list of non-overlapping PDF rectangles (discarding sub-1.5pt slivers).
+    /// </summary>
+    public static List<PdfRect> SubtractProtectZones(PdfRect source, IReadOnlyList<PdfRect>? cutouts)
+    {
+        PdfRect normSrc = NormalizePdfRect(source);
+        if (normSrc.Right - normSrc.Left < 1.5 || normSrc.Top - normSrc.Bottom < 1.5)
+            return [];
+
+        var pieces = new List<PdfRect> { normSrc };
+        if (cutouts is null || cutouts.Count == 0)
+            return pieces;
+
+        foreach (PdfRect rawCut in cutouts)
+        {
+            PdfRect cut = NormalizePdfRect(rawCut);
+            if (cut.Right - cut.Left < 0.2 || cut.Top - cut.Bottom < 0.2)
+                continue;
+
+            var next = new List<PdfRect>(pieces.Count + 4);
+            foreach (PdfRect p in pieces)
+            {
+                if (cut.Right <= p.Left + 0.05 || cut.Left >= p.Right - 0.05 ||
+                    cut.Top <= p.Bottom + 0.05 || cut.Bottom >= p.Top - 0.05)
+                {
+                    next.Add(p);
+                    continue;
+                }
+
+                // Intersecting cut region clamped inside p
+                double ixL = Math.Max(p.Left, cut.Left);
+                double ixR = Math.Min(p.Right, cut.Right);
+                double ixB = Math.Max(p.Bottom, cut.Bottom);
+                double ixT = Math.Min(p.Top, cut.Top);
+
+                // Top strip (above cut)
+                if (p.Top - ixT >= 1.5)
+                    next.Add(new PdfRect(p.Left, p.Top, p.Right, ixT));
+                // Bottom strip (below cut)
+                if (ixB - p.Bottom >= 1.5)
+                    next.Add(new PdfRect(p.Left, ixB, p.Right, p.Bottom));
+                // Left strip (between ixB and ixT)
+                if (ixL - p.Left >= 1.5 && ixT - ixB >= 1.5)
+                    next.Add(new PdfRect(p.Left, ixT, ixL, ixB));
+                // Right strip (between ixB and ixT)
+                if (p.Right - ixR >= 1.5 && ixT - ixB >= 1.5)
+                    next.Add(new PdfRect(ixR, ixT, p.Right, ixB));
+            }
+            pieces = next;
+            if (pieces.Count == 0) break;
+        }
+        return pieces;
+    }
+
+    /// <summary>
+    /// Intelligent border-aware erase planner: inspects page vector lines around/inside the dragged erase box,
+    /// automatically insets slight border overshoots and shields continuing table grid rules so adjacent borders stay intact.
+    /// </summary>
+    public static SmartErasePlan ComputeSmartErasePlan(
+        PageVectorGraphics? vectors,
+        PdfRect rawBox,
+        IReadOnlyList<PdfRect>? manualProtectZones,
+        bool autoProtectBorders = true)
+    {
+        PdfRect norm = NormalizePdfRect(rawBox);
+        var manuals = new List<PdfRect>();
+        if (manualProtectZones is not null)
+        {
+            foreach (PdfRect mz in manualProtectZones)
+            {
+                PdfRect nm = NormalizePdfRect(mz);
+                if (nm.Right - nm.Left >= 1.0 && nm.Top - nm.Bottom >= 1.0)
+                    manuals.Add(nm);
+            }
+        }
+
+        double adjL = norm.Left, adjR = norm.Right, adjB = norm.Bottom, adjT = norm.Top;
+        var autoLines = new List<PdfRect>();
+
+        if (autoProtectBorders && vectors is not null && (norm.Right - norm.Left >= 4.0) && (norm.Top - norm.Bottom >= 4.0))
+        {
+            const double edgeSnapTol = 5.0; // Inset when user's drag barely overshoots a table border
+            const double borderPad = 1.25;  // Keep vector stroke anti-aliasing halo untouched
+            const double continueMargin = 7.0;
+
+            foreach (VectorHLine hl in vectors.HLines)
+            {
+                double x1 = Math.Min(hl.X1, hl.X2);
+                double x2 = Math.Max(hl.X1, hl.X2);
+                double len = x2 - x1;
+                if (len < 12.0) continue;
+                if (x2 < norm.Left - 2.0 || x1 > norm.Right + 2.0) continue;
+
+                double halfT = Math.Clamp(hl.Thickness * 0.5, 0.35, 3.0) + borderPad;
+                bool extendsOutside = (x1 < norm.Left - continueMargin) || (x2 > norm.Right + continueMargin);
+                bool spansWidth = (Math.Min(x2, norm.Right) - Math.Max(x1, norm.Left)) >= Math.Min(24.0, (norm.Right - norm.Left) * 0.55);
+
+                // Near top edge of erase box -> snap top edge safely inside border
+                if (hl.Y >= norm.Top - edgeSnapTol && hl.Y <= norm.Top + 2.0 && (extendsOutside || spansWidth))
+                {
+                    double safeTop = hl.Y - halfT;
+                    if (safeTop > adjB + 3.0 && safeTop < adjT)
+                        adjT = safeTop;
+                    autoLines.Add(new PdfRect(Math.Max(x1, norm.Left - 2), hl.Y + halfT, Math.Min(x2, norm.Right + 2), hl.Y - halfT));
+                    continue;
+                }
+
+                // Near bottom edge of erase box -> snap bottom edge safely inside border
+                if (hl.Y >= norm.Bottom - 2.0 && hl.Y <= norm.Bottom + edgeSnapTol && (extendsOutside || spansWidth))
+                {
+                    double safeBot = hl.Y + halfT;
+                    if (safeBot < adjT - 3.0 && safeBot > adjB)
+                        adjB = safeBot;
+                    autoLines.Add(new PdfRect(Math.Max(x1, norm.Left - 2), hl.Y + halfT, Math.Min(x2, norm.Right + 2), hl.Y - halfT));
+                    continue;
+                }
+
+                // Continuing interior horizontal table divider (extends past box on left or right) -> protect line strip!
+                if (extendsOutside && hl.Y > norm.Bottom + edgeSnapTol && hl.Y < norm.Top - edgeSnapTol)
+                {
+                    autoLines.Add(new PdfRect(Math.Max(x1, norm.Left - 1), hl.Y + halfT, Math.Min(x2, norm.Right + 1), hl.Y - halfT));
+                }
+            }
+
+            foreach (VectorVLine vl in vectors.VLines)
+            {
+                double y1 = Math.Min(vl.Y1, vl.Y2);
+                double y2 = Math.Max(vl.Y1, vl.Y2);
+                double len = y2 - y1;
+                if (len < 10.0) continue;
+                if (y2 < norm.Bottom - 2.0 || y1 > norm.Top + 2.0) continue;
+
+                double halfT = Math.Clamp(vl.Thickness * 0.5, 0.35, 3.0) + borderPad;
+                bool extendsOutside = (y1 < norm.Bottom - continueMargin) || (y2 > norm.Top + continueMargin);
+                bool spansHeight = (Math.Min(y2, norm.Top) - Math.Max(y1, norm.Bottom)) >= Math.Min(18.0, (norm.Top - norm.Bottom) * 0.55);
+
+                // Near left edge of erase box -> snap left edge safely inside vertical border
+                if (vl.X >= norm.Left - 2.0 && vl.X <= norm.Left + edgeSnapTol && (extendsOutside || spansHeight))
+                {
+                    double safeLeft = vl.X + halfT;
+                    if (safeLeft < adjR - 3.0 && safeLeft > adjL)
+                        adjL = safeLeft;
+                    autoLines.Add(new PdfRect(vl.X - halfT, Math.Min(y2, norm.Top + 2), vl.X + halfT, Math.Max(y1, norm.Bottom - 2)));
+                    continue;
+                }
+
+                // Near right edge of erase box -> snap right edge safely inside vertical border
+                if (vl.X >= norm.Right - edgeSnapTol && vl.X <= norm.Right + 2.0 && (extendsOutside || spansHeight))
+                {
+                    double safeRight = vl.X - halfT;
+                    if (safeRight > adjL + 3.0 && safeRight < adjR)
+                        adjR = safeRight;
+                    autoLines.Add(new PdfRect(vl.X - halfT, Math.Min(y2, norm.Top + 2), vl.X + halfT, Math.Max(y1, norm.Bottom - 2)));
+                    continue;
+                }
+
+                // Continuing interior vertical column border -> protect vertical rule strip!
+                if (extendsOutside && vl.X > norm.Left + edgeSnapTol && vl.X < norm.Right - edgeSnapTol)
+                {
+                    autoLines.Add(new PdfRect(vl.X - halfT, Math.Min(y2, norm.Top + 1), vl.X + halfT, Math.Max(y1, norm.Bottom - 1)));
+                }
+            }
+        }
+
+        var adjustedBox = new PdfRect(adjL, adjT, adjR, adjB);
+        var allCutouts = new List<PdfRect>(manuals.Count + autoLines.Count);
+        allCutouts.AddRange(manuals);
+        allCutouts.AddRange(autoLines);
+
+        List<PdfRect> safeRects = SubtractProtectZones(adjustedBox, allCutouts);
+        return new SmartErasePlan(norm, adjustedBox, safeRects, autoLines, manuals);
+    }
+
+    public static SmartErasePlan ComputeSmartErasePlan(
+        PdfEngine engine,
+        int pageIndex,
+        PdfRect rawBox,
+        IReadOnlyList<PdfRect>? manualProtectZones,
+        bool autoProtectBorders = true)
+    {
+        PageVectorGraphics? vec = autoProtectBorders && pageIndex >= 0 && pageIndex < engine.PageCount
+            ? engine.GetPageVectorGraphics(pageIndex)
+            : null;
+        return ComputeSmartErasePlan(vec, rawBox, manualProtectZones, autoProtectBorders);
+    }
+
+    /// <summary>
+    /// Precision smart area eraser with optional protect-masks and intelligent table-border preservation.
+    /// Removes text & interior vectors ONLY inside safe non-protected sub-rectangles while keeping
+    /// protected table borders and user-marked keep zones 100% vector-intact.
+    /// </summary>
+    public static byte[] EraseRegionSmartOnPage(
+        byte[] pdfBytes,
+        string? password,
+        int pageIndex,
+        PdfRect regionRect,
+        IReadOnlyList<PdfRect>? protectZones = null,
+        bool autoProtectBorders = false)
+    {
+        PdfRect normRect = NormalizePdfRect(regionRect);
+        if (normRect.Right - normRect.Left < 2.0 || normRect.Top - normRect.Bottom < 2.0)
+            return pdfBytes;
+
+        var sw = Stopwatch.StartNew();
+
+        PageVectorGraphics? vectors = null;
+        if (autoProtectBorders)
+        {
+            using var inspectEng = PdfEngine.OpenBytes(pdfBytes, "erase_inspect.pdf", "erase_inspect.pdf", password);
+            if (pageIndex >= 0 && pageIndex < inspectEng.PageCount)
+                vectors = inspectEng.GetPageVectorGraphics(pageIndex);
+        }
+
+        SmartErasePlan plan = ComputeSmartErasePlan(vectors, normRect, protectZones, autoProtectBorders);
+        List<PdfRect> safeRects = plan.SafeEraseSubRects;
+        if (safeRects.Count == 0)
+            return pdfBytes;
+
+        var allProtected = new List<PdfRect>(plan.ManualProtectZones.Count + plan.AutoProtectedLines.Count);
+        allProtected.AddRange(plan.ManualProtectZones);
+        allProtected.AddRange(plan.AutoProtectedLines);
+
+        // Step 1: Surgically remove all text objects intersecting ONLY the safe non-protected sub-rectangles
+        byte[] working = DeleteTextSelectionOnPage(pdfBytes, password, pageIndex, safeRects);
+
+        // Step 2: Remove non-text vector/image objects strictly contained inside a safe sub-rect (never touching protected lines)
+        // and apply sampled paper-background vector camouflage patches ONLY over each safe sub-rectangle.
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(working, password);
+            if (pageIndex < 0 || pageIndex >= src.PageCount) return working;
+
+            var rectIndices = Enumerable.Range(0, safeRects.Count).ToList();
+            Color[] sampled = SampleBackgroundColorsBatchLocked(src.Doc, pageIndex, safeRects, rectIndices);
+
+            IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
+            if (page == IntPtr.Zero) return working;
+            int removedObjs = 0;
+            try
+            {
+                bool hasProtections = allProtected.Count > 0;
+                float tol = hasProtections ? 0.35f : 1.5f;
+                int objCount = PdfiumNative.FPDFPage_CountObjects(page);
+                for (int i = objCount - 1; i >= 0; i--)
+                {
+                    IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
+                    if (obj == IntPtr.Zero) continue;
+                    int type = PdfiumNative.FPDFPageObj_GetType(obj);
+                    if (type is not (PdfiumNative.FPDF_PAGEOBJ_PATH or PdfiumNative.FPDF_PAGEOBJ_IMAGE or PdfiumNative.FPDF_PAGEOBJ_SHADING))
+                        continue;
+
+                    if (!PdfiumNative.FPDFPageObj_GetBounds(obj, out float ol, out float ob, out float orr, out float ot))
+                        continue;
+
+                    // Never delete any object that overlaps a manual or auto-detected protect zone
+                    bool touchesProtected = false;
+                    foreach (PdfRect pz in allProtected)
+                    {
+                        if (orr >= pz.Left - 0.5 && ol <= pz.Right + 0.5 && ot >= pz.Bottom - 0.5 && ob <= pz.Top + 0.5)
+                        {
+                            touchesProtected = true;
+                            break;
+                        }
+                    }
+                    if (touchesProtected) continue;
+
+                    bool strictlyInsideSafe = false;
+                    foreach (PdfRect sr in safeRects)
+                    {
+                        if (ol >= sr.Left - tol && orr <= sr.Right + tol && ob >= sr.Bottom - tol && ot <= sr.Top + tol)
+                        {
+                            strictlyInsideSafe = true;
+                            break;
+                        }
+                    }
+                    if (!strictlyInsideSafe) continue;
+
+                    if (PdfiumNative.FPDFPage_RemoveObject(page, obj))
+                    {
+                        PdfiumNative.FPDFPageObj_Destroy(obj);
+                        removedObjs++;
+                    }
+                }
+
+                for (int si = 0; si < safeRects.Count; si++)
+                {
+                    Color bgColor = si < sampled.Length ? sampled[si] : Colors.White;
+                    InsertCamouflagePatchLocked(page, safeRects[si], bgColor);
+                }
+                PdfiumNative.FPDFPage_GenerateContent(page);
+            }
+            finally
+            {
+                PdfiumNative.FPDF_ClosePage(page);
+            }
+
+            byte[] result = QpdfGraphicsStates.Keep(working, SavePdfiumDocLocked(src.Doc), password);
+            AppLogger.Action("EraseRegion",
+                $"Smart-erased {Words.N(safeRects.Count, "sub-rect")} ({normRect.Right - normRect.Left:0}x{normRect.Top - normRect.Bottom:0}pt, " +
+                $"autoProtect={autoProtectBorders} [{Words.N(plan.AutoProtectedLines.Count, "border")}], manualProtect={plan.ManualProtectZones.Count}, " +
+                $"stripped {Words.N(removedObjs, "obj")}) on page {pageIndex + 1} in {sw.ElapsedMilliseconds}ms");
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Cleanly erases any table, table slice, header, or graphic inside the dragged region on a PDF page.
+    /// Backward-compatible wrapper calling EraseRegionSmartOnPage with no protect masks.
+    /// </summary>
+    public static byte[] EraseRegionOnPage(
+        byte[] pdfBytes,
+        string? password,
+        int pageIndex,
+        PdfRect regionRect)
+        => EraseRegionSmartOnPage(pdfBytes, password, pageIndex, regionRect, protectZones: null, autoProtectBorders: false);
+
     public static byte[] ApplyInPlaceTextEdit(
         byte[] pdfBytes,
         string? password,
@@ -1844,6 +2225,8 @@ public static partial class PdfOperations
         fontSizePt = Math.Clamp(fontSizePt, 5f, 96f);
 
         bool effectiveDelete = deleteOnly || string.IsNullOrWhiteSpace(newText);
+        // Clicked beside any text and typed nothing: nothing to remove, so nothing may be painted over
+        if (effectiveDelete && string.IsNullOrWhiteSpace(target.Text) && target.ObjectIndices.Length == 0 && target.SelectionLineRects is null && camouflageBgColor is null) return pdfBytes;
         Color? patchFill = camouflageBgColor ?? (target.IsScannedFallback ? (target.SampledBackgroundColor ?? Colors.White) : null);
 
         bool unwrappedFormPage = false;
@@ -1870,15 +2253,7 @@ public static partial class PdfOperations
                 bool removedVisibleFormVector = false;
                 if (!target.IsScannedFallback && target.ObjectIndices.Length > 0)
                 {
-                    foreach (int objIdx in target.ObjectIndices.Distinct().OrderByDescending(i => i))
-                    {
-                        IntPtr oldObj = PdfiumNative.FPDFPage_GetObject(page, objIdx);
-                        if (oldObj != IntPtr.Zero && PdfiumNative.FPDFPageObj_GetType(oldObj) == PdfiumNative.FPDF_PAGEOBJ_TEXT)
-                        {
-                            if (PdfiumNative.FPDFPage_RemoveObject(page, oldObj))
-                                PdfiumNative.FPDFPageObj_Destroy(oldObj);
-                        }
-                    }
+                    RemoveTextsLocked(page, target.ObjectIndices);
                 }
                 else
                 {
@@ -1920,13 +2295,7 @@ public static partial class PdfOperations
                                 if (!r.IsInvisible) removedVisibleFormVector = true;
                             }
                         }
-                        foreach (int idx in rmTop.OrderByDescending(i => i))
-                        {
-                            IntPtr oldObj = PdfiumNative.FPDFPage_GetObject(page, idx);
-                            if (oldObj != IntPtr.Zero && PdfiumNative.FPDFPageObj_GetType(oldObj) == PdfiumNative.FPDF_PAGEOBJ_TEXT &&
-                                PdfiumNative.FPDFPage_RemoveObject(page, oldObj))
-                                PdfiumNative.FPDFPageObj_Destroy(oldObj);
-                        }
+                        RemoveTextsLocked(page, rmTop);
                         foreach (var (fm, obj, isVis) in rmForm)
                         {
                             try
@@ -1970,14 +2339,23 @@ public static partial class PdfOperations
                         throw new InvalidOperationException("Failed to load PDF font for text editing.");
 
                     double startXAll = !double.IsNaN(target.OriginX) ? target.OriginX : target.Bounds.Left;
-                    GetVisiblePageBoxLocked(page, out _, out _, out double visRight, out _);
-                    double maxWrapW = Math.Max(72.0, visRight - startXAll - 18.0);
+                    double baseY = !double.IsNaN(target.BaselineY)
+                        ? target.BaselineY
+                        : (target.Bounds.Top - fontSizePt * 0.86);
+                    GetVisiblePageBoxLocked(page, out double visLeft, out double visBottom, out double visRight, out double visTop);
+                    double rad = Math.Abs(target.TextAngleDeg) >= 0.75 ? target.TextAngleDeg * (Math.PI / 180.0) : 0, cos = Math.Cos(rad), sin = Math.Sin(rad);
+                    // How far the text can run before it leaves the page, and how far it could start earlier
+                    double Room(double x, double y, double dx, double dy) => Math.Max(0, Math.Min(
+                        Math.Abs(dx) < 1e-6 ? double.MaxValue : ((dx > 0 ? visRight : visLeft) - x) / dx,
+                        Math.Abs(dy) < 1e-6 ? double.MaxValue : ((dy > 0 ? visTop : visBottom) - y) / dy) - 6);
+                    double ahead = Room(startXAll, baseY, cos, sin), behind = Room(startXAll, baseY, -cos, -sin);
+                    double maxWrapW = Math.Max(ahead, Math.Min(ahead + behind, Math.Max(144.0, target.Bounds.Right - target.Bounds.Left)));
                     var rawLines = newText.Replace("\r\n", "\n").Split('\n');
                     var lines = new List<string>(rawLines.Length);
-                    bool canWrap = Math.Abs(target.TextAngleDeg) < 0.75;
-
+                    bool bold = fontFamilyChoice.Contains("Bold", StringComparison.OrdinalIgnoreCase);
                     double MeasurePdfTextWidth(string sample)
                     {
+                        if (ContainsIndic(sample)) return ShapedText.Width(sample, fontSizePt, bold);
                         IntPtr tmp = PdfiumNative.FPDFPageObj_CreateTextObj(src.Doc, font, fontSizePt);
                         if (tmp == IntPtr.Zero) return sample.Length * fontSizePt * 0.52;
                         try
@@ -1990,7 +2368,7 @@ public static partial class PdfOperations
 
                     foreach (string rl in rawLines)
                     {
-                        if (!canWrap || string.IsNullOrEmpty(rl) || !rl.Contains(' ') || MeasurePdfTextWidth(rl) <= maxWrapW)
+                        if (string.IsNullOrEmpty(rl) || !rl.Contains(' ') || MeasurePdfTextWidth(rl) <= maxWrapW)
                         {
                             lines.Add(rl);
                             continue;
@@ -2017,30 +2395,16 @@ public static partial class PdfOperations
                     double lineStep = !double.IsNaN(target.LineStepPt) && target.LineStepPt >= fontSizePt * 0.95 && target.LineStepPt <= fontSizePt * 2.4
                         ? target.LineStepPt
                         : fontSizePt * 1.24;
-                    double baseY = !double.IsNaN(target.BaselineY)
-                        ? target.BaselineY
-                        : (target.Bounds.Top - fontSizePt * 0.86);
+                    // Near the right edge the text starts earlier, at the bottom of the page it starts higher
+                    double back = Math.Clamp(lines.Where(l => l.Length > 0).Select(MeasurePdfTextWidth).DefaultIfEmpty(0).Max() - ahead, 0, behind);
+                    double up = Math.Max(0, (lines.Count - 1) * lineStep - Room(startXAll, baseY, sin, -cos));
                     for (int li = 0; li < lines.Count; li++)
                     {
                         if (string.IsNullOrEmpty(lines[li])) continue;
-                        IntPtr txtObj = PdfiumNative.FPDFPageObj_CreateTextObj(src.Doc, font, fontSizePt);
-                        if (txtObj == IntPtr.Zero) continue;
-                        PdfiumNative.FPDFText_SetText(txtObj, lines[li]);
-                        PdfiumNative.FPDFPageObj_SetFillColor(txtObj, textColor.R, textColor.G, textColor.B, 255);
-                        double startX = !double.IsNaN(target.OriginX) ? target.OriginX : target.Bounds.Left;
-                        if (Math.Abs(target.TextAngleDeg) >= 0.75)
-                        {
-                            double rad = target.TextAngleDeg * (Math.PI / 180.0);
-                            double cos = Math.Cos(rad), sin = Math.Sin(rad);
-                            double lx = startX + li * lineStep * sin;
-                            double ly = baseY - li * lineStep * cos;
-                            PdfiumNative.FPDFPageObj_Transform(txtObj, cos, sin, -sin, cos, lx, ly);
-                        }
-                        else
-                        {
-                            PdfiumNative.FPDFPageObj_Transform(txtObj, 1, 0, 0, 1, startX, baseY - li * lineStep);
-                        }
-                        PdfiumNative.FPDFPage_InsertObject(page, txtObj);
+                        var txtObj = new ShapedText.Placed(src.Doc, font, fontSizePt, lines[li], bold, textColor, 255);
+                        double down = li * lineStep - up;
+                        txtObj.Transform(cos, sin, -sin, cos, startXAll - back * cos + down * sin, baseY - back * sin - down * cos);
+                        txtObj.InsertInto(page);
                     }
                 }
 
@@ -2052,7 +2416,7 @@ public static partial class PdfOperations
                 PdfiumNative.FPDF_ClosePage(page);
             }
 
-            byte[] result = SavePdfiumDocLocked(src.Doc);
+            byte[] result = QpdfGraphicsStates.Keep(workingBytes, SavePdfiumDocLocked(src.Doc), password);
             AppLogger.Action("EditText", $"{(effectiveDelete ? "Deleted" : "Edited")} text block on page {target.PageIndex + 1} (vector={!target.IsScannedFallback}, camBg={patchFill?.ToString() ?? "none"}) in {sw.ElapsedMilliseconds}ms");
             return result;
         }

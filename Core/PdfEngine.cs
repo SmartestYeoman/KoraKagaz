@@ -75,7 +75,10 @@ public sealed record StyledTextSpan(
     bool IsUnderline,
     string ColorHex,
     double BaselineY = double.NaN,
-    double BaselineX = double.NaN)
+    double BaselineX = double.NaN,
+    bool Slanted = false,
+    double Turn = 0,
+    bool WholeWord = false)
 {
     public double EffectiveBaselineY => double.IsNaN(BaselineY) ? Bottom : BaselineY;
 }
@@ -98,6 +101,7 @@ public sealed class BookmarkItem
 {
     public string Title { get; init; } = string.Empty;
     public int PageIndex { get; init; } = -1;
+    public double TargetY { get; init; } = double.NaN;
     public List<BookmarkItem> Children { get; } = [];
 }
 
@@ -415,6 +419,7 @@ public static class PdfiumLifetime
 {
     private static bool _initialized;
     private static bool _resolverRegistered;
+    internal static bool IsInitialized => _initialized;
 
     public static void Initialize()
     {
@@ -447,15 +452,7 @@ public static class PdfiumLifetime
         }
     }
 
-    public static void Shutdown()
-    {
-        lock (PdfiumNative.SyncRoot)
-        {
-            if (!_initialized) return;
-            PdfiumNative.FPDF_DestroyLibrary();
-            _initialized = false;
-        }
-    }
+    // Never unloaded: another thread may still draw a page, and that ends the app with a crash. Windows frees the memory when the process ends.
 }
 
 public sealed partial class PdfEngine : IDisposable
@@ -468,15 +465,35 @@ public sealed partial class PdfEngine : IDisposable
     private const int CoordScale = 10;
     private const int MaxCachedLayouts = 8;
 
-    public const long DefaultStreamThresholdBytes = 50L * 1024L * 1024L; // 50 MB
+    public static bool LockOpenFilesAgainstDelete { get; set; } = false;
+    private static long s_nextInstanceId;
+
+    public long InstanceId { get; } = Interlocked.Increment(ref s_nextInstanceId);
+
+    // Per-engine cached viewer metadata (eliminates redundant re-parsing on tab switches; auto-freed on Dispose)
+    internal List<PdfAnnotInfo>? CachedAnnotations;
+    internal List<BookmarkItem>? CachedBookmarks;
+    internal List<PdfFormFieldInfo>? CachedFormFields;
+    internal XfaFormInfo? CachedXfaForm;
+    internal bool HasCachedMetadata;
+    internal List<SignatureVerificationResult>? CachedVerifiedSignatures;
+    /// <summary>The issuers' servers were asked about this document's certificates.</summary>
+    internal bool SignaturesCheckedOnline;
+    internal bool SignedBarClosed;
+    internal List<UnsignedSigFieldInfo>? CachedUnsignedSigFields;
+    internal bool HasCachedUnsignedSigFields;
 
     private IntPtr _doc;
-    private IntPtr _memBuf;
+    private SafeHGlobalBuffer? _memBuf;
     private FileStream? _fileStream;
+    private FileStream? _deleteGuardStream;
+    private readonly object _lockHandleSync = new();
     private GCHandle _fileAccessPin;
     private PdfiumNative.GetBlockCallback? _getBlockKeepAlive;
     private byte[]? _rawBytes;
     private readonly object _rawBytesSync = new();
+    private string? _contentHash;
+    private readonly object _hashSync = new();
     private IntPtr _formHandle;
     private GCHandle _formInfoPin;
     private volatile bool _disposed;
@@ -489,9 +506,54 @@ public sealed partial class PdfEngine : IDisposable
     public string FilePath { get; }
     public string FileName { get; }
     public long FileLength { get; }
-    public string ContentHash { get; }
+    public string? CachedContentHash => _contentHash;
+    public bool HasMaterializedRawBytes => _rawBytes is not null;
     public DateTime? DiskLastWriteUtc { get; private set; }
     public bool IsFileBackedStreaming => _fileStream is not null;
+    public bool HasOpenFileLock => _fileStream is not null || _deleteGuardStream is not null;
+
+    public string ContentHash
+    {
+        get
+        {
+            string? cached = _contentHash;
+            if (cached is not null) return cached;
+            lock (_hashSync)
+            {
+                if (_contentHash is not null) return _contentHash;
+                byte[]? rb = _rawBytes;
+                if (rb is not null)
+                {
+                    _contentHash = ComputeBytesSha256(rb);
+                    return _contentHash;
+                }
+                FileStream? fs = _fileStream;
+                if (fs is not null && !_disposed)
+                {
+                    try
+                    {
+                        lock (fs)
+                        {
+                            long savedPos = fs.Position;
+                            fs.Position = 0;
+                            string h = Convert.ToHexString(SHA256.HashData(fs));
+                            fs.Position = savedPos;
+                            _contentHash = h;
+                            return _contentHash;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Warn("PdfEngine", "Streaming SHA-256 fallback to path", ex.Message);
+                    }
+                }
+                _contentHash = !string.IsNullOrEmpty(FilePath) && File.Exists(FilePath)
+                    ? ComputeFileSha256(FilePath)
+                    : string.Empty;
+                return _contentHash;
+            }
+        }
+    }
 
     public static string ComputeBytesSha256(byte[] bytes)
         => Convert.ToHexString(SHA256.HashData(bytes));
@@ -507,14 +569,15 @@ public sealed partial class PdfEngine : IDisposable
     /// is verified Valid or Invalid, replacing the yellow "?" with a crisp vector green checkmark or red cross
     /// while keeping RawBytes 100% original and untouched. Returns true if the render document changed.
     /// </summary>
-    public bool ApplyVerifiedLegacyDscAppearances(IReadOnlyList<SignatureVerificationResult> verified)
+    public bool ApplyVerifiedLegacyDscAppearances(IReadOnlyList<SignatureVerificationResult> verified, byte[]? sourcePdfBytes = null)
     {
         if (_disposed || SignatureCount <= 0 || verified.Count == 0) return false;
         string key = string.Join("|", verified.Select(v => $"{v.Index}:{(int)v.Verdict}:{v.FieldName}"));
         if (string.Equals(_appliedLegacyDscKey, key, StringComparison.Ordinal))
             return false;
 
-        byte[] origRaw = RawBytes;
+        byte[] origRaw = sourcePdfBytes ?? _rawBytes ?? ReadFileBytesWithoutCaching();
+        if (origRaw.Length == 0) return false;
         byte[]? patched = PdfSignatureService.BuildLegacyN1PatchedRenderBytes(origRaw, OpenedPassword, verified);
         if (patched is null && !_hasLegacyDscRenderPatch)
         {
@@ -529,33 +592,29 @@ public sealed partial class PdfEngine : IDisposable
         lock (PdfiumNative.SyncRoot)
         {
             if (_disposed) return false;
-            IntPtr newMem = IntPtr.Zero;
+            SafeHGlobalBuffer? newMem = null;
             IntPtr newDoc = IntPtr.Zero;
             try
             {
-                newMem = Marshal.AllocHGlobal(targetBuf.Length);
-                Marshal.Copy(targetBuf, 0, newMem, targetBuf.Length);
-                newDoc = PdfiumNative.FPDF_LoadMemDocument(newMem, targetBuf.Length, targetPwd);
+                newMem = SafeHGlobalBuffer.FromBytes(targetBuf);
+                newDoc = PdfiumNative.FPDF_LoadMemDocument(newMem.Pointer, targetBuf.Length, targetPwd);
                 if (newDoc == IntPtr.Zero && targetPwd is null && !string.IsNullOrEmpty(OpenedPassword))
-                    newDoc = PdfiumNative.FPDF_LoadMemDocument(newMem, targetBuf.Length, OpenedPassword);
+                    newDoc = PdfiumNative.FPDF_LoadMemDocument(newMem.Pointer, targetBuf.Length, OpenedPassword);
             }
             catch (Exception ex)
             {
                 AppLogger.Warn("DSC", "Failed to build patched legacy DSC render document", ex.Message);
-                if (newMem != IntPtr.Zero) Marshal.FreeHGlobal(newMem);
+                if (newDoc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(newDoc);
+                newMem?.Dispose();
                 return false;
             }
 
-            if (newDoc == IntPtr.Zero)
-            {
-                if (newMem != IntPtr.Zero) Marshal.FreeHGlobal(newMem);
-                return false;
-            }
+            if (newDoc == IntPtr.Zero) { newMem.Dispose(); return false; }
 
             if (_formHandle != IntPtr.Zero) { PdfiumNative.FPDFDOC_ExitFormFillEnvironment(_formHandle); _formHandle = IntPtr.Zero; }
             if (_formInfoPin.IsAllocated) _formInfoPin.Free();
             if (_doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(_doc);
-            if (_memBuf != IntPtr.Zero) Marshal.FreeHGlobal(_memBuf);
+            _memBuf?.Dispose(); _memBuf = null;
             if (_fileAccessPin.IsAllocated) _fileAccessPin.Free();
             _getBlockKeepAlive = null;
             if (_fileStream is not null)
@@ -576,6 +635,7 @@ public sealed partial class PdfEngine : IDisposable
                 var ffi = new PdfiumNative.FPDF_FORMFILLINFO { version = 1 };
                 _formInfoPin = GCHandle.Alloc(ffi, GCHandleType.Pinned);
                 _formHandle = PdfiumNative.FPDFDOC_InitFormFillEnvironment(_doc, _formInfoPin.AddrOfPinnedObject());
+                if (_formHandle == IntPtr.Zero && _formInfoPin.IsAllocated) _formInfoPin.Free();
             }
             _hasLegacyDscRenderPatch = patched is not null;
             _appliedLegacyDscKey = key;
@@ -583,32 +643,119 @@ public sealed partial class PdfEngine : IDisposable
         }
     }
 
+    internal byte[] ReadFileBytesWithoutCaching()
+    {
+        byte[]? cached = _rawBytes;
+        if (cached is not null) return cached;
+        if (_disposed) return [];
+
+        FileStream? fs = _fileStream;
+        if (fs is not null)
+        {
+            lock (_rawBytesSync)
+            {
+                if (_rawBytes is not null) return _rawBytes;
+                if (_fileStream is not null)
+                {
+                    lock (_fileStream)
+                    {
+                        long len = _fileStream.Length;
+                        if (len <= 0 || len > int.MaxValue) return [];
+                        long savedPos = _fileStream.Position;
+                        byte[] buf = new byte[(int)len];
+                        _fileStream.Position = 0;
+                        int off = 0;
+                        while (off < buf.Length)
+                        {
+                            int n = _fileStream.Read(buf, off, buf.Length - off);
+                            if (n <= 0) break;
+                            off += n;
+                        }
+                        _fileStream.Position = savedPos;
+                        return off == buf.Length ? buf : buf[..off];
+                    }
+                }
+            }
+        }
+        return !string.IsNullOrEmpty(FilePath) && File.Exists(FilePath)
+            ? File.ReadAllBytes(FilePath)
+            : [];
+    }
+
+    private static FileStream? TryAcquireDeleteGuardStream(string? filePath)
+    {
+        if (!LockOpenFilesAgainstDelete || string.IsNullOrWhiteSpace(filePath) || !Path.IsPathRooted(filePath))
+            return null;
+        if (MainWindow.IsSyntheticOrTempPath(filePath))
+            return null;
+        try
+        {
+            if (!File.Exists(filePath)) return null;
+            // Read-only OS handle WITHOUT FileShare.Delete: Windows Explorer prompts "file is open in KoraKagaz"
+            // if the user attempts to delete/rename it while open, while other readers/in-place writers stay permitted.
+            return new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("PdfEngine", $"Could not acquire open-file delete guard for '{Path.GetFileName(filePath)}'", ex.Message);
+            return null;
+        }
+    }
+
+    public void ReleaseOpenFileLock()
+    {
+        lock (_lockHandleSync)
+        {
+            if (_deleteGuardStream is not null)
+            {
+                try { _deleteGuardStream.Dispose(); }
+                catch (Exception ex) { AppLogger.Warn("PdfEngine", "Delete guard dispose warning", ex.Message); }
+                _deleteGuardStream = null;
+            }
+        }
+    }
+
+    public void ReacquireOpenFileLock()
+    {
+        if (_disposed || _fileStream is not null) return;
+        lock (_lockHandleSync)
+        {
+            if (_disposed || _fileStream is not null) return;
+            if (!LockOpenFilesAgainstDelete)
+            {
+                if (_deleteGuardStream is not null)
+                {
+                    try { _deleteGuardStream.Dispose(); }
+                    catch (Exception ex) { AppLogger.Warn("PdfEngine", "Delete guard dispose warning", ex.Message); }
+                    _deleteGuardStream = null;
+                }
+                return;
+            }
+            if (_deleteGuardStream is null)
+                _deleteGuardStream = TryAcquireDeleteGuardStream(FilePath);
+        }
+    }
+
     public byte[] DetachFileStreamForOverwrite()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ReleaseOpenFileLock();
         byte[] bytes = RawBytes;
         if (bytes.Length == 0) return bytes;
         lock (PdfiumNative.SyncRoot)
         {
             if (!_disposed && _fileStream is not null)
             {
-                IntPtr newMem = Marshal.AllocHGlobal(bytes.Length);
+                SafeHGlobalBuffer newMem = SafeHGlobalBuffer.FromBytes(bytes);
                 IntPtr newDoc = IntPtr.Zero;
-                try
-                {
-                    Marshal.Copy(bytes, 0, newMem, bytes.Length);
-                    newDoc = PdfiumNative.FPDF_LoadMemDocument(newMem, bytes.Length, OpenedPassword);
-                }
-                catch
-                {
-                    Marshal.FreeHGlobal(newMem);
-                    throw;
-                }
+                try { newDoc = PdfiumNative.FPDF_LoadMemDocument(newMem.Pointer, bytes.Length, OpenedPassword); }
+                catch { newMem.Dispose(); throw; }
                 if (newDoc != IntPtr.Zero)
                 {
                     if (_formHandle != IntPtr.Zero) { PdfiumNative.FPDFDOC_ExitFormFillEnvironment(_formHandle); _formHandle = IntPtr.Zero; }
                     if (_formInfoPin.IsAllocated) _formInfoPin.Free();
                     if (_doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(_doc);
+                    _memBuf?.Dispose(); _memBuf = null;
                     if (_fileAccessPin.IsAllocated) _fileAccessPin.Free();
                     _getBlockKeepAlive = null;
                     FileStream fsToClose = _fileStream;
@@ -625,12 +772,13 @@ public sealed partial class PdfEngine : IDisposable
                         var ffi = new PdfiumNative.FPDF_FORMFILLINFO { version = 1 };
                         _formInfoPin = GCHandle.Alloc(ffi, GCHandleType.Pinned);
                         _formHandle = PdfiumNative.FPDFDOC_InitFormFillEnvironment(_doc, _formInfoPin.AddrOfPinnedObject());
+                if (_formHandle == IntPtr.Zero && _formInfoPin.IsAllocated) _formInfoPin.Free();
                     }
                 }
                 else
                 {
                     uint loadErr = PdfiumNative.FPDF_GetLastError();
-                    Marshal.FreeHGlobal(newMem);
+                    newMem.Dispose();
                     AppLogger.Error("PdfEngine", $"DetachFileStreamForOverwrite failed to reload memory PDF (PDFium error {loadErr})");
                     throw new InvalidOperationException($"Could not release file handle before saving (PDFium error {loadErr}). Try Save As instead.");
                 }
@@ -642,8 +790,14 @@ public sealed partial class PdfEngine : IDisposable
     public void RefreshDiskLastWriteUtc(string path)
     {
         try { DiskLastWriteUtc = File.Exists(path) ? File.GetLastWriteTimeUtc(path) : null; }
-        catch { DiskLastWriteUtc = null; }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("PdfEngine", "Could not read disk last-write timestamp", ex.Message);
+            DiskLastWriteUtc = null;
+        }
     }
+
+    internal void PreserveDiskLastWriteUtc(DateTime? utc) => DiskLastWriteUtc = utc;
 
     public byte[] RawBytes
     {
@@ -699,7 +853,7 @@ public sealed partial class PdfEngine : IDisposable
         long fileLength,
         string? openedPassword,
         IntPtr doc,
-        IntPtr memBuf,
+        SafeHGlobalBuffer? memBuf,
         FileStream? fileStream = null,
         GCHandle fileAccessPin = default,
         PdfiumNative.GetBlockCallback? getBlockKeepAlive = null,
@@ -710,11 +864,10 @@ public sealed partial class PdfEngine : IDisposable
     {
         FilePath = filePath;
         FileName = fileName;
+        LogPrivacy.Hide(fileName);
         _rawBytes = rawBytes;
         FileLength = fileLength;
-        ContentHash = !string.IsNullOrEmpty(precomputedHash)
-            ? precomputedHash
-            : (rawBytes is not null ? ComputeBytesSha256(rawBytes) : (File.Exists(filePath) ? ComputeFileSha256(filePath) : string.Empty));
+        _contentHash = !string.IsNullOrEmpty(precomputedHash) ? precomputedHash : null;
         RefreshDiskLastWriteUtc(filePath);
         OpenedPassword = openedPassword;
         _doc = doc;
@@ -736,6 +889,7 @@ public sealed partial class PdfEngine : IDisposable
                     var ffi = new PdfiumNative.FPDF_FORMFILLINFO { version = 1 };
                     _formInfoPin = GCHandle.Alloc(ffi, GCHandleType.Pinned);
                     _formHandle = PdfiumNative.FPDFDOC_InitFormFillEnvironment(_doc, _formInfoPin.AddrOfPinnedObject());
+                if (_formHandle == IntPtr.Zero && _formInfoPin.IsAllocated) _formInfoPin.Free();
                 }
                 PageCount = PdfiumNative.FPDF_GetPageCount(_doc);
                 if (knownPageSizes is not null && knownPageSizes.Count == PageCount)
@@ -755,10 +909,8 @@ public sealed partial class PdfEngine : IDisposable
                         IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, i);
                         if (page != IntPtr.Zero)
                         {
-                            double pw = PdfiumNative.FPDF_GetPageWidth(page);
-                            double ph = PdfiumNative.FPDF_GetPageHeight(page);
-                            sizes.Add(new PdfPageSize(pw > 0 ? pw : 612, ph > 0 ? ph : 792));
-                            PdfiumNative.FPDF_ClosePage(page);
+                            try { double pw = PdfiumNative.FPDF_GetPageWidth(page); double ph = PdfiumNative.FPDF_GetPageHeight(page); sizes.Add(new PdfPageSize(pw > 0 ? pw : 612, ph > 0 ? ph : 792)); }
+                            finally { PdfiumNative.FPDF_ClosePage(page); }
                         }
                         else
                         {
@@ -787,6 +939,8 @@ public sealed partial class PdfEngine : IDisposable
                     _layoutLru.AddLast(kvp.Key);
                 }
             }
+            foreach (var kvp in carryLayoutsFrom._pageCorners)
+                if (invalidatedPage < 0 || kvp.Key.Page != invalidatedPage) _pageCorners[kvp.Key] = kvp.Value;
         }
     }
 
@@ -807,7 +961,9 @@ public sealed partial class PdfEngine : IDisposable
             return OpenStreamingFile(filePath, fi.Length, password);
 
         byte[] bytes = File.ReadAllBytes(filePath);
-        return OpenBytes(bytes, filePath, Path.GetFileName(filePath), password);
+        PdfEngine eng = OpenBytes(bytes, filePath, Path.GetFileName(filePath), password);
+        eng.ReacquireOpenFileLock();
+        return eng;
     }
 
     private static PdfEngine OpenStreamingFile(string filePath, long fileLen, string? password)
@@ -817,7 +973,10 @@ public sealed partial class PdfEngine : IDisposable
         IntPtr doc = IntPtr.Zero;
         try
         {
-            fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.RandomAccess);
+            FileShare share = (LockOpenFilesAgainstDelete && !MainWindow.IsSyntheticOrTempPath(filePath))
+                ? FileShare.ReadWrite
+                : (FileShare.ReadWrite | FileShare.Delete);
+            fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, share, 65536, FileOptions.RandomAccess);
             byte[] scratch = new byte[65536];
             PdfiumNative.GetBlockCallback getBlock = (_, position, pBuf, size) =>
             {
@@ -842,8 +1001,9 @@ public sealed partial class PdfEngine : IDisposable
                         return 1;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    AppLogger.Warn("PDFium", "Reading a block of the open file failed; PDFium will treat it as unreadable", ex.Message);
                     return 0;
                 }
             };
@@ -868,11 +1028,12 @@ public sealed partial class PdfEngine : IDisposable
             {
                 if (err == FpdfErrPassword)
                     throw new PdfPasswordRequiredException();
-                throw new InvalidDataException($"Could not open PDF (PDFium error {err}).");
+                throw new InvalidDataException(DescribeOpenError(err));
             }
+            ThrowIfNoPages(doc);
 
             AppLogger.Action("Open", $"Opened '{Path.GetFileName(filePath)}' via zero-copy disk streaming ({fileLen / (1024.0 * 1024.0):0.0} MB)");
-            return new PdfEngine(filePath, Path.GetFileName(filePath), rawBytes: null, fileLength: fileLen, password, doc, IntPtr.Zero, fs, accessPin, getBlock);
+            return new PdfEngine(filePath, Path.GetFileName(filePath), rawBytes: null, fileLength: fileLen, password, doc, null, fs, accessPin, getBlock);
         }
         catch
         {
@@ -896,16 +1057,15 @@ public sealed partial class PdfEngine : IDisposable
         if (data.Length == 0)
             throw new InvalidDataException("PDF file is empty.");
 
-        IntPtr memBuf = Marshal.AllocHGlobal(data.Length);
+        SafeHGlobalBuffer memBuf = SafeHGlobalBuffer.FromBytes(data);
         IntPtr doc = IntPtr.Zero;
         try
         {
-            Marshal.Copy(data, 0, memBuf, data.Length);
             uint err = 0;
 
             lock (PdfiumNative.SyncRoot)
             {
-                doc = PdfiumNative.FPDF_LoadMemDocument(memBuf, data.Length, password);
+                doc = PdfiumNative.FPDF_LoadMemDocument(memBuf.Pointer, data.Length, password);
                 if (doc == IntPtr.Zero)
                     err = PdfiumNative.FPDF_GetLastError();
             }
@@ -914,8 +1074,9 @@ public sealed partial class PdfEngine : IDisposable
             {
                 if (err == FpdfErrPassword)
                     throw new PdfPasswordRequiredException();
-                throw new InvalidDataException($"Could not open PDF (PDFium error {err}).");
+                throw new InvalidDataException(DescribeOpenError(err));
             }
+            ThrowIfNoPages(doc);
 
             return new PdfEngine(filePath, fileName, data, data.LongLength, password, doc, memBuf, knownPageSizes: knownPageSizes, carryLayoutsFrom: carryLayoutsFrom, invalidatedPage: invalidatedPage);
         }
@@ -923,7 +1084,7 @@ public sealed partial class PdfEngine : IDisposable
         {
             if (doc != IntPtr.Zero)
                 lock (PdfiumNative.SyncRoot) { PdfiumNative.FPDF_CloseDocument(doc); }
-            Marshal.FreeHGlobal(memBuf);
+            memBuf.Dispose();
             throw;
         }
     }
@@ -932,27 +1093,66 @@ public sealed partial class PdfEngine : IDisposable
     public PageCoordMap GetPageCoordMap(int pageIndex, double dipWidth, double dipHeight, int rotationSteps)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        int rot = NormalizeRot(rotationSteps);
-        int sw = Math.Max(10, (int)Math.Round(dipWidth * CoordScale));
-        int sh = Math.Max(10, (int)Math.Round(dipHeight * CoordScale));
-
+        if (TryGetPageCoordMap(pageIndex, dipWidth, dipHeight, rotationSteps, out PageCoordMap map)) return map;
         lock (PdfiumNative.SyncRoot)
         {
             if (_disposed) return default;
             IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, pageIndex);
             if (page == IntPtr.Zero) return default;
-            try
-            {
-                PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, rot, 0, 0, out double ox, out double oy);
-                PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, rot, sw, 0, out double xx, out double xy);
-                PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, rot, 0, sh, out double yx, out double yy);
-                return new PageCoordMap(dipWidth, dipHeight, new Point(ox, oy), new Point(xx, xy), new Point(yx, yy));
-            }
-            finally
-            {
-                PdfiumNative.FPDF_ClosePage(page);
-            }
+            try { KeepCorners(page, pageIndex, NormalizeRot(rotationSteps)); }
+            finally { PdfiumNative.FPDF_ClosePage(page); }
         }
+        TryGetPageCoordMap(pageIndex, dipWidth, dipHeight, rotationSteps, out map);
+        return map;
+    }
+
+    /// <summary>A place on the page as it is seen, in points from the upper left corner, in the units of the file. The page may be stored sideways or cut out of a bigger sheet.</summary>
+    public PdfRect SeenToPdf(int pageIndex, Rect seen)
+    {
+        PageCoordMap map = GetPageCoordMap(pageIndex, PageSizes[pageIndex].WidthPt, PageSizes[pageIndex].HeightPt, 0);
+        Point a = map.DipToPdf(seen.TopLeft), b = map.DipToPdf(seen.BottomRight);
+        return new PdfRect(Math.Min(a.X, b.X), Math.Max(a.Y, b.Y), Math.Max(a.X, b.X), Math.Min(a.Y, b.Y));
+    }
+
+    /// <summary>The same for a box given by its distance from the left and lower edge, as seen.</summary>
+    public PdfRect SeenToPdf(int pageIndex, double left, double bottom, double width, double height) =>
+        SeenToPdf(pageIndex, new Rect(left, PageSizes[pageIndex].HeightPt - bottom - height, width, height));
+
+    /// <summary>The way back: where something in the file is seen on the page.</summary>
+    public Rect PdfToSeen(int pageIndex, PdfRect r) =>
+        GetPageCoordMap(pageIndex, PageSizes[pageIndex].WidthPt, PageSizes[pageIndex].HeightPt, 0).PdfRectToDip(r);
+
+    /// <summary>A box of this size around a point, both as seen, moved inwards so that it stays on the page.</summary>
+    public PdfRect PlaceOnPage(int pageIndex, Point seenCentre, double width, double height, double edge)
+    {
+        PdfPageSize page = PageSizes[pageIndex];
+        return SeenToPdf(pageIndex, new Rect(
+            Math.Clamp(seenCentre.X - width * 0.5, edge, Math.Max(edge, page.WidthPt - width - edge)),
+            Math.Clamp(seenCentre.Y - height * 0.5, edge, Math.Max(edge, page.HeightPt - height - edge)), width, height));
+    }
+
+    public Point PdfToSeen(int pageIndex, Point pdf) =>
+        GetPageCoordMap(pageIndex, PageSizes[pageIndex].WidthPt, PageSizes[pageIndex].HeightPt, 0).PdfToDip(pdf.X, pdf.Y);
+
+    // The corners of a page in PDF units. They do not depend on the zoom, and every drawing of a page leaves them here.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(int Page, int Rot), (Point O, Point X, Point Y)> _pageCorners = new();
+
+    /// <summary>Never waits and never reads the page: false if the page was not drawn yet. Reading one page can take a second, so the interface asks here.</summary>
+    public bool TryGetPageCoordMap(int pageIndex, double dipWidth, double dipHeight, int rotationSteps, out PageCoordMap map)
+    {
+        bool known = _pageCorners.TryGetValue((pageIndex, NormalizeRot(rotationSteps)), out var at);
+        map = known ? new PageCoordMap(dipWidth, dipHeight, at.O, at.X, at.Y) : default;
+        return known;
+    }
+
+    private void KeepCorners(IntPtr page, int pageIndex, int rot)
+    {
+        if (_pageCorners.ContainsKey((pageIndex, rot))) return;
+        const int Side = 1_000_000;
+        PdfiumNative.FPDF_DeviceToPage(page, 0, 0, Side, Side, rot, 0, 0, out double ox, out double oy);
+        PdfiumNative.FPDF_DeviceToPage(page, 0, 0, Side, Side, rot, Side, 0, out double xx, out double xy);
+        PdfiumNative.FPDF_DeviceToPage(page, 0, 0, Side, Side, rot, 0, Side, out double yx, out double yy);
+        _pageCorners[(pageIndex, rot)] = (new Point(ox, oy), new Point(xx, xy), new Point(yx, yy));
     }
 
     /// <summary>Lock-free UI-thread lookup so hover/scroll never blocks waiting on background PDFium rendering.</summary>
@@ -1138,6 +1338,10 @@ public sealed partial class PdfEngine : IDisposable
     }
 
     /// <summary>Normalizes embedded PDF/PostScript font names (e.g. BCDEEE+TimesNewRomanPS-BoldMT) to clean Windows Word font families.</summary>
+    /// <summary>Fonts whose letters are bars. Taken over as letters, a bar code would be lost.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"3 ?of ?9|code ?-?(39|93|128)|bar ?code|\bEAN|IDAutomation|\bQR", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    internal static partial System.Text.RegularExpressions.Regex BarCodeFont();
+
     internal static string NormalizeFontFamily(string rawPdfFont)
     {
         if (string.IsNullOrWhiteSpace(rawPdfFont)) return "Calibri";
@@ -1177,35 +1381,35 @@ public sealed partial class PdfEngine : IDisposable
         s = s.TrimEnd('-', '_', ' ');
 
         string compact = s.Replace(" ", "").Replace("-", "").Replace("_", "").ToLowerInvariant();
-        if (compact.StartsWith("timesnewroman") || compact is "times" or "timesroman" or "nimbusromno9l" or "liberationserif" or "freeserif" or "dejavuserif" or "notoserif")
+        if (compact.StartsWith("timesnewroman", StringComparison.Ordinal) || compact is "times" or "timesroman" or "nimbusromno9l" or "liberationserif" or "freeserif" or "dejavuserif" or "notoserif")
             return "Times New Roman";
-        if (compact.StartsWith("helvetica") || compact.StartsWith("nimbussan"))
+        if (compact.StartsWith("helvetica", StringComparison.Ordinal) || compact.StartsWith("nimbussan", StringComparison.Ordinal))
             return "Helvetica";
-        if (compact.StartsWith("arial") || compact.StartsWith("liberationsans") || compact.StartsWith("freesans") || compact.StartsWith("dejavusans") || compact.StartsWith("roboto") || compact.StartsWith("opensans") || compact.StartsWith("lato") || compact.StartsWith("inter") || compact.StartsWith("notosans") || compact.StartsWith("arimo") || compact.StartsWith("carlito"))
-            return compact.StartsWith("carlito") ? "Calibri" : "Arial";
-        if (compact.StartsWith("caladea") || compact.StartsWith("cambria")) return "Cambria";
-        if (compact.StartsWith("tinos")) return "Times New Roman";
-        if (compact.StartsWith("cousine") || compact.StartsWith("liberationmono") || compact.StartsWith("dejavusansmono") || compact.StartsWith("nimbusmono"))
+        if (compact.StartsWith("arial", StringComparison.Ordinal) || compact.StartsWith("liberationsans", StringComparison.Ordinal) || compact.StartsWith("freesans", StringComparison.Ordinal) || compact.StartsWith("dejavusans", StringComparison.Ordinal) || compact.StartsWith("roboto", StringComparison.Ordinal) || compact.StartsWith("opensans", StringComparison.Ordinal) || compact.StartsWith("lato", StringComparison.Ordinal) || compact.StartsWith("inter", StringComparison.Ordinal) || compact.StartsWith("notosans", StringComparison.Ordinal) || compact.StartsWith("arimo", StringComparison.Ordinal) || compact.StartsWith("carlito", StringComparison.Ordinal))
+            return compact.StartsWith("carlito", StringComparison.Ordinal) ? "Calibri" : "Arial";
+        if (compact.StartsWith("caladea", StringComparison.Ordinal) || compact.StartsWith("cambria", StringComparison.Ordinal)) return "Cambria";
+        if (compact.StartsWith("tinos", StringComparison.Ordinal)) return "Times New Roman";
+        if (compact.StartsWith("cousine", StringComparison.Ordinal) || compact.StartsWith("liberationmono", StringComparison.Ordinal) || compact.StartsWith("dejavusansmono", StringComparison.Ordinal) || compact.StartsWith("nimbusmono", StringComparison.Ordinal))
             return "Courier New";
-        if (compact.StartsWith("calibri")) return "Calibri";
-        if (compact.StartsWith("cambria")) return "Cambria";
-        if (compact.StartsWith("georgia")) return "Georgia";
-        if (compact.StartsWith("garamond")) return "Garamond";
-        if (compact.StartsWith("bookantiqua")) return "Book Antiqua";
-        if (compact.StartsWith("bookmanoldstyle") || compact.StartsWith("bookman")) return "Bookman Old Style";
-        if (compact.StartsWith("palatino")) return "Palatino Linotype";
-        if (compact.StartsWith("courier")) return "Courier New";
-        if (compact.StartsWith("consolas")) return "Consolas";
-        if (compact.StartsWith("segoeui")) return "Segoe UI";
-        if (compact.StartsWith("tahoma")) return "Tahoma";
-        if (compact.StartsWith("verdana")) return "Verdana";
-        if (compact.StartsWith("trebuchet")) return "Trebuchet MS";
-        if (compact.StartsWith("centurygothic")) return "Century Gothic";
-        if (compact.StartsWith("centuryschoolbook") || compact == "century") return "Century";
-        if (compact.StartsWith("aptos")) return "Aptos";
-        if (compact.StartsWith("mangal")) return "Mangal";
-        if (compact.StartsWith("nirmala")) return "Nirmala UI";
-        if (compact.StartsWith("symbol")) return "Symbol";
+        if (compact.StartsWith("calibri", StringComparison.Ordinal)) return "Calibri";
+        if (compact.StartsWith("cambria", StringComparison.Ordinal)) return "Cambria";
+        if (compact.StartsWith("georgia", StringComparison.Ordinal)) return "Georgia";
+        if (compact.StartsWith("garamond", StringComparison.Ordinal)) return "Garamond";
+        if (compact.StartsWith("bookantiqua", StringComparison.Ordinal)) return "Book Antiqua";
+        if (compact.StartsWith("bookmanoldstyle", StringComparison.Ordinal) || compact.StartsWith("bookman", StringComparison.Ordinal)) return "Bookman Old Style";
+        if (compact.StartsWith("palatino", StringComparison.Ordinal)) return "Palatino Linotype";
+        if (compact.StartsWith("courier", StringComparison.Ordinal)) return "Courier New";
+        if (compact.StartsWith("consolas", StringComparison.Ordinal)) return "Consolas";
+        if (compact.StartsWith("segoeui", StringComparison.Ordinal)) return "Segoe UI";
+        if (compact.StartsWith("tahoma", StringComparison.Ordinal)) return "Tahoma";
+        if (compact.StartsWith("verdana", StringComparison.Ordinal)) return "Verdana";
+        if (compact.StartsWith("trebuchet", StringComparison.Ordinal)) return "Trebuchet MS";
+        if (compact.StartsWith("centurygothic", StringComparison.Ordinal)) return "Century Gothic";
+        if (compact.StartsWith("centuryschoolbook", StringComparison.Ordinal) || compact == "century") return "Century";
+        if (compact.StartsWith("aptos", StringComparison.Ordinal)) return "Aptos";
+        if (compact.StartsWith("mangal", StringComparison.Ordinal)) return "Mangal";
+        if (compact.StartsWith("nirmala", StringComparison.Ordinal)) return "Nirmala UI";
+        if (compact.StartsWith("symbol", StringComparison.Ordinal)) return "Symbol";
 
         // Split CamelCase cleanly (e.g. "FranklinGothic" -> "Franklin Gothic")
         var sb = new StringBuilder(s.Length + 4);
@@ -1223,6 +1427,8 @@ public sealed partial class PdfEngine : IDisposable
     /// <summary>
     /// Extracts visually positioned text spans with exact PDFium stream spacing, real normalized FontName,
     /// font size, bold/italic/underline flags, and fill color for high-fidelity Word/Excel conversion.
+    /// Slanted text such as a diagonal watermark comes as pieces of its own, marked <see cref="StyledTextSpan.Slanted"/>,
+    /// because its letters lie between the letters of the table below it.
     /// </summary>
     public List<StyledTextSpan> GetStyledTextRuns(int pageIndex, PageVectorGraphics? vectors = null)
     {
@@ -1292,6 +1498,12 @@ public sealed partial class PdfEngine : IDisposable
                 string curColor = "1F1F1F";
                 double prevVR = double.MinValue;
                 bool pendingSpace = false;
+                var slanted = new StringBuilder();
+                double sL = 0, sR = 0, sB = 0, sT = 0, sSize = 0, sTurn = 0, sAcross = 0;
+                string sFont = "Arial";
+                bool sBold = false;
+                bool sideNotes = HasSideNotes(textPage, count, pageRot);
+                string sColor = "";
                 byte[] fontBuf = new byte[128];
 
                 void Flush()
@@ -1299,11 +1511,18 @@ public sealed partial class PdfEngine : IDisposable
                     string txt = sb.ToString().Trim();
                     if (txt.Length > 0 && curR > curL)
                     {
-                        bool isUnderline = visHLines is not null && HasUnderlineSegment(visHLines, curVL, curVR, curVB, curVT);
+                        bool isUnderline = visHLines is not null && HasUnderlineSegment(visHLines, curVL, curVR, curVB, curVBaseY);
                         spans.Add(new StyledTextSpan(curL, curR, curB, curT, txt, curFont, curFontSize, curBold, curItalic, isUnderline, curColor, curBaseY, curBaseX));
                     }
                     sb.Clear();
                     pendingSpace = false;
+                }
+
+                void FlushSlanted()
+                {
+                    string txt = slanted.ToString().Trim();
+                    if (txt.Length > 0) spans.Add(new StyledTextSpan(sL, sR, sB, sT, txt, sFont, sSize, sBold, false, false, sColor, Slanted: true, Turn: sTurn));
+                    slanted.Clear();
                 }
 
                 for (int i = 0; i < count; i++)
@@ -1318,10 +1537,35 @@ public sealed partial class PdfEngine : IDisposable
                     if (cp == ' ' || cp == '\t' || cp == 0x00A0)
                     {
                         if (sb.Length > 0) pendingSpace = true;
+                        if (slanted.Length > 0 && slanted[^1] != ' ') slanted.Append(' ');
                         continue;
                     }
 
                     bool ok = PdfiumNative.FPDFText_GetCharBox(textPage, i, out double l, out double r, out double b, out double t);
+                    float angle = PdfiumNative.FPDFText_GetCharAngle(textPage, i);
+                    if (IsSlanted(angle) || sideNotes && Quarter(angle, pageRot) != 0)
+                    {
+                        if (!ok) continue;
+                        Flush();
+                        prevVR = double.MinValue;
+                        double size = PdfiumNative.FPDFText_GetFontSize(textPage, i);
+                        if (PdfiumNative.FPDFText_GetMatrix(textPage, i, out var sm) && size * Math.Sqrt((double)sm.C * sm.C + (double)sm.D * sm.D) is > 2 and < 800 and double real) size = real;
+                        double across = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double sox, out double soy) ? sox * Math.Sin(angle) + soy * Math.Cos(angle) : sAcross;
+                        string ink = PdfiumNative.FPDFText_GetFillColor(textPage, i, out uint sr, out uint sg, out uint sbl, out _) ? $"{sr:X2}{sg:X2}{sbl:X2}" : "1F1F1F";
+                        double reach = Math.Max(size, Math.Max(r - l, t - b)) * 2.5;
+                        if (slanted.Length > 0 && (ink != sColor || Math.Abs(size - sSize) > 1 || Math.Abs(across - sAcross) > size * 0.6 || l > sR + reach || r < sL - reach || b > sT + reach || t < sB - reach)) FlushSlanted();
+                        if (slanted.Length == 0)
+                        {
+                            (sL, sR, sB, sT, sSize, sColor, sAcross) = (l, r, b, t, size, ink, across);
+                            sTurn = ((angle * 180 / Math.PI + 90 * pageRot) % 360 + 360) % 360;
+                            uint n = PdfiumNative.FPDFText_GetFontInfo(textPage, i, fontBuf, (uint)fontBuf.Length, out _);
+                            string name = n > 1 ? Encoding.UTF8.GetString(fontBuf, 0, (int)Math.Min(n, (uint)fontBuf.Length)).TrimEnd('\0') : "Arial";
+                            (sFont, sBold) = (NormalizeFontFamily(name), name.Contains("Bold", StringComparison.OrdinalIgnoreCase));
+                        }
+                        else (sL, sR, sB, sT) = (Math.Min(sL, l), Math.Max(sR, r), Math.Min(sB, b), Math.Max(sT, t));
+                        slanted.Append(cp <= char.MaxValue ? ((char)cp).ToString() : cp <= 0x10FFFF ? char.ConvertFromUtf32((int)cp) : "");
+                        continue;
+                    }
                     if (!ok || r <= l + 0.02 || t <= b + 0.02) continue;
                     bool hasOrig = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double ox, out double oy);
                     double baseX = hasOrig ? ox : l;
@@ -1358,12 +1602,12 @@ public sealed partial class PdfEngine : IDisposable
                             }
                         }
                     }
-                    catch (EntryPointNotFoundException) { }
+                    catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
                     if (fontSize < 3.0 || fontSize > 144.0) fontSize = Math.Max(6.0, visualGlyphH * 1.25);
 
                     int charWeight = -1;
                     try { charWeight = PdfiumNative.FPDFText_GetFontWeight(textPage, i); }
-                    catch (EntryPointNotFoundException) { }
+                    catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
 
                     string fontFamily = "Calibri";
                     bool isBold = charWeight >= 600;
@@ -1450,6 +1694,7 @@ public sealed partial class PdfEngine : IDisposable
                 }
 
                 Flush();
+                FlushSlanted();
                 return spans;
             }
             finally
@@ -1458,6 +1703,29 @@ public sealed partial class PdfEngine : IDisposable
                 PdfiumNative.FPDF_ClosePage(page);
             }
         }
+    }
+
+    /// <summary>More than 12 degrees off any upright direction. Recognised text on a crooked scan stays below that.</summary>
+    private static bool IsSlanted(float angle)
+    {
+        if (angle < 0) return false; // PDFium could not tell
+        double quarter = Math.PI / 2, off = angle % quarter;
+        return Math.Min(off, quarter - off) > 12 * Math.PI / 180;
+    }
+
+    /// <summary>0 when a letter stands upright on the page as it is seen, else the number of quarter turns.</summary>
+    private static int Quarter(float angle, int pageRotation) => angle < 0 ? 0 : ((int)Math.Round(angle / (Math.PI / 2)) + pageRotation) % 4;
+
+    /// <summary>Some text on an otherwise upright page stands on its side, for instance in the margin.</summary>
+    private static bool HasSideNotes(IntPtr textPage, int count, int pageRotation)
+    {
+        int turned = 0, upright = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (PdfiumNative.FPDFText_GetUnicode(textPage, i) <= ' ') continue;
+            if (Quarter(PdfiumNative.FPDFText_GetCharAngle(textPage, i), pageRotation) == 0) upright++; else turned++;
+        }
+        return turned > 0 && turned < upright;
     }
 
     private static bool CrossesVerticalDivider(List<VectorVLine> vLines, double prevR, double nextL, double minB, double maxT)
@@ -1475,7 +1743,7 @@ public sealed partial class PdfEngine : IDisposable
         return false;
     }
 
-    private static bool HasUnderlineSegment(List<VectorHLine> hLines, double l, double r, double b, double t)
+    private static bool HasUnderlineSegment(List<VectorHLine> hLines, double l, double r, double b, double baseline)
     {
         double w = r - l;
         if (w < 6.0) return false;
@@ -1484,7 +1752,8 @@ public sealed partial class PdfEngine : IDisposable
             if (hl.Thickness > 2.0) continue;
             // Underline sits within 0.2..3.5pt below text bottom and spans most of the run (not a full-width table rule)
             double dy = b - hl.Y;
-            if (dy < -1.0 || dy > 3.5) continue;
+            // Letters like g reach below the line, so the baseline counts too
+            if ((dy < -1.0 || dy > 3.5) && baseline - hl.Y is < 0.2 or > 3.5) continue;
             double overlap = Math.Min(r, hl.X2) - Math.Max(l, hl.X1);
             double lineLen = hl.X2 - hl.X1;
             if (overlap >= w * 0.80 && lineLen <= w * 1.45)
@@ -1509,12 +1778,14 @@ public sealed partial class PdfEngine : IDisposable
             try
             {
                 int objCount = PdfiumNative.FPDFPage_CountObjects(page);
+                PdfRect area = PdfiumNative.FPDF_GetPageBoundingBox(page, out var box) ? new PdfRect(box.Left, box.Top, box.Right, box.Bottom) : new PdfRect(-1e6, 1e6, 1e6, -1e6);
                 for (int i = 0; i < objCount; i++)
                 {
                     IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
                     if (obj == IntPtr.Zero) continue;
-                    InspectVectorObjectLocked(obj, PdfiumNative.FS_MATRIX.Identity, hLines, vLines, fillRects, depth: 0);
+                    InspectVectorObjectLocked(obj, PdfiumNative.FS_MATRIX.Identity, hLines, vLines, fillRects, depth: 0, area);
                 }
+                if (fillRects.Any(IsNearlyBlack)) UseSeenColoursLocked(page, fillRects);
             }
             finally
             {
@@ -1525,15 +1796,91 @@ public sealed partial class PdfEngine : IDisposable
         return new PageVectorGraphics(hLines, vLines, fillRects);
     }
 
+    private static bool IsNearlyBlack(VectorFillRect f) => f.FillHex.Length == 6 && f.FillHex[0] <= '2' && f.FillHex[2] <= '2' && f.FillHex[4] <= '2';
+
+    /// <summary>PDFium reports an area filled with a pattern as black. Black areas get the colour that is really seen; white ones are none.</summary>
+    private static void UseSeenColoursLocked(IntPtr page, List<VectorFillRect> fills)
+    {
+        int w = Math.Clamp((int)PdfiumNative.FPDF_GetPageWidth(page), 1, 2000), h = Math.Clamp((int)PdfiumNative.FPDF_GetPageHeight(page), 1, 2000);
+        IntPtr bmp = PdfiumNative.FPDFBitmap_Create(w, h, 0);
+        if (bmp == IntPtr.Zero) return;
+        try
+        {
+            PdfiumNative.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);
+            PdfiumNative.FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, 0);
+            IntPtr px = PdfiumNative.FPDFBitmap_GetBuffer(bmp);
+            int stride = PdfiumNative.FPDFBitmap_GetStride(bmp);
+            for (int i = fills.Count - 1; i >= 0; i--)
+            {
+                if (!IsNearlyBlack(fills[i])) continue;
+                var seen = new Dictionary<int, int>();
+                for (int s = 0; s < 225; s++)
+                {
+                    double x = fills[i].Left + (fills[i].Right - fills[i].Left) * (s % 15 + 0.5) / 15, y = fills[i].Bottom + (fills[i].Top - fills[i].Bottom) * (s / 15 + 0.5) / 15;
+                    if (!PdfiumNative.FPDF_PageToDevice(page, 0, 0, w, h, 0, x, y, out int dx, out int dy) || dx < 0 || dy < 0 || dx >= w || dy >= h) continue;
+                    int colour = Marshal.ReadInt32(px, dy * stride + dx * 4) & 0xFFFFFF;
+                    seen[colour] = seen.GetValueOrDefault(colour) + 1;
+                }
+                if (seen.Count == 0) continue;
+                int most = seen.MaxBy(p => p.Value).Key;
+                if ((most >> 16) > 248 && (most >> 8 & 255) > 248 && (most & 255) > 248) fills.RemoveAt(i);
+                else fills[i] = fills[i] with { FillHex = most.ToString("X6", CultureInfo.InvariantCulture) };
+            }
+        }
+        finally { PdfiumNative.FPDFBitmap_Destroy(bmp); }
+    }
+
+    /// <summary>The part of <paramref name="area"/> in which the object can be seen. Web browsers draw a long page whole on every PDF page and cut it.</summary>
+    private static PdfRect VisibleAreaLocked(IntPtr obj, PdfiumNative.FS_MATRIX parentMat, PdfRect area)
+    {
+        IntPtr clip = PdfiumNative.FPDFPageObj_GetClipPath(obj);
+        int paths = clip == IntPtr.Zero ? 0 : PdfiumNative.FPDFClipPath_CountPaths(clip);
+        for (int p = 0; p < paths && p < 64; p++)
+        {
+            double l = double.MaxValue, b = double.MaxValue, r = double.MinValue, t = double.MinValue;
+            int count = PdfiumNative.FPDFClipPath_CountPathSegments(clip, p);
+            if (count is < 2 or > 5000) continue;
+            for (int s = 0; s < count; s++)
+            {
+                IntPtr seg = PdfiumNative.FPDFClipPath_GetPathSegment(clip, p, s);
+                if (seg == IntPtr.Zero || !PdfiumNative.FPDFPathSegment_GetPoint(seg, out float x, out float y)) continue;
+                (double px, double py) = parentMat.Transform(x, y);
+                (l, b, r, t) = (Math.Min(l, px), Math.Min(b, py), Math.Max(r, px), Math.Max(t, py));
+            }
+            if (l <= r) area = new PdfRect(Math.Max(area.Left, l), Math.Min(area.Top, t), Math.Min(area.Right, r), Math.Max(area.Bottom, b));
+        }
+        return area;
+    }
+
     private static void InspectVectorObjectLocked(
         IntPtr obj,
         PdfiumNative.FS_MATRIX parentMat,
         List<VectorHLine> hLines,
         List<VectorVLine> vLines,
         List<VectorFillRect> fillRects,
-        int depth)
+        int depth,
+        PdfRect area)
     {
         if (depth > 4) return;
+        area = VisibleAreaLocked(obj, parentMat, area);
+        // Rules on the very edge still count
+        double areaL = area.Left - 1, areaR = area.Right + 1, areaB = area.Bottom - 1, areaT = area.Top + 1;
+        if (areaL >= areaR || areaB >= areaT) return;
+        void AddH(VectorHLine h)
+        {
+            (double x1, double x2) = (Math.Max(h.X1, areaL), Math.Min(h.X2, areaR));
+            if (x2 - x1 >= 3.5 && h.Y >= areaB && h.Y <= areaT) hLines.Add(h with { X1 = x1, X2 = x2 });
+        }
+        void AddV(VectorVLine v)
+        {
+            (double y1, double y2) = (Math.Max(v.Y1, areaB), Math.Min(v.Y2, areaT));
+            if (y2 - y1 >= 3.5 && v.X >= areaL && v.X <= areaR) vLines.Add(v with { Y1 = y1, Y2 = y2 });
+        }
+        void AddFill(VectorFillRect f)
+        {
+            (double l, double b, double r, double t) = (Math.Max(f.Left, area.Left), Math.Max(f.Bottom, area.Bottom), Math.Min(f.Right, area.Right), Math.Min(f.Top, area.Top));
+            if (r - l >= 3 && t - b >= 3) fillRects.Add(f with { Left = l, Bottom = b, Right = r, Top = t });
+        }
         int type = PdfiumNative.FPDFPageObj_GetType(obj);
 
         if (type == PdfiumNative.FPDF_PAGEOBJ_FORM)
@@ -1544,7 +1891,7 @@ public sealed partial class PdfEngine : IDisposable
             {
                 IntPtr child = PdfiumNative.FPDFFormObj_GetObject(obj, i);
                 if (child != IntPtr.Zero)
-                    InspectVectorObjectLocked(child, fm, hLines, vLines, fillRects, depth + 1);
+                    InspectVectorObjectLocked(child, fm, hLines, vLines, fillRects, depth + 1, area);
             }
             return;
         }
@@ -1586,9 +1933,9 @@ public sealed partial class PdfEngine : IDisposable
                 double dx = Math.Abs(x2 - x1);
                 double dy = Math.Abs(y2 - y1);
                 if (dy <= 1.2 && dx >= 3.5)
-                    hLines.Add(new VectorHLine(Math.Min(x1, x2), Math.Max(x1, x2), (y1 + y2) * 0.5, 0.75, strokeHex));
+                    AddH(new VectorHLine(Math.Min(x1, x2), Math.Max(x1, x2), (y1 + y2) * 0.5, 0.75, strokeHex));
                 else if (dx <= 1.2 && dy >= 3.5)
-                    vLines.Add(new VectorVLine((x1 + x2) * 0.5, Math.Min(y1, y2), Math.Max(y1, y2), 0.75, strokeHex));
+                    AddV(new VectorVLine((x1 + x2) * 0.5, Math.Min(y1, y2), Math.Max(y1, y2), 0.75, strokeHex));
             }
 
             void FinalizeSubPath()
@@ -1611,11 +1958,11 @@ public sealed partial class PdfEngine : IDisposable
                     if (fillVisible)
                     {
                         if (h <= 3.0 && w >= 6.0)
-                            hLines.Add(new VectorHLine(minX, maxX, (minY + maxY) * 0.5, Math.Max(0.5, h), fillHex));
+                            AddH(new VectorHLine(minX, maxX, (minY + maxY) * 0.5, Math.Max(0.5, h), fillHex));
                         else if (w <= 3.0 && h >= 3.5)
-                            vLines.Add(new VectorVLine((minX + maxX) * 0.5, minY, maxY, Math.Max(0.5, w), fillHex));
+                            AddV(new VectorVLine((minX + maxX) * 0.5, minY, maxY, Math.Max(0.5, w), fillHex));
                         else if (w >= 12.0 && h >= 4.0)
-                            fillRects.Add(new VectorFillRect(minX, minY, maxX, maxY, fillHex));
+                            AddFill(new VectorFillRect(minX, minY, maxX, maxY, fillHex));
                     }
                 }
                 subPoints.Clear();
@@ -1663,9 +2010,41 @@ public sealed partial class PdfEngine : IDisposable
         else if (fillVisible && depth == 0 && PdfiumNative.FPDFPageObj_GetBounds(obj, out float bl, out float bb, out float br, out float bt))
         {
             double w = br - bl, h = bt - bb;
-            if (h <= 3.0 && w >= 6.0) hLines.Add(new VectorHLine(bl, br, (bb + bt) * 0.5, Math.Max(0.5, h), fillHex));
-            else if (w <= 3.0 && h >= 3.5) vLines.Add(new VectorVLine((bl + br) * 0.5, bb, bt, Math.Max(0.5, w), fillHex));
-            else if (w >= 12.0 && h >= 8.0) fillRects.Add(new VectorFillRect(bl, bb, br, bt, fillHex));
+            if (h <= 3.0 && w >= 6.0) AddH(new VectorHLine(bl, br, (bb + bt) * 0.5, Math.Max(0.5, h), fillHex));
+            else if (w <= 3.0 && h >= 3.5) AddV(new VectorVLine((bl + br) * 0.5, bb, bt, Math.Max(0.5, w), fillHex));
+            else if (w >= 12.0 && h >= 8.0) AddFill(new VectorFillRect(bl, bb, br, bt, fillHex));
+        }
+    }
+
+    /// <summary>True when one picture covers the page, as on a scan.</summary>
+    public bool IsScan(int pageIndex) => ReadPictures(pageIndex).Covered >= 0.8;
+
+    /// <summary>What share of the page is pictures, how sharp the largest is, and whether they are all pure black and white.</summary>
+    public (double Covered, double Dpi, bool BlackAndWhite) ReadPictures(int pageIndex)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (PdfiumNative.SyncRoot)
+        {
+            IntPtr page = _disposed ? IntPtr.Zero : PdfiumNative.FPDF_LoadPage(_doc, pageIndex);
+            if (page == IntPtr.Zero) return (0, 0, false);
+            try
+            {
+                double area = PdfiumNative.FPDF_GetPageWidth(page) * PdfiumNative.FPDF_GetPageHeight(page), covered = 0, dpi = 0, largest = 0;
+                bool bilevel = true;
+                for (int i = PdfiumNative.FPDFPage_CountObjects(page) - 1; i >= 0; i--)
+                {
+                    IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
+                    if (PdfiumNative.FPDFPageObj_GetType(obj) == PdfiumNative.FPDF_PAGEOBJ_IMAGE && PdfiumNative.FPDFPageObj_GetBounds(obj, out float l, out float b, out float r, out float t))
+                    {
+                        covered += (double)(r - l) * (t - b);
+                        if (!PdfiumNative.FPDFImageObj_GetImageMetadata(obj, page, out var about)) { bilevel = false; continue; }
+                        if ((double)(r - l) * (t - b) is var size && size > largest) { largest = size; dpi = Math.Max(about.HorizontalDpi, about.VerticalDpi); }
+                        bilevel &= about.BitsPerPixel == 1;
+                    }
+                }
+                return (covered / Math.Max(1, area), dpi, bilevel && covered > 0);
+            }
+            finally { PdfiumNative.FPDF_ClosePage(page); }
         }
     }
 
@@ -1876,6 +2255,21 @@ public sealed partial class PdfEngine : IDisposable
         }
     }
 
+    /// <summary>Plain-language reason for a failed open: what happened and what to do next.</summary>
+    private static void ThrowIfNoPages(IntPtr doc)
+    {
+        lock (PdfiumNative.SyncRoot)
+            if (PdfiumNative.FPDF_GetPageCount(doc) > 0) return;
+        throw new InvalidDataException("No pages can be found in this PDF. It is probably damaged. Ask the sender for a fresh copy, or download it again.");
+    }
+
+    private static string DescribeOpenError(uint err) => err switch
+    {
+        3 => "This file is damaged or is not really a PDF, so it cannot be opened. Ask the sender for a fresh copy, or download it again. (PDFium error 3)",
+        5 => "This PDF is protected with a security method that KoraKagaz does not support. Open it in the program that created it and save a copy without that protection. (PDFium error 5)",
+        _ => $"This PDF could not be opened. Close other programs that may be using it and try again. (PDFium error {err})"
+    };
+
     public string GetPageText(int pageIndex)
     {
         int total = GetPageCharCount(pageIndex);
@@ -1909,7 +2303,7 @@ public sealed partial class PdfEngine : IDisposable
                 var buf = new ushort[len + 2];
                 int written = PdfiumNative.FPDFText_GetText(textPage, start, len, buf);
                 if (written <= 1) return string.Empty;
-                return Utf16BufferToString(buf, written - 1).TrimEnd('\0');
+                return Utf16BufferToString(buf, written - 1).TrimEnd('\0').Replace('\u00A0', ' ');
             }
             finally
             {
@@ -1949,7 +2343,7 @@ public sealed partial class PdfEngine : IDisposable
                 var buf = new ushort[needed + 2];
                 int written = PdfiumNative.FPDFText_GetBoundedText(textPage, left, top, right, bottom, buf, buf.Length);
                 if (written <= 0) return string.Empty;
-                return Utf16BufferToString(buf, written).TrimEnd('\0');
+                return Utf16BufferToString(buf, written).TrimEnd('\0').Replace('\u00A0', ' ');
             }
             finally
             {
@@ -2050,7 +2444,7 @@ public sealed partial class PdfEngine : IDisposable
                 uint u = layout.Chars[c].Unicode;
                 if (u == 0) continue;
                 char ch = u <= char.MaxValue ? (char)u : ' ';
-                if (ch is '\r' or '\n' or '\t') ch = ' ';
+                if (ch is '\r' or '\n' or '\t' or '\u00A0') ch = ' ';
                 sb.Append(ch);
                 charIdxMap.Add(c);
             }
@@ -2164,8 +2558,15 @@ public sealed partial class PdfEngine : IDisposable
                     dest = PdfiumNative.FPDFAction_GetDest(_doc, action);
             }
             int pageIndex = dest != IntPtr.Zero ? PdfiumNative.FPDFDest_GetDestPageIndex(_doc, dest) : -1;
+            double targetY = double.NaN;
+            if (dest != IntPtr.Zero &&
+                PdfiumNative.FPDFDest_GetLocationInPage(dest, out _, out bool hasY, out _, out _, out float dy, out _) &&
+                hasY && float.IsFinite(dy))
+            {
+                targetY = dy;
+            }
 
-            var node = new BookmarkItem { Title = title, PageIndex = pageIndex };
+            var node = new BookmarkItem { Title = title, PageIndex = pageIndex, TargetY = targetY };
             node.Children.AddRange(ReadBookmarkLevel(bm, depth + 1, visited));
             items.Add(node);
 
@@ -2184,6 +2585,10 @@ public sealed partial class PdfEngine : IDisposable
 
     public DocumentPaginator CreatePaginator(PrintJobOptions options, Size printableSize, int rotationSteps = 0, IReadOnlyList<int>? explicitSides = null)
         => new PdfPrintPaginator(this, options, printableSize, rotationSteps, explicitSides);
+
+    /// <summary>The pages for a printer: every sheet is wide or tall as the preview shows it. The margin is what the printer cannot reach.</summary>
+    internal PdfPrintPaginator CreatePrinterPaginator(PrintJobOptions options, Size paper, int rotationSteps, IReadOnlyList<int>? explicitSides = null, double marginPx = 0, Action<int>? onSide = null)
+        => new(this, options, new Size(Math.Min(paper.Width, paper.Height), Math.Max(paper.Width, paper.Height)), rotationSteps, explicitSides, perSheet: true, marginPx, onSide);
 
     public PdfMetadataInfo ReadMetadata()
     {
@@ -2221,6 +2626,7 @@ public sealed partial class PdfEngine : IDisposable
     {
         var list = new List<PdfPageLinkInfo>();
         if (_disposed || pageIndex < 0 || pageIndex >= PageCount) return list;
+        bool needsExtendedActionScan = false;
         lock (PdfiumNative.SyncRoot)
         {
             if (_disposed || _doc == IntPtr.Zero) return list;
@@ -2248,6 +2654,7 @@ public sealed partial class PdfEngine : IDisposable
 
                     string? uri = null;
                     int targetPage = -1;
+                    double targetY = double.NaN;
                     IntPtr action = PdfiumNative.FPDFLink_GetAction(link);
                     if (action != IntPtr.Zero)
                     {
@@ -2268,7 +2675,11 @@ public sealed partial class PdfEngine : IDisposable
                         {
                             IntPtr dest = PdfiumNative.FPDFAction_GetDest(_doc, action);
                             if (dest != IntPtr.Zero)
+                            {
                                 targetPage = PdfiumNative.FPDFDest_GetDestPageIndex(_doc, dest);
+                                if (PdfiumNative.FPDFDest_GetLocationInPage(dest, out _, out bool hasY, out _, out _, out float dy, out _) && hasY && float.IsFinite(dy))
+                                    targetY = dy;
+                            }
                         }
                     }
 
@@ -2276,15 +2687,47 @@ public sealed partial class PdfEngine : IDisposable
                     {
                         IntPtr dest = PdfiumNative.FPDFLink_GetDest(_doc, link);
                         if (dest != IntPtr.Zero)
+                        {
                             targetPage = PdfiumNative.FPDFDest_GetDestPageIndex(_doc, dest);
+                            if (PdfiumNative.FPDFDest_GetLocationInPage(dest, out _, out bool hasY, out _, out _, out float dy, out _) && hasY && float.IsFinite(dy))
+                                targetY = dy;
+                        }
                     }
 
                     if (!string.IsNullOrWhiteSpace(uri))
                         list.Add(new PdfPageLinkInfo(linkIdx, pageIndex, rect, true, uri, uri, -1));
                     else if (targetPage >= 0 && targetPage < PageCount)
-                        list.Add(new PdfPageLinkInfo(linkIdx, pageIndex, rect, false, $"Go to Page {targetPage + 1}", null, targetPage));
+                        list.Add(new PdfPageLinkInfo(linkIdx, pageIndex, rect, false, $"Go to Page {targetPage + 1}", null, targetPage, targetY));
+                    else
+                        needsExtendedActionScan = true; // Unresolved /Named, /JavaScript, or named /Dest link
 
                     linkIdx++;
+                }
+
+                // Check if this page hosts any AcroForm PushButton widgets (used by ITD 143(1) "Click here for English version", etc.)
+                if (!needsExtendedActionScan && _formHandle != IntPtr.Zero)
+                {
+                    PdfiumNative.FORM_OnAfterLoadPage(page, _formHandle);
+                    try
+                    {
+                        int annotCount = PdfiumNative.FPDFPage_GetAnnotCount(page);
+                        for (int a = 0; a < annotCount; a++)
+                        {
+                            IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, a);
+                            if (annot == IntPtr.Zero) continue;
+                            try
+                            {
+                                if (PdfiumNative.FPDFAnnot_GetSubtype(annot) == PdfiumNative.FPDF_ANNOT_WIDGET &&
+                                    PdfiumNative.FPDFAnnot_GetFormFieldType(_formHandle, annot) == PdfiumNative.FPDF_FORMFIELD_PUSHBUTTON)
+                                {
+                                    needsExtendedActionScan = true;
+                                    break;
+                                }
+                            }
+                            finally { PdfiumNative.FPDFPage_CloseAnnot(annot); }
+                        }
+                    }
+                    finally { PdfiumNative.FORM_OnBeforeClosePage(page, _formHandle); }
                 }
             }
             catch (Exception ex)
@@ -2296,7 +2739,47 @@ public sealed partial class PdfEngine : IDisposable
                 PdfiumNative.FPDF_ClosePage(page);
             }
         }
+
+        // Supplement with extended PDF dictionary resolver ONLY when PDFium encountered an unresolved link or PushButton widget
+        if (needsExtendedActionScan)
+        {
+            try
+            {
+                List<PdfPageLinkInfo> extra = PdfOperations.ResolveExtendedPageLinks(this, pageIndex);
+                foreach (PdfPageLinkInfo candidate in extra)
+                {
+                    bool duplicate = list.Any(existing =>
+                        Math.Abs(existing.Rect.Left - candidate.Rect.Left) < 3.0 &&
+                        Math.Abs(existing.Rect.Right - candidate.Rect.Right) < 3.0 &&
+                        Math.Abs(existing.Rect.Bottom - candidate.Rect.Bottom) < 3.0 &&
+                        Math.Abs(existing.Rect.Top - candidate.Rect.Top) < 3.0);
+                    if (!duplicate)
+                        list.Add(candidate with { Index = list.Count });
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Links", $"Extended link scan skipped on page {pageIndex + 1}", ex.Message);
+            }
+        }
         return list;
+    }
+
+    internal (int PageIndex, double TargetY) TryResolveNamedDestViaPdfium(string destName)
+    {
+        if (_disposed || _doc == IntPtr.Zero || string.IsNullOrWhiteSpace(destName))
+            return (-1, double.NaN);
+        lock (PdfiumNative.SyncRoot)
+        {
+            if (_disposed || _doc == IntPtr.Zero) return (-1, double.NaN);
+            IntPtr dest = PdfiumNative.FPDF_GetNamedDestByName(_doc, destName);
+            if (dest == IntPtr.Zero) return (-1, double.NaN);
+            int pg = PdfiumNative.FPDFDest_GetDestPageIndex(_doc, dest);
+            double ty = double.NaN;
+            if (PdfiumNative.FPDFDest_GetLocationInPage(dest, out _, out bool hasY, out _, out _, out float dy, out _) && hasY && float.IsFinite(dy))
+                ty = dy;
+            return (pg, ty);
+        }
     }
 
     public List<PdfAnnotInfo> ReadPageAnnotations(int pageIndex)
@@ -2352,16 +2835,86 @@ public sealed partial class PdfEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// Scans unsigned /FT /Sig placeholder fields directly on this open PDFium document without materializing RawBytes
+    /// or allocating a duplicate native document buffer. Releases SyncRoot between pages so viewport rendering stays responsive.
+    /// </summary>
+    public List<UnsignedSigFieldInfo> ListUnsignedSignatureFields()
+    {
+        var results = new List<UnsignedSigFieldInfo>();
+        if (_disposed || _doc == IntPtr.Zero || _formHandle == IntPtr.Zero) return results;
+        int count = PageCount;
+        for (int p = 0; p < count; p++)
+        {
+            if (_disposed) break;
+            lock (PdfiumNative.SyncRoot)
+            {
+                if (_disposed || _doc == IntPtr.Zero || _formHandle == IntPtr.Zero) break;
+                PdfSignatureService.ScanUnsignedSignatureFieldsOnPageLocked(_doc, _formHandle, p, results);
+            }
+        }
+        return results;
+    }
+
+    /// <summary>
+    /// Reads raw PDF signature objects and signed widget bounds directly from this open PDFium document
+    /// without allocating a duplicate unmanaged memory buffer.
+    /// </summary>
+    internal (List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)> RawSigs, List<(int PageIndex, PdfRect? Rect, string FieldName)> Widgets) ReadRawSignaturesAndWidgets()
+    {
+        var rawSigs = new List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)>();
+        var sigWidgets = new List<(int PageIndex, PdfRect? Rect, string FieldName)>();
+        if (_disposed || _doc == IntPtr.Zero) return (rawSigs, sigWidgets);
+
+        int sigCount = 0;
+        int pageCount = 0;
+        bool hasForm = false;
+        lock (PdfiumNative.SyncRoot)
+        {
+            if (_disposed || _doc == IntPtr.Zero) return (rawSigs, sigWidgets);
+            sigCount = PdfSignatureService.ReadRawSignaturesFromDocLocked(_doc, rawSigs);
+            pageCount = PageCount;
+            hasForm = _formHandle != IntPtr.Zero;
+        }
+
+        if (sigCount > 0 && hasForm)
+        {
+            for (int p = 0; p < pageCount; p++)
+            {
+                if (_disposed) break;
+                lock (PdfiumNative.SyncRoot)
+                {
+                    if (_disposed || _doc == IntPtr.Zero || _formHandle == IntPtr.Zero) break;
+                    PdfSignatureService.ScanSignedWidgetsOnPageLocked(_doc, _formHandle, p, sigWidgets);
+                }
+            }
+        }
+        return (rawSigs, sigWidgets);
+    }
+
+    ~PdfEngine() => Dispose(disposing: false);
+
     public void Dispose()
     {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    private void Dispose(bool disposing)
+    {
         if (_disposed) return;
+        if (disposing)
+        {
+            PdfViewControl.EvictGlobalPageCacheForEngine(InstanceId);
+            ReleaseOpenFileLock();
+        }
         lock (PdfiumNative.SyncRoot)
         {
             if (_disposed) return;
             _disposed = true;
             _layoutCache.Clear();
             _layoutLru.Clear();
-            if (_formHandle != IntPtr.Zero)
+            if (_formHandle != IntPtr.Zero && (disposing || PdfiumLifetime.IsInitialized))
             {
                 PdfiumNative.FPDFDOC_ExitFormFillEnvironment(_formHandle);
                 _formHandle = IntPtr.Zero;
@@ -2370,16 +2923,12 @@ public sealed partial class PdfEngine : IDisposable
             {
                 _formInfoPin.Free();
             }
-            if (_doc != IntPtr.Zero)
+            if (_doc != IntPtr.Zero && (disposing || PdfiumLifetime.IsInitialized))
             {
                 PdfiumNative.FPDF_CloseDocument(_doc);
                 _doc = IntPtr.Zero;
             }
-            if (_memBuf != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(_memBuf);
-                _memBuf = IntPtr.Zero;
-            }
+            if (_memBuf is not null) { _memBuf.Dispose(); _memBuf = null; }
             if (_fileAccessPin.IsAllocated)
             {
                 _fileAccessPin.Free();
@@ -2398,7 +2947,7 @@ public sealed partial class PdfEngine : IDisposable
         }
     }
 
-    private sealed class PdfPrintPaginator : DocumentPaginator
+    internal sealed class PdfPrintPaginator : DocumentPaginator
     {
         private readonly PdfEngine _engine;
         private readonly PrintJobOptions _options;
@@ -2407,9 +2956,15 @@ public sealed partial class PdfEngine : IDisposable
         private Size _pageSize;
 
         private readonly int[] _sideSequence;
+        private readonly bool _perSheet;
+        private readonly double _marginPx;
+        private readonly Action<int>? _onSide;
 
-        public PdfPrintPaginator(PdfEngine engine, PrintJobOptions options, Size pageSize, int rotationSteps, IReadOnlyList<int>? explicitSides = null)
+        public PdfPrintPaginator(PdfEngine engine, PrintJobOptions options, Size pageSize, int rotationSteps, IReadOnlyList<int>? explicitSides = null, bool perSheet = false, double marginPx = 0, Action<int>? onSide = null)
         {
+            _perSheet = perSheet;
+            _marginPx = marginPx;
+            _onSide = onSide;
             _engine = engine;
             _options = options;
             _rot = NormalizeRot(rotationSteps);
@@ -2426,15 +2981,44 @@ public sealed partial class PdfEngine : IDisposable
         public override Size PageSize { get => _pageSize; set => _pageSize = value; }
         public override IDocumentPaginatorSource? Source => null;
 
+        /// <summary>Is the paper of this page wide? Both sides of one sheet share the direction of the front: a printer cannot turn paper halfway.</summary>
+        public bool IsPaperLandscape(int pageNumber)
+        {
+            int side = _sideSequence[pageNumber];
+            return ResolveSheetLandscape(_engine, _options, _options.DuplexMode != 0 ? side - side % 2 : side, _rot);
+        }
+
         public override DocumentPage GetPage(int pageNumber)
         {
+            if (pageNumber < 0 || pageNumber >= _sheetCount) return DocumentPage.Missing;
             int targetSide = _sideSequence[pageNumber];
             var visual = new DrawingVisual();
+            if (!_perSheet)
+            {
+                using DrawingContext plain = visual.RenderOpen();
+                DrawSheetOntoContext(_engine, plain, _options, targetSide, _pageSize, _rot, renderDpi: 300.0);
+                plain.Close();
+                return new DocumentPage(visual, _pageSize, new Rect(_pageSize), new Rect(_pageSize));
+            }
+
+            static Size Turn(Size s, bool wide) => wide ? new Size(s.Height, s.Width) : s;
+            bool paperWide = IsPaperLandscape(pageNumber), sideWide = ResolveSheetLandscape(_engine, _options, targetSide, _rot);
+            Size paper = Turn(_pageSize, paperWide), canvas = Turn(_pageSize, sideWide);
+            // Only what is fitted to the paper moves off the edge. "Actual size" and a fixed percentage stay exact.
+            bool fitted = GetEffectiveSlotsPerSide(_options) > 1 || _options.Scaling is PrintScalingMode.FitToPrintable or PrintScalingMode.ShrinkOversized;
+            double m = fitted ? Math.Clamp(_marginPx, 0, 60) : 0;
             using (DrawingContext dc = visual.RenderOpen())
             {
-                DrawSheetOntoContext(_engine, dc, _options, targetSide, _pageSize, _rot, renderDpi: 300.0);
+                if (paperWide != sideWide)
+                {
+                    dc.PushTransform(new TranslateTransform(paper.Width, 0));
+                    dc.PushTransform(new RotateTransform(90));
+                }
+                if (m > 0) dc.PushTransform(new TranslateTransform(m, m));
+                DrawSheetOntoContext(_engine, dc, _options, targetSide, new Size(canvas.Width - 2 * m, canvas.Height - 2 * m), _rot, renderDpi: 300.0);
             }
-            return new DocumentPage(visual, _pageSize, new Rect(_pageSize), new Rect(_pageSize));
+            _onSide?.Invoke(pageNumber + 1);
+            return new DocumentPage(visual, paper, new Rect(paper), new Rect(paper));
         }
     }
 }

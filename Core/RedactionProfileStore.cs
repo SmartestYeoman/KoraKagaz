@@ -114,7 +114,7 @@ public static class RedactionProfileStore
             throw new IOException("Saved redaction profiles could not be read right now, so nothing was changed. Close other KoraKagaz windows and try again.");
         try
         {
-            File.Copy(path, $"{path}.corrupt-{DateTime.Now:yyyyMMddHHmmssfff}-{Guid.NewGuid().ToString("N")[..4]}.bak", overwrite: false);
+            SafeFile.CopyBackup(path, $"{path}.corrupt-{DateTime.Now:yyyyMMddHHmmssfff}-{Guid.NewGuid().ToString("N")[..4]}.bak", overwrite: false);
             AppLogger.Warn("RedactionProfiles", "Corrupt redaction_profiles.json backed up before being replaced");
         }
         catch (Exception ex)
@@ -154,17 +154,6 @@ public static class RedactionProfileStore
     private static void WriteUserList(List<RedactionProfile> profiles, string? customPath)
     {
         string path = customPath ?? StorePath;
-        string tmp = path + $".{Guid.NewGuid():N}.tmp";
-        try
-        {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, JsonSerializer.Serialize(profiles, JsonOpts));
-            File.Move(tmp, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ } }
-        }
+        SafeFile.WriteText(path, JsonSerializer.Serialize(profiles, JsonOpts));
     }
 }

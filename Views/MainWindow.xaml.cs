@@ -1,15 +1,13 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.IO;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
-using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
 using Button = System.Windows.Controls.Button;
 using ScrollViewer = System.Windows.Controls.ScrollViewer;
@@ -24,12 +22,21 @@ namespace KoraKagaz;
 
 public partial class MainWindow : FluentWindow
 {
-    private const int MaxUndoSteps = 8;
-    private const long MaxUndoTotalBytesPerTab = 120L * 1024 * 1024;
+    private const int MaxUndoSteps = 20;
+    private const int MaxHotRamUndoSteps = 2;
+    private const long MaxUndoTotalBytesPerTab = 80L * 1024 * 1024;
     private static bool s_crashRecoveryOffered;
     private static bool s_periodicDepCheckStarted;
 
-    private readonly record struct UndoEntry(byte[] Bytes, int AffectedPageIndex, int Revision, string ActionLabel = "Edit");
+    private sealed class UndoEntry(byte[]? bytes, int affectedPageIndex, int revision, string actionLabel = "Edit", string? spillPath = null, long byteLength = 0)
+    {
+        public byte[]? Bytes { get; set; } = bytes;
+        public string? SpillPath { get; set; } = spillPath;
+        public long ByteLength { get; } = byteLength > 0 ? byteLength : (bytes?.LongLength ?? 0);
+        public int AffectedPageIndex { get; } = affectedPageIndex;
+        public int Revision { get; } = revision;
+        public string ActionLabel { get; } = actionLabel;
+    }
 
     private sealed class TabDoc(PdfEngine engine, string? recoveryId = null)
     {
@@ -43,7 +50,11 @@ public partial class MainWindow : FluentWindow
         public bool WasOriginallyEncrypted { get; set; } = engine.IsEncrypted;
         public string? OriginalPassword { get; set; } = engine.OpenedPassword;
         public uint OriginalPermissions { get; set; } = engine.DocumentPermissions;
+        /// <summary>The protection the file had before an edit removed it, see <see cref="PdfProtectionCopy"/>. Made in the background.</summary>
+        public Task<byte[]?>? Protection { get; set; }
         public bool SignedEditWarned { get; set; }
+        public bool RecoveryLimitWarned { get; set; }
+        public DateTime? DismissedDiskWriteUtc { get; set; }
         public RedactPiiSessionState? RedactSession { get; set; }
         public List<UndoEntry> UndoStack { get; } = [];
         public List<UndoEntry> RedoStack { get; } = [];
@@ -58,6 +69,8 @@ public partial class MainWindow : FluentWindow
     private bool _backupBeforeOverwrite;
     public static bool OpenEachPdfInNewWindow { get; set; } = false;
     private int _activeTaskCount;
+    private int _inDialogTaskCount;
+    private string _activeTaskLabel = string.Empty;
     private readonly List<CancellationTokenSource> _activeTaskCts = [];
     private System.Windows.Threading.DispatcherTimer? _depAutoCheckTimer;
     private bool _depCheckPromptShown;
@@ -67,25 +80,16 @@ public partial class MainWindow : FluentWindow
     private static bool s_appUpdateCheckStarted;
     private bool _sidebarBeforeSplit = true;
     private bool _toolsSidebarVisible;
-    // Progressive disclosure: keep everyday core categories open; collapse specialist/utility groups until clicked or searched
-    private readonly HashSet<string> _collapsedToolCategories = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Page Prep & Print",
-        "Compare & Inspect",
-        "Workspace & Settings"
-    };
     private bool _toolsBeforeSplit;
-    private bool _isDark = true;
+    private bool _isDark;
+    private PersistedWindowState _uxState = new();
     private bool _showingHome = true;
-    private bool _homeAmbientMotionActive;
-    private string? _heroLatestRecentPath;
-    private string? _heroLatestRecentName;
     private Border? _primaryTabProgressFill;
-    private Border? _primaryTabProgressHost;
+    private ScaleTransform? _primaryTabProgressScale;
     private Border? _splitTabProgressFill;
-    private Border? _splitTabProgressHost;
-    private double _lastPrimaryTabProgressW = -1;
-    private double _lastSplitTabProgressW = -1;
+    private ScaleTransform? _splitTabProgressScale;
+    private double _lastPrimaryTabProgressFrac = -1;
+    private double _lastSplitTabProgressFrac = -1;
     private bool _showingOrganizeGrid;
     private bool _isClosed;
     private PdfViewControl _activeView = null!;
@@ -101,11 +105,21 @@ public partial class MainWindow : FluentWindow
     {
         _persistWindowState = restoreWindowState;
         InitializeComponent();
+        SizeChanged += (_, _) => SyncJobsBar();
         _activeView = PrimaryView;
+        TitlebarLogoHost.Content = KoraKagazBrand.CreateLogoMark(20, animated: false, hoverTrigger: BrandLogoBtn);
+        OpenPaperIconHost.Content = KoraKagazBrand.CreateOpenPaperGlyph(18, hoverTrigger: OpenPaperBtn);
+        BuildHome();
+
         if (_persistWindowState)
             ApplySavedWindowState();
         else
             ApplyStudioVisualTheme();
+        UpdateHomeGreeting();
+
+        KoraKagazTheme.ThemeChanged += OnGlobalThemeChanged;
+        ApplyWorkspaceModeUi(animate: false);
+
 
         PrimaryView.StateChanged += () =>
         {
@@ -129,12 +143,18 @@ public partial class MainWindow : FluentWindow
         SplitView.OpenTabsSearchProvider = GetOpenTabsForSearch;
         PrimaryView.CrossTabSearchMatchRequested += HandleCrossTabSearchMatch;
         SplitView.CrossTabSearchMatchRequested += HandleCrossTabSearchMatch;
+        PrimaryView.ExternalChangeReloadRequested += () => ReloadViewFromDisk(PrimaryView);
+        SplitView.ExternalChangeReloadRequested += () => ReloadViewFromDisk(SplitView);
+        PrimaryView.ExternalChangeKeepMineRequested += () => DismissExternalChangeForView(PrimaryView);
+        SplitView.ExternalChangeKeepMineRequested += () => DismissExternalChangeForView(SplitView);
         PrimaryView.SignaturePlacementConfirmed += opts => ExecuteSignPdf(PrimaryView, opts);
         SplitView.SignaturePlacementConfirmed += opts => ExecuteSignPdf(SplitView, opts);
         PrimaryView.EditSignatureOptionsRequested += opts => { SetActivePane(PrimaryView); OpenSignPdfDialog(PrimaryView, opts); };
         SplitView.EditSignatureOptionsRequested += opts => { SetActivePane(SplitView); OpenSignPdfDialog(SplitView, opts); };
-        PrimaryView.SignatureClicked += sigIdx => OpenVerifySignaturesDialog(PrimaryView.Engine, sigIdx);
-        SplitView.SignatureClicked += sigIdx => OpenVerifySignaturesDialog(SplitView.Engine, sigIdx);
+        PrimaryView.PreferenceChanged += PersistAppPreferencesNow;
+        SplitView.PreferenceChanged += PersistAppPreferencesNow;
+        PrimaryView.SignatureClicked += sigIdx => RunUiAction("DSC", "Verify signatures", () => OpenVerifySignaturesDialogAsync(PrimaryView.Engine, sigIdx, goOnline: false));
+        SplitView.SignatureClicked += sigIdx => RunUiAction("DSC", "Verify signatures", () => OpenVerifySignaturesDialogAsync(SplitView.Engine, sigIdx, goOnline: false));
         PrimaryView.UnsignedSignatureClicked += uf => { SetActivePane(PrimaryView); OpenSignPdfDialog(PrimaryView, initialOptions: null, preselectedUnsignedField: uf); };
         SplitView.UnsignedSignatureClicked += uf => { SetActivePane(SplitView); OpenSignPdfDialog(SplitView, initialOptions: null, preselectedUnsignedField: uf); };
         PrimaryView.ManageBookmarksRequested += () => ManageBookmarks_Click(this, new RoutedEventArgs());
@@ -145,20 +165,20 @@ public partial class MainWindow : FluentWindow
         SplitView.ScannedOcrRequested += () => { SetActivePane(SplitView); OcrPdf_Click(this, new RoutedEventArgs()); };
         PrimaryView.ScannedRedactRequested += () => { SetActivePane(PrimaryView); RedactPii_Click(this, new RoutedEventArgs()); };
         SplitView.ScannedRedactRequested += () => { SetActivePane(SplitView); RedactPii_Click(this, new RoutedEventArgs()); };
-        PrimaryView.EditStagedRedactionsRequested += () => { SetActivePane(PrimaryView); OpenRedactPiiDialog(PrimaryView, reopenFromStage: true); };
-        SplitView.EditStagedRedactionsRequested += () => { SetActivePane(SplitView); OpenRedactPiiDialog(SplitView, reopenFromStage: true); };
+        PrimaryView.EditStagedRedactionsRequested += () => { SetActivePane(PrimaryView); RunUiAction("Redact", "Open PII redaction", () => OpenRedactPiiDialogAsync(PrimaryView, reopenFromStage: true)); };
+        SplitView.EditStagedRedactionsRequested += () => { SetActivePane(SplitView); RunUiAction("Redact", "Open PII redaction", () => OpenRedactPiiDialogAsync(SplitView, reopenFromStage: true)); };
         PrimaryView.AddLinkFromSelectionRequested += () => { SetActivePane(PrimaryView); ManageLinks_Click(this, new RoutedEventArgs()); };
         SplitView.AddLinkFromSelectionRequested += () => { SetActivePane(SplitView); ManageLinks_Click(this, new RoutedEventArgs()); };
 
-        PrimaryView.InsertPagesRequested += idx => InsertPagesIntoView(PrimaryView, idx);
-        SplitView.InsertPagesRequested += idx => InsertPagesIntoView(SplitView, idx);
+        PrimaryView.InsertPagesRequested += idx => RunUiAction("InsertPages", "Insert pages", () => InsertPagesIntoViewAsync(PrimaryView, idx));
+        SplitView.InsertPagesRequested += idx => RunUiAction("InsertPages", "Insert pages", () => InsertPagesIntoViewAsync(SplitView, idx));
 
-        PrimaryView.ExtractPagesRequested += pageNum => ExtractPagesFromView(PrimaryView, pageNum);
-        SplitView.ExtractPagesRequested += pageNum => ExtractPagesFromView(SplitView, pageNum);
+        PrimaryView.ExtractPagesRequested += pageNum => RunUiAction("Extract", "Extract pages", () => ExtractPagesFromViewAsync(PrimaryView, pageNum));
+        SplitView.ExtractPagesRequested += pageNum => RunUiAction("Extract", "Extract pages", () => ExtractPagesFromViewAsync(SplitView, pageNum));
 
         OrganizeGridView.DocumentEdited += (bytes, label) => ApplyEditToView(PrimaryView, bytes, actionLabel: label);
-        OrganizeGridView.InsertPagesRequested += idx => InsertPagesIntoView(PrimaryView, idx);
-        OrganizeGridView.ExtractPagesRequested += indices => ExtractSpecificPagesFromView(PrimaryView, indices);
+        OrganizeGridView.InsertPagesRequested += idx => RunUiAction("InsertPages", "Insert pages", () => InsertPagesIntoViewAsync(PrimaryView, idx));
+        OrganizeGridView.ExtractPagesRequested += indices => RunUiAction("OrganizeGrid", "Extract pages", () => ExtractSpecificPagesFromViewAsync(PrimaryView, indices.ToList()));
         OrganizeGridView.OpenPageRequested += pageNum =>
         {
             SetOrganizeGridVisible(false);
@@ -172,25 +192,105 @@ public partial class MainWindow : FluentWindow
         RebuildToolsSidebar();
         InitializeAiAndMcpSubsystem();
         RebuildRecentList();
-            RebuildHomeQuickCards();
         UpdateWorkspaceVisibility();
         SyncToolbar();
         HorizontalWheelHook.Attach(this, () => (!_showingHome && !_showingOrganizeGrid && _activeView?.Engine is not null) ? _activeView.PageScrollerRef : null);
+        SourceInitialized += (_, _) => EnsureTitleBarWindowChrome();
+        StateChanged += (_, _) =>
+        {
+            if (WinMaxBtn is not null)
+                WinMaxBtn.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
+        };
         Loaded += (_, _) =>
         {
+            EnsureTitleBarWindowChrome();
+            if (WinMaxBtn is not null)
+                WinMaxBtn.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
             if (_persistWindowState)
             {
+                RunOnboardingLifecycleIfNeeded();
                 OfferCrashRecoveryIfPresent();
                 StartPeriodicDependencyChecks();
                 StartPeriodicAppUpdateCheck();
             }
         };
-        Closed += (_, _) => DisposeAll();
+        Activated += (_, _) => CheckVisibleTabsForExternalDiskChanges();
+        _placeTimer.Tick += (_, _) => SaveReadingPlace();
+        _placeTimer.Start();
+        Closed += (_, _) => _placeTimer.Stop();
+        Deactivated += (_, _) =>
+        {
+            SaveReadingPlace();
+            if (_draggingTabIndex >= 0 || TabsScroller.IsMouseCaptured)
+            {
+                _draggingTabIndex = -1;
+                _tabDragStarted = false;
+                _splitDropTargetSide = 0;
+                SplitDropOverlay.Visibility = Visibility.Collapsed;
+                if (TabsScroller.IsMouseCaptured) TabsScroller.ReleaseMouseCapture();
+                RebuildTabStrip();
+            }
+        };
+        Closed += (_, _) =>
+        {
+            _isClosed = true;
+            KoraKagazTheme.ThemeChanged -= OnGlobalThemeChanged;
+            DisposeAll();
+        };
+    }
+
+    private void RunOnboardingLifecycleIfNeeded()
+    {
+        if (MotionEffects.SuppressForAudit) return;
+        bool launchedWithFile = _tabs.Count > 0;
+
+        if (UxLifecycleService.ShouldShowFirstRunSetup(_uxState, launchedWithFile))
+        {
+            var setup = new FirstRunSetupDialog(_isDark, _uxState.UserDisplayName) { Owner = this };
+            if (setup.ShowDialog() == true)
+            {
+                _uxState = _uxState with
+                {
+                    UserDisplayName = setup.SelectedUserDisplayName,
+                    OnboardingCompleted = true
+                };
+                AppUpdaterService.AutoCheckEnabled = DependencyUpdaterService.AutoCheckEnabled = setup.SelectedAutoUpdateChecks;
+                if (_isDark != setup.SelectedDarkTheme)
+                {
+                    _isDark = setup.SelectedDarkTheme;
+                    ApplyStudioVisualTheme();
+                    RebuildTabStrip();
+                    PrimaryView.RefreshThemeBrushes();
+                    SplitView.RefreshThemeBrushes();
+                    RebuildRecentList();
+                    RebuildToolsSidebar(ToolsSearchBox?.Text ?? string.Empty);
+                }
+                UpdateHomeGreeting();
+                ApplyWorkspaceModeUi(animate: false);
+                // Someone who starts for the first time has nothing to compare "what's new" with
+                _uxState = _uxState with { LastSeenWhatsNewVersion = AppUpdaterService.CurrentVersion };
+                PersistAppPreferencesNow();
+            }
+            else
+            {
+                _uxState = _uxState with { OnboardingCompleted = true };
+                PersistAppPreferencesNow();
+            }
+        }
+        else if (UxLifecycleService.ShouldShowWhatsNew(_uxState, AppUpdaterService.CurrentVersion, launchedWithFile))
+        {
+            var wn = new WhatsNewSpotlightDialog(AppUpdaterService.CurrentVersion) { Owner = this };
+            wn.ShowDialog();
+            _uxState = _uxState with { LastSeenWhatsNewVersion = AppUpdaterService.CurrentVersion };
+            PersistAppPreferencesNow();
+            HandleSpotlightAction(wn.RequestedActionKey);
+        }
     }
 
     private void ApplySavedWindowState()
     {
         PersistedWindowState st = WindowStateStore.Load();
+        _uxState = st;
         DialogPathMemory.LoadFromState(st);
         if (!string.IsNullOrWhiteSpace(st.OcrLanguage)) PdfOcrService.DefaultLanguageTag = st.OcrLanguage;
         // Hardware-adaptive default budget: respect user override, but clamp gently on low-RAM laptops
@@ -201,10 +301,14 @@ public partial class MainWindow : FluentWindow
         SessionRecoveryStore.Enabled = st.EnableCrashRecovery;
         _defaultSaveAsCopy = st.DefaultSaveAsCopy;
         _backupBeforeOverwrite = st.BackupBeforeOverwrite;
+        PdfEngine.LockOpenFilesAgainstDelete = st.LockOpenFilesAgainstDelete;
         OpenEachPdfInNewWindow = st.OpenEachPdfInNewWindow;
         PdfViewControl.ShowSidebarByDefault = st.ShowSidebarByDefault;
+        PdfViewControl.HighClaritySupersampling = st.HighClaritySupersampling;
         MotionEffects.ReducedMotion = st.ReducedMotion;
         PdfSignatureService.StrictOfflineRevocation = st.StrictOfflineMode;
+        PdfSignatureService.AlwaysCheckOnline = st.AlwaysCheckSignaturesOnline;
+        _homeRecentAsList = !st.HomeRecentAsPages;
         DependencyUpdaterService.AutoCheckEnabled = st.AutoCheckDependencies;
         DependencyUpdaterService.LastCheckedUtc = st.LastDependencyCheckUtc;
         AppUpdaterService.AutoCheckEnabled = st.AutoCheckAppUpdates;
@@ -220,12 +324,9 @@ public partial class MainWindow : FluentWindow
             Left = st.Left;
             Top = st.Top;
         }
+        PdfViewControl.FirstPageAlone = st.FirstPageAlone;
         WindowState = st.IsMaximized ? WindowState.Maximized : WindowState.Normal;
-        if (!st.IsDarkTheme && _isDark)
-        {
-            _isDark = false;
-            ApplicationThemeManager.Apply(ApplicationTheme.Light, WindowBackdropType.Mica, false);
-        }
+        _isDark = st.IsDarkTheme;
         ApplyStudioVisualTheme();
     }
 
@@ -274,7 +375,8 @@ public partial class MainWindow : FluentWindow
         bool multi = valid.Count > 1;
         BeginTaskProgress(multi ? $"Opening {valid.Count} PDF files..." : $"Opening {Path.GetFileName(valid[0])}...");
         int lastOpenedIdx = -1;
-        bool addedAny = false;
+        List<RecentFileItem> recentSnapshot = _persistWindowState ? RecentFilesStore.Load() : [];
+        var newlyOpenedRecents = new List<(string FilePath, int PageCount, long FileSizeBytes)>();
         try
         {
             for (int i = 0; i < valid.Count; i++)
@@ -294,7 +396,7 @@ public partial class MainWindow : FluentWindow
                     diskHash = await Task.Run(() =>
                     {
                         try { return PdfEngine.ComputeFileSha256(filePath); }
-                        catch { return (string?)null; }
+                        catch (Exception ex) { AppLogger.Warn("Open", "Could not hash open file for duplicate check", ex.Message); return (string?)null; }
                     });
                 }
 
@@ -335,14 +437,13 @@ public partial class MainWindow : FluentWindow
                 }
 
                 AppLogger.Action("Open", $"Opened '{engine.FileName}' ({engine.PageCount} pages, {engine.FileLength / 1024} KB, encrypted={engine.IsEncrypted}, tier={HardwareProfile.Current.Tier})");
-                ReadingPositionSnapshot? savedPos = _persistWindowState ? RecentFilesStore.TryGetReadingPosition(engine.FilePath) : null;
-                RecentFilesStore.Record(engine.FilePath, engine.PageCount, engine.FileLength);
+                ReadingPositionSnapshot? savedPos = _persistWindowState ? RecentFilesStore.TryGetReadingPositionFromList(recentSnapshot, engine.FilePath) : null;
+                newlyOpenedRecents.Add((engine.FilePath, engine.PageCount, engine.FileLength));
                 var newTab = new TabDoc(engine, null);
                 if (savedPos is not null && engine.PageCount > 0)
                     newTab.SavedState = BuildReadingRestoreState(savedPos, engine.PageCount);
                 _tabs.Add(newTab);
                 lastOpenedIdx = _tabs.Count - 1;
-                addedAny = true;
             }
         }
         finally
@@ -351,10 +452,10 @@ public partial class MainWindow : FluentWindow
         }
 
         if (_isClosed) return;
-        if (addedAny)
+        if (newlyOpenedRecents.Count > 0)
         {
-            RebuildRecentList();
-            RebuildHomeQuickCards();
+            RecentFilesStore.RecordBatch(newlyOpenedRecents);
+            if (_showingHome) RebuildRecentList();
         }
         if (lastOpenedIdx >= 0 && lastOpenedIdx < _tabs.Count)
         {
@@ -376,7 +477,8 @@ public partial class MainWindow : FluentWindow
         string? diskHash = null;
         if (pathOpenLocally || pathOpenElsewhere)
         {
-            try { diskHash = PdfEngine.ComputeFileSha256(filePath); } catch { diskHash = null; }
+            try { diskHash = PdfEngine.ComputeFileSha256(filePath); }
+            catch (Exception ex) { AppLogger.Warn("IO", "Disk hash check skipped", ex.Message); diskHash = null; }
         }
 
         int exactLocal = _tabs.FindIndex(t =>
@@ -426,10 +528,14 @@ public partial class MainWindow : FluentWindow
                 if (dlg.ShowDialog() != true) return null;
                 password = dlg.EnteredPassword;
             }
+            catch (InvalidDataException ex)
+            {
+                return OfferRepairOfUnopenableFile(filePath, password, ex);
+            }
             catch (Exception ex)
             {
                 AppLogger.Error("Open", $"Failed to open '{filePath}'", ex);
-                MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, ex.Plain(), "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
                 return null;
             }
         }
@@ -442,7 +548,7 @@ public partial class MainWindow : FluentWindow
         catch (Exception ex)
         {
             AppLogger.Error("Open", $"Failed to read snapshot '{filePath}'", ex);
-            MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, ex.Plain(), "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
             return null;
         }
         string? password = null;
@@ -462,7 +568,7 @@ public partial class MainWindow : FluentWindow
             catch (Exception ex)
             {
                 AppLogger.Error("Open", $"Failed to open snapshot '{displayName}'", ex);
-                MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, ex.Plain(), "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
                 return null;
             }
         }
@@ -475,7 +581,7 @@ public partial class MainWindow : FluentWindow
         catch (Exception ex)
         {
             AppLogger.Error("Open", $"Failed to read snapshot '{filePath}'", ex);
-            MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, ex.Plain(), "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
             return null;
         }
         string? password = null;
@@ -491,23 +597,57 @@ public partial class MainWindow : FluentWindow
             catch (Exception ex)
             {
                 AppLogger.Error("Open", $"Failed to open snapshot '{displayName}'", ex);
-                MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, ex.Plain(), "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
                 return null;
             }
         }
     }
 
-    internal void BeginTaskProgress(string label, double? percent = null, CancellationTokenSource? cts = null)
+    internal void BeginTaskProgress(string label, double? percent = null, CancellationTokenSource? cts = null, bool inDialog = false)
     {
         _activeTaskCount++;
+        if (inDialog) _inDialogTaskCount++;
+        _activeTaskLabel = string.IsNullOrWhiteSpace(label) ? "Background task" : label;
         if (cts is not null) _activeTaskCts.Add(cts);
-        StatusProgressPanel.Visibility = Visibility.Visible;
-        StatusProgressText.Text = label;
+        ShowTaskProgressHere();
+        StatusProgressText.Text = _activeTaskLabel;
         SyncCancelTaskButton();
-        if (percent is double pct)
+        ApplyProgressPercent(percent, _activeTaskLabel);
+    }
+
+    // A tool with a window or a place of its own shows its progress there
+    private void ShowTaskProgressHere()
+    {
+        StatusProgressPanel.Visibility = _activeTaskCount > _inDialogTaskCount ? Visibility.Visible : Visibility.Collapsed;
+        SyncJobsBar();
+    }
+
+    internal void UpdateTaskProgress(string label, double? percent = null)
+    {
+        if (_activeTaskCount <= 0) return;
+        ShowTaskProgressHere();
+        if (_activeTaskCts.Any(c => c.IsCancellationRequested))
         {
+            StatusProgressText.Text = "Cancelling...";
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(label))
+            _activeTaskLabel = label;
+        StatusProgressText.Text = _activeTaskLabel;
+        ApplyProgressPercent(percent, _activeTaskLabel);
+    }
+
+    private void ApplyProgressPercent(double? percent, string label)
+    {
+        double? resolved = percent;
+        if (resolved is null && DialogChrome.TryExtractPercent(label, out double parsed))
+            resolved = parsed;
+
+        if (resolved is double pct)
+        {
+            double clamped = Math.Clamp(pct, 0, 100);
             StatusProgressBar.IsIndeterminate = false;
-            StatusProgressBar.Value = Math.Clamp(pct, 0, 100);
+            StatusProgressBar.Value = clamped;
         }
         else
         {
@@ -515,47 +655,23 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    internal void UpdateTaskProgress(string label, double? percent = null)
-    {
-        if (_activeTaskCount <= 0) return;
-        StatusProgressPanel.Visibility = Visibility.Visible;
-        if (_activeTaskCts.Any(c => c.IsCancellationRequested))
-        {
-            StatusProgressText.Text = "Cancelling...";
-            return;
-        }
-        StatusProgressText.Text = label;
-        if (percent is double pct)
-        {
-            StatusProgressBar.IsIndeterminate = false;
-            StatusProgressBar.Value = Math.Clamp(pct, 0, 100);
-        }
-        else
-        {
-            var m = System.Text.RegularExpressions.Regex.Match(label, @"\((\d+)\s*/\s*(\d+)\)");
-            if (m.Success && int.TryParse(m.Groups[1].Value, out int done) && int.TryParse(m.Groups[2].Value, out int tot) && tot > 0)
-            {
-                StatusProgressBar.IsIndeterminate = false;
-                StatusProgressBar.Value = Math.Clamp(done * 100.0 / tot, 0, 100);
-            }
-            else
-            {
-                StatusProgressBar.IsIndeterminate = true;
-            }
-        }
-    }
-
-    internal void EndTaskProgress(CancellationTokenSource? cts = null)
+    internal void EndTaskProgress(CancellationTokenSource? cts = null, bool inDialog = false)
     {
         if (cts is not null)
         {
             _activeTaskCts.Remove(cts);
-            try { cts.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ }
+            if (!inDialog)
+            {
+                try { cts.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ }
+            }
         }
+        if (inDialog) _inDialogTaskCount = Math.Max(0, _inDialogTaskCount - 1);
         _activeTaskCount = Math.Max(0, _activeTaskCount - 1);
         SyncCancelTaskButton();
+        ShowTaskProgressHere();
         if (_activeTaskCount == 0)
         {
+            _activeTaskLabel = string.Empty;
             StatusProgressPanel.Visibility = Visibility.Collapsed;
             StatusProgressBar.IsIndeterminate = true;
             StatusProgressBar.Value = 0;
@@ -565,16 +681,19 @@ public partial class MainWindow : FluentWindow
 
     private void SyncCancelTaskButton()
     {
-        if (StatusCancelTaskBtn is null) return;
         bool hasCancellable = _activeTaskCts.Count > 0;
-        StatusCancelTaskBtn.Visibility = hasCancellable ? Visibility.Visible : Visibility.Collapsed;
-        StatusCancelTaskBtn.IsEnabled = hasCancellable && _activeTaskCts.Any(c => !c.IsCancellationRequested);
+        bool canCancel = hasCancellable && _activeTaskCts.Any(c => !c.IsCancellationRequested);
+        if (StatusCancelTaskBtn is not null)
+        {
+            StatusCancelTaskBtn.Visibility = hasCancellable ? Visibility.Visible : Visibility.Collapsed;
+            StatusCancelTaskBtn.IsEnabled = canCancel;
+        }
     }
 
     private void CancelActiveTask_Click(object sender, RoutedEventArgs e)
     {
         if (_activeTaskCts.Count == 0) return;
-        StatusCancelTaskBtn.IsEnabled = false;
+        if (StatusCancelTaskBtn is not null) StatusCancelTaskBtn.IsEnabled = false;
         StatusProgressText.Text = "Cancelling...";
         AppLogger.Action("Task", "User cancelled ongoing task");
         foreach (CancellationTokenSource cts in _activeTaskCts.ToArray())
@@ -586,7 +705,7 @@ public partial class MainWindow : FluentWindow
     private async Task<T> RunBusyTaskAsync<T>(string label, Func<T> backgroundWork)
     {
         BeginTaskProgress(label);
-        Mouse.OverrideCursor = Cursors.Wait;
+        Mouse.OverrideCursor = Cursors.AppStarting;
         try
         {
             return await Task.Run(backgroundWork);
@@ -612,43 +731,12 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private async Task<T> RunBusyAsync<T>(string label, Func<CancellationToken, Task<T>> asyncWork)
-    {
-        var cts = new CancellationTokenSource();
-        BeginTaskProgress(label, cts: cts);
-        Mouse.OverrideCursor = Cursors.AppStarting;
-        try
-        {
-            return await asyncWork(cts.Token);
-        }
-        finally
-        {
-            EndTaskProgress(cts);
-        }
-    }
-
-    private async Task RunBusyAsync(string label, Func<CancellationToken, Task> asyncWork)
-    {
-        var cts = new CancellationTokenSource();
-        BeginTaskProgress(label, cts: cts);
-        Mouse.OverrideCursor = Cursors.AppStarting;
-        try
-        {
-            await asyncWork(cts.Token);
-        }
-        finally
-        {
-            EndTaskProgress(cts);
-        }
-    }
-
     internal void OpenEngine(PdfEngine engine, bool intoSplit = false, string? existingRecoveryId = null)
     {
         AppLogger.Action("Open", $"Opened '{engine.FileName}' ({engine.PageCount} pages, {engine.FileLength / 1024} KB, encrypted={engine.IsEncrypted})");
         ReadingPositionSnapshot? savedPos = _persistWindowState ? RecentFilesStore.TryGetReadingPosition(engine.FilePath) : null;
         RecentFilesStore.Record(engine.FilePath, engine.PageCount, engine.FileLength);
-        RebuildRecentList();
-        RebuildHomeQuickCards();
+        if (_showingHome) RebuildRecentList();
         var newTab = new TabDoc(engine, existingRecoveryId);
         if (savedPos is not null && engine.PageCount > 0)
             newTab.SavedState = BuildReadingRestoreState(savedPos, engine.PageCount);
@@ -662,7 +750,7 @@ public partial class MainWindow : FluentWindow
             DocumentOcrIndexService.SchedulePreIndex(engine, focusPageIndex: 0, forcePriority: false);
     }
 
-    private static PdfViewState BuildReadingRestoreState(ReadingPositionSnapshot pos, int pageCount)
+    internal static PdfViewState BuildReadingRestoreState(ReadingPositionSnapshot pos, int pageCount)
     {
         int pg = Math.Clamp(pos.Page, 1, Math.Max(1, pageCount));
         return new PdfViewState(
@@ -677,7 +765,8 @@ public partial class MainWindow : FluentWindow
             CurrentPage: pg,
             SearchQuery: string.Empty,
             SearchMatchCase: false,
-            SearchOpen: false);
+            SearchOpen: false,
+            PagePart: pos.PagePart);
     }
 
     private void PersistTabReadingPosition(TabDoc tab)
@@ -689,7 +778,19 @@ public partial class MainWindow : FluentWindow
                 ? SplitView.CaptureState()
                 : tab.SavedState;
         if (st is null) return;
-        RecentFilesStore.SaveReadingPosition(tab.Engine.FilePath, st.CurrentPage, st.Zoom, st.FitMode, st.LayoutMode);
+        var place = (tab.Engine.FilePath, st.CurrentPage, st.Zoom, st.FitMode, st.LayoutMode, Math.Round(st.PagePart, 3));
+        if (place == _savedPlace) return;
+        _savedPlace = place;
+        RecentFilesStore.SaveReadingPosition(tab.Engine.FilePath, st.CurrentPage, st.Zoom, st.FitMode, st.LayoutMode, pagePart: st.PagePart);
+    }
+
+    // Also saved while reading, so that a power cut does not lose the place
+    private (string, int, double, PdfFitMode, PdfPageLayoutMode, double) _savedPlace;
+    private readonly System.Windows.Threading.DispatcherTimer _placeTimer = new(System.Windows.Threading.DispatcherPriority.ApplicationIdle) { Interval = TimeSpan.FromSeconds(30) };
+
+    internal void SaveReadingPlace()
+    {
+        if (_activeTabIndex >= 0 && _activeTabIndex < _tabs.Count) PersistTabReadingPosition(_tabs[_activeTabIndex]);
     }
 
     private IReadOnlyList<(string FilePath, string FileName, PdfEngine Engine)> GetOpenTabsForSearch()
@@ -722,28 +823,288 @@ public partial class MainWindow : FluentWindow
                 if (dlg.ShowDialog() != true) return null;
                 password = dlg.EnteredPassword;
             }
+            catch (InvalidDataException ex)
+            {
+                return OfferRepairOfUnopenableFile(filePath, password, ex);
+            }
             catch (Exception ex)
             {
                 AppLogger.Error("Open", $"Failed to open '{filePath}'", ex);
-                MessageBox.Show(this, ex.Message, "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, ex.Plain(), "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
                 return null;
             }
+        }
+    }
+
+    /// <summary>
+    /// Runs slow work on a worker thread and returns when it is done, keeping the window painted and showing progress meanwhile.
+    /// Input is blocked so the document cannot change underneath. For callers that need the result before they return (save, close).
+    /// </summary>
+    internal T RunWithWindowAlive<T>(string label, Func<T> work)
+    {
+        if (Dispatcher.HasShutdownStarted) return work();
+        IInputElement? focused = Keyboard.FocusedElement;
+        bool wasEnabled = IsEnabled;
+        BeginTaskProgress(label);
+        IsEnabled = false;
+        try
+        {
+            Task<T> task = Task.Run(work);
+            var frame = new DispatcherFrame();
+            _ = task.ContinueWith(_ => frame.Continue = false, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            Dispatcher.PushFrame(frame);
+            return task.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            IsEnabled = wasEnabled;
+            EndTaskProgress();
+            focused?.Focus();
+        }
+    }
+
+    /// <summary>Asks before repairing. The original file is never touched: the result opens as a new, unsaved document.</summary>
+    private PdfEngine? OfferRepairOfUnopenableFile(string filePath, string? password, InvalidDataException reason)
+    {
+        string name = Path.GetFileName(filePath);
+        AppLogger.Error("Open", $"Failed to open '{filePath}'", reason);
+        if (new FileInfo(filePath) is { Exists: true, Length: < 64 })
+        {
+            MessageBox.Show(this, $"\"{name}\" is empty, so there is nothing to open. Ask the sender for a fresh copy, or download it again.", "Could Not Open PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+            return null;
+        }
+        if (MessageBox.Show(this, $"\"{name}\" could not be opened.\n\n{reason.Message}\n\nTry to rebuild it from the parts that are still readable? Your original file will not be changed.", "Could Not Open PDF", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return null;
+        return RebuildDamaged(filePath, password);
+    }
+
+    /// <summary>For files that open, but show empty pages or trouble other programs. The same that is offered when a file does not open.</summary>
+    private void RepairPdf_Click(object sender, RoutedEventArgs e)
+    {
+        if (PickPdfFile("Choose the PDF to Repair") is not { } path) return;
+        if (RebuildDamaged(path, null) is not { } repaired) return;
+        ToolUsageStore.Record("repair");
+        OpenEngine(repaired);
+    }
+
+    private PdfEngine? RebuildDamaged(string filePath, string? password)
+    {
+        string name = Path.GetFileName(filePath);
+        try
+        {
+            byte[]? repaired = RunWithWindowAlive($"Repairing {name}...", () => QpdfNativeOptimizer.TryRepair(File.ReadAllBytes(filePath), password, out _));
+            if (repaired is null)
+            {
+                MessageBox.Show(this, $"\"{name}\" is too badly damaged to rebuild. Ask the sender for a fresh copy, or download it again.", "Repair Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                return null;
+            }
+            // A bare file name marks the document as never saved, so Save asks for a location instead of replacing the original.
+            string repairedName = Path.GetFileNameWithoutExtension(name) + " (repaired).pdf";
+            PdfEngine engine = PdfEngine.OpenBytes(repaired, repairedName, repairedName, password);
+            AppLogger.Action("Open", $"Repaired '{name}': {engine.PageCount} page(s) recovered");
+            MessageBox.Show(this, $"Recovered {Words.N(engine.PageCount, "page")} from \"{name}\".\n\nCompare it with another copy if you can: pages or details may be missing. Use Save to keep the repaired copy.", "Repaired Copy Opened", MessageBoxButton.OK, MessageBoxImage.Information);
+            return engine;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Open", $"Repair of '{filePath}' failed", ex);
+            MessageBox.Show(this, $"\"{name}\" could not be repaired: {ex.Plain()}", "Repair Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+            return null;
         }
     }
 
     private TabDoc? FindTabForEngine(PdfEngine? engine)
         => engine is null ? null : _tabs.FirstOrDefault(t => ReferenceEquals(t.Engine, engine));
 
-    private static void TrimUndoStackToBudget(List<UndoEntry> stack)
+    private static void ClearUndoStack(List<UndoEntry> stack)
+    {
+        for (int i = 0; i < stack.Count; i++)
+            UndoSpillStore.DeleteSpill(stack[i].SpillPath);
+        stack.Clear();
+    }
+
+    private static void TrimUndoStackToBudget(List<UndoEntry> stack, string tabRecoveryId)
     {
         while (stack.Count > MaxUndoSteps)
-            stack.RemoveAt(0);
-        long total = stack.Sum(e => e.Bytes.LongLength);
-        while (stack.Count > 1 && total > MaxUndoTotalBytesPerTab)
         {
-            total -= stack[0].Bytes.LongLength;
+            UndoSpillStore.DeleteSpill(stack[0].SpillPath);
             stack.RemoveAt(0);
         }
+
+        // Keep the newest MaxHotRamUndoSteps revisions hot in RAM (within budget); spill older revisions to DPAPI disk files
+        long hotRamBytes = 0;
+        int hotCount = 0;
+        for (int i = stack.Count - 1; i >= 0; i--)
+        {
+            UndoEntry entry = stack[i];
+            if (entry.Bytes is null) continue;
+
+            bool keepHot = hotCount < MaxHotRamUndoSteps &&
+                           (hotRamBytes + entry.ByteLength <= MaxUndoTotalBytesPerTab || hotCount == 0 && entry.ByteLength <= MaxUndoTotalBytesPerTab);
+            if (keepHot)
+            {
+                hotCount++;
+                hotRamBytes += entry.ByteLength;
+                continue;
+            }
+
+            try
+            {
+                string spillPath = UndoSpillStore.WriteSpill(tabRecoveryId, entry.Bytes);
+                entry.SpillPath = spillPath;
+                entry.Bytes = null;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("History", "Disk undo spillover failed; enforcing RAM budget", ex.Message);
+                hotRamBytes += entry.ByteLength;
+            }
+        }
+
+        // Fallback RAM safety guard if spillover was unavailable (e.g. disk full)
+        long inRamTotal = stack.Sum(e => e.Bytes?.LongLength ?? 0L);
+        while (stack.Count > 1 && inRamTotal > MaxUndoTotalBytesPerTab)
+        {
+            UndoEntry oldest = stack[0];
+            inRamTotal -= oldest.Bytes?.LongLength ?? 0L;
+            UndoSpillStore.DeleteSpill(oldest.SpillPath);
+            stack.RemoveAt(0);
+        }
+    }
+
+    private void CheckVisibleTabsForExternalDiskChanges()
+    {
+        if (_isClosed || _showingHome) return;
+        if (_activeTabIndex >= 0 && _activeTabIndex < _tabs.Count)
+            CheckTabForExternalDiskChange(_tabs[_activeTabIndex], PrimaryView);
+        if (_splitEnabled && _splitTabIndex >= 0 && _splitTabIndex < _tabs.Count)
+            CheckTabForExternalDiskChange(_tabs[_splitTabIndex], SplitView);
+    }
+
+    private void CheckTabForExternalDiskChange(TabDoc? tab, PdfViewControl view)
+    {
+        if (_isClosed || tab is null || !ReferenceEquals(view.Engine, tab.Engine)) return;
+        string path = tab.Engine.FilePath;
+        if (IsSyntheticOrTempPath(path) || tab.Engine.DiskLastWriteUtc is not DateTime knownUtc)
+        {
+            view.HideExternalChangeBanner();
+            return;
+        }
+        try
+        {
+            if (!File.Exists(path))
+            {
+                view.HideExternalChangeBanner();
+                return;
+            }
+            DateTime curUtc = File.GetLastWriteTimeUtc(path);
+            if (Math.Abs((curUtc - knownUtc).TotalSeconds) > 2.0)
+            {
+                if (tab.DismissedDiskWriteUtc is DateTime dismissed && Math.Abs((curUtc - dismissed).TotalSeconds) <= 2.0)
+                    view.HideExternalChangeBanner();
+                else
+                    view.ShowExternalChangeBanner(tab.Engine.FileName, tab.IsModified);
+            }
+            else
+            {
+                view.HideExternalChangeBanner();
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("File", $"External disk-change check skipped for '{tab.Engine.FileName}'", ex.Message);
+        }
+    }
+
+    private void DismissExternalChangeForView(PdfViewControl view)
+    {
+        TabDoc? tab = FindTabForEngine(view.Engine);
+        if (tab is null) return;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(tab.Engine.FilePath) && File.Exists(tab.Engine.FilePath))
+                tab.DismissedDiskWriteUtc = File.GetLastWriteTimeUtc(tab.Engine.FilePath);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("File", "Could not record dismissed disk-change timestamp", ex.Message);
+        }
+        if (ReferenceEquals(PrimaryView.Engine, tab.Engine)) PrimaryView.HideExternalChangeBanner();
+        if (ReferenceEquals(SplitView.Engine, tab.Engine)) SplitView.HideExternalChangeBanner();
+    }
+
+    private void ReloadViewFromDisk(PdfViewControl view)
+    {
+        TabDoc? tab = FindTabForEngine(view.Engine);
+        if (tab is null) return;
+        PdfEngine oldEngine = tab.Engine;
+        string path = oldEngine.FilePath;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            MessageBox.Show(this, $"File no longer exists on disk:\n{path}", "Reload from Disk", MessageBoxButton.OK, MessageBoxImage.Warning);
+            view.HideExternalChangeBanner();
+            return;
+        }
+        if (tab.IsModified)
+        {
+            MessageBoxResult res = MessageBox.Show(
+                this,
+                $"\"{oldEngine.FileName}\" has unsaved edits in KoraKagaz.\n\nReloading from disk will discard your unsaved edits. Continue?",
+                "Reload Modified Document",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (res != MessageBoxResult.Yes) return;
+        }
+
+        PdfEngine? reloaded = null;
+        try
+        {
+            reloaded = PdfEngine.OpenFile(path, oldEngine.OpenedPassword);
+        }
+        catch (PdfPasswordRequiredException)
+        {
+            reloaded = TryOpenWithPasswordPrompt(path);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("File", $"Reload from disk failed for '{path}'", ex);
+            MessageBox.Show(this, $"Could not reload PDF from disk:\n{ex.Plain()}", "Reload Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        if (reloaded is null) return;
+
+        ClearUndoStack(tab.UndoStack);
+        ClearUndoStack(tab.RedoStack);
+        tab.Engine = reloaded;
+        tab.IsModified = false;
+        tab.CurrentRevision = 0;
+        tab.SavedRevision = 0;
+        tab.NextRevision = 0;
+        tab.DismissedDiskWriteUtc = null;
+        tab.RedactSession = null;
+        tab.WasOriginallyEncrypted = reloaded.IsEncrypted;
+        tab.OriginalPassword = reloaded.OpenedPassword;
+        tab.OriginalPermissions = reloaded.DocumentPermissions;
+        tab.Protection = null;
+        if (_persistWindowState) SessionRecoveryStore.RemoveSnapshot(tab.RecoveryId);
+
+        if (ReferenceEquals(PrimaryView.Engine, oldEngine))
+        {
+            PrimaryView.ReloadDocumentPreservingView(reloaded);
+            PrimaryView.HideExternalChangeBanner();
+            if (_showingOrganizeGrid) OrganizeGridView.LoadDocument(reloaded);
+        }
+        if (ReferenceEquals(SplitView.Engine, oldEngine))
+        {
+            SplitView.ReloadDocumentPreservingView(reloaded);
+            SplitView.HideExternalChangeBanner();
+        }
+
+        ForgetReadText(oldEngine);
+        oldEngine.Dispose();
+        RebuildTabStrip();
+        SyncToolbar();
+        view.ShowToast($"Reloaded latest version of \"{reloaded.FileName}\" from disk");
     }
 
     internal void SyncWindowTitle()
@@ -754,7 +1115,14 @@ public partial class MainWindow : FluentWindow
             Title = "KoraKagaz";
     }
 
-    private bool ApplyEditToView(PdfViewControl view, byte[] updatedBytes, int affectedPageIndex = -1, PdfEngine? expectedEngine = null, string? actionLabel = null)
+    private static void ProtectUnsavedWork(TabDoc tab, PdfViewControl view, PdfEngine engine, byte[] bytes)
+    {
+        if (SessionRecoveryStore.SaveDirtySnapshotAsync(tab.RecoveryId, engine.FilePath, engine.FileName, bytes) || tab.RecoveryLimitWarned) return;
+        tab.RecoveryLimitWarned = true;
+        view.ShowToast($"This file is over {SessionRecoveryStore.MaxSnapshotBytes / (1024 * 1024)} MB, so unsaved changes cannot be recovered after a crash. Save often with Ctrl+S.");
+    }
+
+    internal bool ApplyEditToView(PdfViewControl view, byte[] updatedBytes, int affectedPageIndex = -1, PdfEngine? expectedEngine = null, string? actionLabel = null)
     {
         TabDoc? tab = expectedEngine is not null ? FindTabForEngine(expectedEngine) : FindTabForEngine(view.Engine);
         PdfEngine? oldEngine = expectedEngine ?? view.Engine;
@@ -767,7 +1135,7 @@ public partial class MainWindow : FluentWindow
             AppLogger.Warn("DSC", $"Editing digitally signed PDF '{oldEngine.FileName}' invalidates existing digital signature(s).");
             MessageBox.Show(
                 this,
-                $"Warning: \"{oldEngine.FileName}\" contains {oldEngine.SignatureCount} digital signature(s).\n\nModifying a signed PDF invalidates its existing digital signature(s). Use 'Save As' (Ctrl+Shift+S) if you want to keep the original signed copy intact.",
+                $"Warning: \"{oldEngine.FileName}\" contains {Words.N(oldEngine.SignatureCount, "digital signature")}.\n\nA change makes the signatures invalid. Use 'Save As' (Ctrl+Shift+S) if you want to keep the original signed copy intact.",
                 "Editing Digitally Signed PDF",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -788,7 +1156,7 @@ public partial class MainWindow : FluentWindow
         catch (Exception ex)
         {
             AppLogger.Error("Edit", "Failed to reload edited PDF bytes", ex);
-            MessageBox.Show(this, $"Failed to reload edited PDF: {ex.Message}", "Edit Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Failed to reload edited PDF: {ex.Plain()}", "Edit Error", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
 
@@ -801,18 +1169,24 @@ public partial class MainWindow : FluentWindow
                 tab.OriginalPermissions = oldEngine.DocumentPermissions;
                 if (!string.IsNullOrEmpty(oldEngine.OpenedPassword))
                     tab.OriginalPassword = oldEngine.OpenedPassword;
+                if (!nextEngine.IsEncrypted)
+                {
+                    byte[] closed = oldEngine.RawBytes;
+                    string? opened = oldEngine.OpenedPassword;
+                    tab.Protection = Task.Run(() => PdfProtectionCopy.Remember(closed, opened));
+                }
             }
             bool wasModified = tab.IsModified;
             string cleanLabel = string.IsNullOrWhiteSpace(actionLabel) ? "Edit" : actionLabel.Trim();
             tab.UndoStack.Add(new UndoEntry(oldEngine.RawBytes, affectedPageIndex, tab.CurrentRevision, cleanLabel));
-            TrimUndoStackToBudget(tab.UndoStack);
-            tab.RedoStack.Clear();
+            TrimUndoStackToBudget(tab.UndoStack, tab.RecoveryId);
+            ClearUndoStack(tab.RedoStack);
             tab.Engine = nextEngine;
             tab.RedactSession = null;
             tab.CurrentRevision = ++tab.NextRevision;
             tab.IsModified = tab.CurrentRevision != tab.SavedRevision;
             if (_persistWindowState && SessionRecoveryStore.Enabled)
-                SessionRecoveryStore.SaveDirtySnapshotAsync(tab.RecoveryId, nextEngine.FilePath, nextEngine.FileName, updatedBytes);
+                ProtectUnsavedWork(tab, view, nextEngine, updatedBytes);
             dirtyChanged = wasModified != tab.IsModified;
         }
 
@@ -826,14 +1200,53 @@ public partial class MainWindow : FluentWindow
         }
         if (sameInSplit) SplitView.ReloadDocumentPreservingView(nextEngine, affectedPageIndex);
 
+        nextEngine.PreserveDiskLastWriteUtc(oldEngine.DiskLastWriteUtc);
+        ForgetReadText(oldEngine);
         oldEngine.Dispose();
+        nextEngine.ReacquireOpenFileLock();
         if (dirtyChanged) RebuildTabStrip();
         SyncToolbar();
         return true;
     }
 
+    /// <summary>The document of a view with everything in it: also what is still being typed into a form, or being written.</summary>
+    private PdfEngine? Settled(PdfViewControl view)
+    {
+        DrainPendingViewEditsSynchronously();
+        return view.Engine;
+    }
+
+    private void DrainPendingViewEditsSynchronously()
+    {
+        PrimaryView.CommitPendingFormEdit();
+        SplitView.CommitPendingFormEdit();
+        for (int pass = 0; pass < 4; pass++)
+        {
+            var pending = new List<Task>(2);
+            if (PrimaryView.HasPendingEdits) pending.Add(PrimaryView.DrainPendingEditsAsync());
+            if (SplitView.HasPendingEdits) pending.Add(SplitView.DrainPendingEditsAsync());
+            if (pending.Count == 0) return;
+
+            Task all = Task.WhenAll(pending);
+            if (all.IsCompleted) continue;
+
+            var frame = new DispatcherFrame();
+            // Safety ceiling avoids permanent UI freeze if a background edit ever stalls unexpectedly.
+            Task waitWithCap = Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(15)));
+            _ = waitWithCap.ContinueWith(_ => frame.Continue = false, TaskScheduler.FromCurrentSynchronizationContext());
+            if (!waitWithCap.IsCompleted)
+                Dispatcher.PushFrame(frame);
+            if (!all.IsCompleted)
+            {
+                AppLogger.Warn("Edit", "Timed out waiting for pending background edits to drain");
+                return;
+            }
+        }
+    }
+
     private void UndoOrRedo(bool isRedo)
     {
+        DrainPendingViewEditsSynchronously();
         TabDoc? tab = FindTabForEngine(_activeView.Engine);
         if (tab is null) return;
 
@@ -844,11 +1257,15 @@ public partial class MainWindow : FluentWindow
         UndoEntry entry = fromStack[^1];
         PdfEngine oldEngine = tab.Engine;
         int pageHint = entry.AffectedPageIndex;
+        byte[] entryBytes;
         PdfEngine restored;
         try
         {
+            entryBytes = entry.Bytes ?? (!string.IsNullOrEmpty(entry.SpillPath)
+                ? UndoSpillStore.ReadSpill(entry.SpillPath)
+                : throw new InvalidOperationException("Undo revision data is unavailable."));
             restored = PdfEngine.OpenBytes(
-                entry.Bytes,
+                entryBytes,
                 oldEngine.FilePath,
                 oldEngine.FileName,
                 oldEngine.OpenedPassword,
@@ -859,13 +1276,14 @@ public partial class MainWindow : FluentWindow
         catch (Exception ex)
         {
             AppLogger.Error("History", isRedo ? "Redo failed to reload PDF" : "Undo failed to reload PDF", ex);
-            MessageBox.Show(this, $"Could not {(isRedo ? "redo" : "undo")}: {ex.Message}", "History Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Could not {(isRedo ? "redo" : "undo")}: {ex.Plain()}", "History Error", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
 
         fromStack.RemoveAt(fromStack.Count - 1);
+        UndoSpillStore.DeleteSpill(entry.SpillPath);
         toStack.Add(new UndoEntry(oldEngine.RawBytes, pageHint, tab.CurrentRevision, entry.ActionLabel));
-        TrimUndoStackToBudget(toStack);
+        TrimUndoStackToBudget(toStack, tab.RecoveryId);
 
         bool wasModified = tab.IsModified;
         tab.Engine = restored;
@@ -876,7 +1294,7 @@ public partial class MainWindow : FluentWindow
         if (_persistWindowState)
         {
             if (tab.IsModified && SessionRecoveryStore.Enabled)
-                SessionRecoveryStore.SaveDirtySnapshotAsync(tab.RecoveryId, restored.FilePath, restored.FileName, entry.Bytes);
+                ProtectUnsavedWork(tab, _activeView, restored, entryBytes);
             else
                 SessionRecoveryStore.RemoveSnapshot(tab.RecoveryId);
         }
@@ -888,12 +1306,25 @@ public partial class MainWindow : FluentWindow
         }
         if (ReferenceEquals(SplitView.Engine, oldEngine)) SplitView.ReloadDocumentPreservingView(restored, pageHint);
 
+        ForgetReadText(oldEngine);
         oldEngine.Dispose();
         string opLabel = string.IsNullOrWhiteSpace(entry.ActionLabel) ? "Edit" : entry.ActionLabel;
         AppLogger.Action("History", isRedo ? $"Redo applied: {opLabel}" : $"Undo applied: {opLabel}");
         _activeView.ShowToast(isRedo ? $"Redid: {opLabel}" : $"Undid: {opLabel}");
         if (dirtyChanged) RebuildTabStrip();
         SyncToolbar();
+    }
+
+    /// <summary>
+    /// Text read from a version of a document that is closed or replaced, by a redaction for example, must not stay in memory.
+    /// It is kept while another tab shows the same version.
+    /// </summary>
+    private void ForgetReadText(PdfEngine leaving)
+    {
+        if (leaving.CachedContentHash is not { Length: > 0 } hash) return;
+        if (_tabs.Any(t => !ReferenceEquals(t.Engine, leaving) && t.Engine.CachedContentHash == hash)) return;
+        DocumentOcrIndexService.InvalidateDocument(hash);
+        AiPrivacyFirewall.Forget(hash);
     }
 
     internal static bool IsSyntheticOrTempPath(string? filePath)
@@ -906,9 +1337,7 @@ public partial class MainWindow : FluentWindow
 
     private bool SaveDocument(PdfEngine engine, TabDoc? tab, bool saveAs, bool promptSaveChoice = false)
     {
-        // Flush any in-progress inline AcroForm TextBox edit before saving so the last typed field is never dropped!
-        if (ReferenceEquals(PrimaryView.Engine, engine)) PrimaryView.CommitPendingFormEdit();
-        if (ReferenceEquals(SplitView.Engine, engine)) SplitView.CommitPendingFormEdit();
+        DrainPendingViewEditsSynchronously(); // with the form field that is still being typed in
         if (tab is not null && !ReferenceEquals(tab.Engine, engine))
             engine = tab.Engine;
 
@@ -918,9 +1347,9 @@ public partial class MainWindow : FluentWindow
 
         bool lostEncryption = tab is not null && tab.WasOriginallyEncrypted && !engine.IsEncrypted;
         bool willReEncrypt = false;
-        if (lostEncryption)
+        if (lostEncryption && tab is not null)
         {
-            if (!string.IsNullOrEmpty(tab!.OriginalPassword))
+            if (!string.IsNullOrEmpty(tab.OriginalPassword) || (tab.Protection is { } kept && RunWithWindowAlive("Reading the protection...", () => kept.GetAwaiter().GetResult()) is not null))
             {
                 willReEncrypt = true;
             }
@@ -986,29 +1415,48 @@ public partial class MainWindow : FluentWindow
 
         try
         {
-            byte[] bytesToSave = (engine.IsFileBackedStreaming && string.Equals(targetPath, engine.FilePath, StringComparison.OrdinalIgnoreCase))
-                ? engine.DetachFileStreamForOverwrite()
-                : engine.RawBytes;
-
-            string? savedPassword = engine.OpenedPassword;
-            if (willReEncrypt && tab is not null && !string.IsNullOrEmpty(tab.OriginalPassword))
+            bool samePath = string.Equals(targetPath, engine.FilePath, StringComparison.OrdinalIgnoreCase);
+            bool isInPlaceOverwrite = samePath && File.Exists(targetPath);
+            bool backup = _backupBeforeOverwrite && isInPlaceOverwrite;
+            string? savedPassword = willReEncrypt ? tab!.OriginalPassword : engine.OpenedPassword;
+            string saveLabel = $"Saving {Path.GetFileName(targetPath)}...";
+            byte[] bytesToSave = [];
+            bool wasRepaired = false;
+            try
             {
-                uint pBits = tab.OriginalPermissions;
-                bool allowPrint = (pBits & 0x0004u) != 0;
-                bool allowCopy = (pBits & 0x0010u) != 0;
-                bool allowModify = (pBits & 0x0008u) != 0;
-                bytesToSave = PdfOperations.Protect(bytesToSave, null, tab.OriginalPassword, tab.OriginalPassword, allowPrint, allowCopy, allowModify);
-                savedPassword = tab.OriginalPassword;
+                bytesToSave = RunWithWindowAlive(saveLabel, () =>
+                {
+                    byte[] bytes = engine.HasOpenFileLock && samePath ? engine.DetachFileStreamForOverwrite() : engine.RawBytes;
+                    if (willReEncrypt)
+                    {
+                        uint pBits = tab!.OriginalPermissions;
+                        bytes = (tab.Protection?.GetAwaiter().GetResult() is { } like ? PdfProtectionCopy.Apply(bytes, like, savedPassword) : null)
+                            ?? PdfOperations.Protect(bytes, null, savedPassword, savedPassword,
+                            allowPrint: (pBits & 0x0004u) != 0, allowCopy: (pBits & 0x0010u) != 0, allowModify: (pBits & 0x0008u) != 0);
+                    }
+                    bytesToSave = bytes;
+                    PdfOperations.SaveAtomic(targetPath, bytes, backup, savedPassword, engine.PageCount);
+                    return bytes;
+                });
             }
-
-            bool isInPlaceOverwrite = string.Equals(targetPath, engine.FilePath, StringComparison.OrdinalIgnoreCase) && File.Exists(targetPath);
-            PdfOperations.SaveAtomic(targetPath, bytesToSave, createBackup: _backupBeforeOverwrite && isInPlaceOverwrite);
+            catch (InvalidDataException damaged)
+            {
+                AppLogger.Warn("File", "Integrity check rejected the document being saved", damaged.Message);
+                byte[]? repaired = RunWithWindowAlive("Checking the document...", () => QpdfNativeOptimizer.TryRepair(bytesToSave, savedPassword, out int n) is { } r && n == engine.PageCount ? r : null);
+                if (repaired is null) throw;
+                if (MessageBox.Show(this, $"\"{engine.FileName}\" has internal damage, so it was not saved as it is.\n\nKoraKagaz can rebuild it with all {Words.N(engine.PageCount, "page")} and save that instead. Digital signatures in the file would no longer be valid.\n\nSave a rebuilt copy to \"{Path.GetFileName(targetPath)}\"?", "Damaged PDF", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                    return false;
+                RunWithWindowAlive(saveLabel, () => { PdfOperations.SaveAtomic(targetPath, repaired, backup, savedPassword, engine.PageCount); return true; });
+                bytesToSave = repaired;
+                wasRepaired = true;
+            }
             if (tab is not null)
             {
                 bool pathChanged = !string.Equals(targetPath, engine.FilePath, StringComparison.OrdinalIgnoreCase);
-                if (pathChanged || willReEncrypt)
+                if (pathChanged || willReEncrypt || wasRepaired)
                 {
                     PdfEngine reopened = PdfEngine.OpenBytes(bytesToSave, targetPath, Path.GetFileName(targetPath), savedPassword);
+                    reopened.ReacquireOpenFileLock();
                     bool inPrimary = ReferenceEquals(PrimaryView.Engine, engine);
                     bool inSplit = ReferenceEquals(SplitView.Engine, engine);
                     tab.Engine = reopened;
@@ -1031,7 +1479,11 @@ public partial class MainWindow : FluentWindow
                 else
                 {
                     engine.RefreshDiskLastWriteUtc(targetPath);
+                    engine.ReacquireOpenFileLock();
                 }
+                tab.DismissedDiskWriteUtc = null;
+                if (ReferenceEquals(PrimaryView.Engine, tab.Engine)) PrimaryView.HideExternalChangeBanner();
+                if (ReferenceEquals(SplitView.Engine, tab.Engine)) SplitView.HideExternalChangeBanner();
                 tab.SavedRevision = tab.CurrentRevision;
                 tab.IsModified = false;
                 if (_persistWindowState) SessionRecoveryStore.RemoveSnapshot(tab.RecoveryId);
@@ -1043,7 +1495,7 @@ public partial class MainWindow : FluentWindow
         catch (Exception ex)
         {
             AppLogger.Error("File", $"Failed to save '{targetPath}'", ex);
-            MessageBox.Show(this, $"Could not save PDF: {ex.Message}", "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Could not save PDF: {ex.Plain()}", "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
     }
@@ -1079,6 +1531,7 @@ public partial class MainWindow : FluentWindow
 
     private void ActivateTab(int index, bool forcePrimary = false)
     {
+        DrainPendingViewEditsSynchronously(); // a change still on its way would be lost with the page
         if (index < 0 || index >= _tabs.Count)
         {
             SaveCurrentTabState();
@@ -1128,11 +1581,13 @@ public partial class MainWindow : FluentWindow
         SetActivePane(PrimaryView);
         RebuildTabStrip();
         BringActiveTabIntoView();
+        CheckTabForExternalDiskChange(_tabs[index], PrimaryView);
         SyncToolbar();
     }
 
     internal void OpenTabInSplitPane(int index)
     {
+        DrainPendingViewEditsSynchronously();
         if (index < 0 || index >= _tabs.Count) return;
         _showingHome = false;
         _showingOrganizeGrid = false;
@@ -1209,12 +1664,20 @@ public partial class MainWindow : FluentWindow
         if (showHome)
         {
             _showingOrganizeGrid = false;
+            UpdateHomeGreeting();
             RebuildRecentList();
-            RebuildHomeQuickCards();
-            HomePanel?.ScrollToTop();
+            HomeRecentScroller.ScrollToTop();
         }
         UpdateWorkspaceVisibility();
         SyncToolbar();
+    }
+
+    /// <summary>Brings the pages to the front, from the home screen and from organizing pages. A tool that works on the page would otherwise do so unseen.</summary>
+    private void ShowPages()
+    {
+        if (!_showingHome && !_showingOrganizeGrid) return;
+        _showingOrganizeGrid = false;
+        SetHomeVisible(false);
     }
 
     internal void SetOrganizeGridVisible(bool showGrid)
@@ -1231,300 +1694,30 @@ public partial class MainWindow : FluentWindow
     private void UpdateWorkspaceVisibility()
     {
         HomePanel.Visibility = _showingHome ? Visibility.Visible : Visibility.Collapsed;
+        WorkspaceShell.Visibility = _showingHome ? Visibility.Collapsed : Visibility.Visible;
+        SyncJobsBar();
         OrganizeGridView.Visibility = (!_showingHome && _showingOrganizeGrid) ? Visibility.Visible : Visibility.Collapsed;
         WorkspaceGrid.Visibility = (!_showingHome && !_showingOrganizeGrid && _tabs.Count > 0) ? Visibility.Visible : Visibility.Collapsed;
-
-        if (_homeAmbientMotionActive != _showingHome)
-        {
-            _homeAmbientMotionActive = _showingHome;
-            MotionEffects.PulseOpacity(HomeHeroGlow, _showingHome);
-            if (_showingHome)
-                MotionEffects.FadeSlideIn(HomeHeroBanner, fromY: 6.0, durationMs: 180);
-        }
-    }
-
-    private void HomePanel_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        if (HomePanel.ScrollableHeight <= 0.5) return;
-        e.Handled = true;
-        double step = -e.Delta * 0.32;
-        double next = Math.Clamp(HomePanel.VerticalOffset + step, 0.0, HomePanel.ScrollableHeight);
-        HomePanel.ScrollToVerticalOffset(next);
-    }
-
-    private void OpenPaperBtn_MouseEnter(object sender, MouseEventArgs e) => MotionEffects.AnimateOpenPaper(OpenPaperSheetTx, OpenPaperSheetRot, OpenPaperBackTx, OpenPaperBackRot, hover: true);
-    private void OpenPaperBtn_MouseLeave(object sender, MouseEventArgs e) => MotionEffects.AnimateOpenPaper(OpenPaperSheetTx, OpenPaperSheetRot, OpenPaperBackTx, OpenPaperBackRot, hover: false);
-    private void OpenPaperBtn_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e) => MotionEffects.AnimateOpenPaper(OpenPaperSheetTx, OpenPaperSheetRot, OpenPaperBackTx, OpenPaperBackRot, hover: true, pressed: true);
-    private void OpenPaperBtn_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => MotionEffects.AnimateOpenPaper(OpenPaperSheetTx, OpenPaperSheetRot, OpenPaperBackTx, OpenPaperBackRot, hover: OpenPaperBtn.IsMouseOver);
-    private void UpdateHomeHeroStageVisual(bool hover, bool pressed = false, bool dragActive = false)
-    {
-        MotionEffects.FanFolioSheets(HomeFolioBackRot, HomeFolioBackTx, HomeFolioFrontRot, HomeFolioFrontTx, HomeFolioFrontScale, fanned: hover, pressed: pressed, dragActive: dragActive);
-        if (HomeHeroDropStage is null || HomeHeroActionPill is null || HomeHeroActionLabel is null) return;
-
-        bool active = hover || dragActive || HomeHeroDropStage.IsKeyboardFocused;
-        if (dragActive)
-        {
-            HomeHeroDropStage.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentBrush");
-            HomeHeroDropStage.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentSoftBgBrush");
-            HomeHeroActionPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentBrush");
-            HomeHeroActionLabel.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
-            HomeHeroActionLabel.Text = "Drop to open in KoraKagaz";
-        }
-        else if (active)
-        {
-            HomeHeroDropStage.SetResourceReference(Border.BorderBrushProperty, HomeHeroDropStage.IsKeyboardFocused ? "KoraKagazFocusRingBrush" : "KoraKagazAccentSoftBorderBrush");
-            HomeHeroDropStage.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentSoftBgBrush");
-            HomeHeroActionPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentSoftBorderBrush");
-            HomeHeroActionLabel.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
-            SyncHomeHeroActionText();
-        }
-        else
-        {
-            HomeHeroDropStage.BorderBrush = Brushes.Transparent;
-            HomeHeroDropStage.Background = Brushes.Transparent;
-            HomeHeroActionPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
-            HomeHeroActionLabel.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-            SyncHomeHeroActionText();
-        }
-    }
-
-    private void SyncHomeHeroActionText()
-    {
-        if (HomeHeroActionLabel is null || HomeHeroDropStage is null) return;
-        if (!string.IsNullOrWhiteSpace(_heroLatestRecentName))
-        {
-            HomeHeroActionLabel.Text = $"Resume · {_heroLatestRecentName}";
-            HomeHeroDropStage.ToolTip = $"Click to resume '{_heroLatestRecentName}' immediately — or drag & drop any PDF here (right-click for quick tools)";
-            AutomationProperties.SetName(HomeHeroDropStage, $"Resume latest document {_heroLatestRecentName}, or drop a PDF");
-        }
-        else
-        {
-            HomeHeroActionLabel.Text = "Drop PDF or click to open";
-            HomeHeroDropStage.ToolTip = "Click to open a PDF — or drag & drop any PDF here (right-click for quick tools)";
-            AutomationProperties.SetName(HomeHeroDropStage, "Drop a PDF or click to open a document");
-        }
-    }
-
-    private void ExecuteHomeHeroAction()
-    {
-        if (!string.IsNullOrWhiteSpace(_heroLatestRecentPath) && File.Exists(_heroLatestRecentPath))
-        {
-            OpenPdfFile(_heroLatestRecentPath);
-            return;
-        }
-        Open_Click(this, new RoutedEventArgs());
-    }
-
-    private void HomeHeroDropStage_RequestBringIntoView(object sender, RequestBringIntoViewEventArgs e)
-    {
-        if (Mouse.LeftButton == MouseButtonState.Pressed || HomeHeroDropStage.IsMouseOver)
-            e.Handled = true;
-    }
-
-    private void HomeHeroQuickResume_Click(object sender, RoutedEventArgs e) => ExecuteHomeHeroAction();
-    private void HomeHeroArt_MouseEnter(object sender, MouseEventArgs e) => UpdateHomeHeroStageVisual(hover: true);
-    private void HomeHeroArt_MouseLeave(object sender, MouseEventArgs e) => UpdateHomeHeroStageVisual(hover: false);
-    private void HomeHeroArt_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e) => UpdateHomeHeroStageVisual(hover: true, pressed: true);
-    private void HomeHeroArt_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
-    {
-        UpdateHomeHeroStageVisual(hover: HomeHeroDropStage.IsMouseOver, pressed: false);
-        ExecuteHomeHeroAction();
-    }
-    private void HomeHeroArt_KeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key is Key.Enter or Key.Space)
-        {
-            e.Handled = true;
-            ExecuteHomeHeroAction();
-        }
-    }
-    private void HomeHeroArt_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => UpdateHomeHeroStageVisual(hover: true);
-    private void HomeHeroArt_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => UpdateHomeHeroStageVisual(hover: HomeHeroDropStage.IsMouseOver);
-    private void HomeHeroArt_DragOver(object sender, DragEventArgs e)
-    {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
-        {
-            e.Effects = DragDropEffects.Copy;
-            e.Handled = true;
-            UpdateHomeHeroStageVisual(hover: true, dragActive: true);
-        }
-    }
-    private void HomeHeroArt_DragLeave(object sender, DragEventArgs e) => UpdateHomeHeroStageVisual(hover: false, dragActive: false);
-    private void HomeHeroArt_Drop(object sender, DragEventArgs e)
-    {
-        UpdateHomeHeroStageVisual(hover: false, dragActive: false);
-        if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files)
-        {
-            e.Handled = true;
-            foreach (string f in files)
-            {
-                if (f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
-                    OpenPdfFile(f);
-            }
-        }
-    }
-
-    private void RecentSearchBox_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        string q = RecentSearchBox.Text;
-        RecentSearchPlaceholder.Visibility = string.IsNullOrEmpty(q) ? Visibility.Visible : Visibility.Collapsed;
-        RebuildRecentList(q);
-    }
-
-    private void RebuildRecentList(string? filter = null)
-    {
-        RecentFilesPanel.Children.Clear();
-        List<RecentFileItem> allRecents = RecentFilesStore.Load();
-        string q = (filter ?? RecentSearchBox?.Text ?? string.Empty).Trim();
-        List<RecentFileItem> recents = string.IsNullOrEmpty(q)
-            ? allRecents
-            : allRecents.Where(r =>
-                r.FileName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                r.FolderPath.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
-
-        NoRecentText.Visibility = recents.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        ClearRecentBtn.Visibility = allRecents.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (RecentSearchHost is not null)
-            RecentSearchHost.Visibility = allRecents.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-
-        RecentFileItem? latestLive = allRecents.FirstOrDefault(r => File.Exists(r.FilePath));
-        _heroLatestRecentPath = latestLive?.FilePath;
-        _heroLatestRecentName = latestLive?.FileName;
-        SyncHomeHeroActionText();
-
-        Brush hoverBg = TryFindResource("KoraKagazHoverBrush") as Brush ?? new SolidColorBrush(Color.FromArgb(30, 128, 128, 128));
-        Brush fg = TryFindResource("TextFillColorPrimaryBrush") as Brush ?? Brushes.White;
-        Brush dividerBrush = TryFindResource("KoraKagazDividerBrush") as Brush ?? Brushes.Transparent;
-
-        for (int ri = 0; ri < recents.Count; ri++)
-        {
-            RecentFileItem item = recents[ri];
-            string filePath = item.FilePath;
-            if (ri > 0)
-            {
-                RecentFilesPanel.Children.Add(new Border
-                {
-                    Height = 1,
-                    Margin = new Thickness(12, 1, 12, 1),
-                    Background = dividerBrush,
-                    IsHitTestVisible = false
-                });
-            }
-
-            var rowGrid = new Grid();
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            Color pdfRed = KoraKagazTheme.GetAccentColor(_isDark);
-            var icon = new Border
-            {
-                Width = 32,
-                Height = 32,
-                CornerRadius = new CornerRadius(4),
-                Margin = new Thickness(0, 0, 12, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Background = new SolidColorBrush(Color.FromArgb(_isDark ? (byte)36 : (byte)22, pdfRed.R, pdfRed.G, pdfRed.B)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(_isDark ? (byte)85 : (byte)64, pdfRed.R, pdfRed.G, pdfRed.B)),
-                BorderThickness = new Thickness(1),
-                Child = new TextBlock
-                {
-                    Text = "PDF",
-                    FontSize = 9,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = new SolidColorBrush(pdfRed),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            };
-            Grid.SetColumn(icon, 0);
-
-            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            textStack.Children.Add(new TextBlock { Text = item.FileName, FontWeight = FontWeights.SemiBold, FontSize = 13, Foreground = fg, TextTrimming = TextTrimming.CharacterEllipsis });
-            var metaTb = new TextBlock { Text = $"{item.MetaLine}  •  {item.FolderPath}", FontSize = 11.2, Opacity = 0.68, Foreground = fg, TextTrimming = TextTrimming.CharacterEllipsis };
-            Typography.SetNumeralAlignment(metaTb, FontNumeralAlignment.Tabular);
-            textStack.Children.Add(metaTb);
-            Grid.SetColumn(textStack, 1);
-
-            var remBtn = new Button
-            {
-                Content = "×",
-                Focusable = true,
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
-                Foreground = fg,
-                Opacity = 0.6,
-                Padding = new Thickness(8, 2, 8, 2),
-                FontSize = 15,
-                Cursor = Cursors.Hand,
-                ToolTip = "Remove from recent"
-            };
-            AutomationProperties.SetName(remBtn, $"Remove {item.FileName} from recent documents");
-            remBtn.Click += (_, e) => { e.Handled = true; RecentFilesStore.Remove(filePath); RebuildRecentList(); };
-            Grid.SetColumn(remBtn, 2);
-
-            rowGrid.Children.Add(icon);
-            rowGrid.Children.Add(textStack);
-            rowGrid.Children.Add(remBtn);
-
-            var card = new Border
-            {
-                Padding = new Thickness(12, 9, 8, 9),
-                Margin = new Thickness(2),
-                CornerRadius = new CornerRadius(4),
-                BorderThickness = new Thickness(1),
-                BorderBrush = Brushes.Transparent,
-                Background = Brushes.Transparent,
-                Cursor = Cursors.Hand,
-                Focusable = true,
-                ToolTip = filePath,
-                Child = rowGrid
-            };
-            KeyboardNavigation.SetIsTabStop(card, true);
-            AutomationProperties.SetName(card, $"Open {item.FileName}. {item.MetaLine}");
-            card.RequestBringIntoView += (_, re) => { if (Mouse.LeftButton == MouseButtonState.Pressed || card.IsMouseOver) re.Handled = true; };
-            card.MouseEnter += (_, _) => card.Background = hoverBg;
-            card.MouseLeave += (_, _) => { if (!card.IsKeyboardFocused) card.Background = Brushes.Transparent; };
-            card.GotKeyboardFocus += (_, _) =>
-            {
-                card.BorderThickness = new Thickness(1.5);
-                card.SetResourceReference(Border.BorderBrushProperty, "KoraKagazFocusRingBrush");
-                card.Background = hoverBg;
-            };
-            card.LostKeyboardFocus += (_, _) =>
-            {
-                card.BorderThickness = new Thickness(1);
-                card.BorderBrush = Brushes.Transparent;
-                if (!card.IsMouseOver) card.Background = Brushes.Transparent;
-            };
-            void OpenRecent()
-            {
-                if (!File.Exists(filePath))
-                {
-                    MessageBox.Show(this, $"File no longer exists:\n{filePath}", "Missing File", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    RecentFilesStore.Remove(filePath);
-                    RebuildRecentList();
-                    RebuildHomeQuickCards();
-                    return;
-                }
-                OpenPdfFile(filePath);
-            }
-            card.MouseLeftButtonUp += (_, _) => OpenRecent();
-            card.KeyDown += (_, e) =>
-            {
-                if (e.Key is Key.Enter or Key.Space)
-                {
-                    e.Handled = true;
-                    OpenRecent();
-                }
-            };
-
-            RecentFilesPanel.Children.Add(card);
-        }
     }
 
     private void CloseTab(int index)
     {
+        if (index >= 0 && index < _tabs.Count && _backgroundJobs.Any(j => j.Running && ReferenceEquals(j.Engine, _tabs[index].Engine)))
+        {
+            _activeView.ShowToast("A tool still works on this file. Wait for it or stop it in the bar below");
+            return;
+        }
+        if (_activeTaskCount > _backgroundJobs.Count(j => j.Running) && !MotionEffects.SuppressForAudit)
+        {
+            MessageBox.Show(
+                this,
+                $"Cannot close tab while a task is running:\n\"{_activeTaskLabel}\"\n\nWait for it to finish or click Cancel first.",
+                "Task In Progress",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+        DrainPendingViewEditsSynchronously();
         if (index < 0 || index >= _tabs.Count) return;
         if (!ConfirmCloseDirtyTab(_tabs[index])) return;
 
@@ -1554,6 +1747,8 @@ public partial class MainWindow : FluentWindow
             _closedTabPaths.Push(closedPath);
         }
         if (_persistWindowState) SessionRecoveryStore.RemoveSnapshot(_tabs[index].RecoveryId);
+        ClearUndoStack(_tabs[index].UndoStack);
+        ClearUndoStack(_tabs[index].RedoStack);
         _tabs.RemoveAt(index);
 
         int nextIdx;
@@ -1582,7 +1777,7 @@ public partial class MainWindow : FluentWindow
             RebuildTabStrip();
         }
 
-        DocumentOcrIndexService.CancelDocument(closing.ContentHash);
+        ForgetReadText(closing);
         closing.Dispose();
     }
 
@@ -1605,35 +1800,32 @@ public partial class MainWindow : FluentWindow
 
     private void SyncTabReadingProgress()
     {
-        double fallbackW = Math.Max(20.0, ComputeAdaptiveTabWidth() - 2.0);
         bool sameTabInBothPanes = _splitEnabled && _primaryTabProgressFill is not null && ReferenceEquals(_primaryTabProgressFill, _splitTabProgressFill);
 
-        void UpdateBar(Border? fill, Border? host, PdfViewControl pane, bool isFocused, ref double lastTargetW)
+        static void UpdateBar(Border? fill, ScaleTransform? scale, PdfViewControl pane, bool isFocused, ref double lastFrac)
         {
-            if (fill is null || host is null || pane.Engine is null || pane.PageCount <= 0) return;
+            if (fill is null || scale is null || pane.Engine is null || pane.PageCount <= 0) return;
             fill.Opacity = isFocused ? 1.0 : 0.45;
-            double hostW = host.ActualWidth > 10 ? host.ActualWidth : fallbackW;
             double frac = Math.Clamp((double)Math.Max(1, pane.CurrentPage) / pane.PageCount, 0.10, 1.0);
-            double targetW = hostW * frac;
-            if (Math.Abs(targetW - lastTargetW) > 0.75)
+            if (Math.Abs(frac - lastFrac) > 0.004)
             {
-                lastTargetW = targetW;
-                MotionEffects.AnimateWidth(fill, targetW, durationMs: 170);
+                lastFrac = frac;
+                MotionEffects.AnimateScaleX(scale, frac, durationMs: 140);
             }
         }
 
         if (sameTabInBothPanes)
         {
-            UpdateBar(_primaryTabProgressFill, _primaryTabProgressHost, _activeView, isFocused: true, ref _lastPrimaryTabProgressW);
-            _lastSplitTabProgressW = _lastPrimaryTabProgressW;
+            UpdateBar(_primaryTabProgressFill, _primaryTabProgressScale, _activeView, isFocused: true, ref _lastPrimaryTabProgressFrac);
+            _lastSplitTabProgressFrac = _lastPrimaryTabProgressFrac;
             return;
         }
 
         bool primaryFocused = !_splitEnabled || _activeView == PrimaryView;
         bool splitFocused = _splitEnabled && _activeView == SplitView;
-        UpdateBar(_primaryTabProgressFill, _primaryTabProgressHost, PrimaryView, primaryFocused, ref _lastPrimaryTabProgressW);
+        UpdateBar(_primaryTabProgressFill, _primaryTabProgressScale, PrimaryView, primaryFocused, ref _lastPrimaryTabProgressFrac);
         if (_splitEnabled)
-            UpdateBar(_splitTabProgressFill, _splitTabProgressHost, SplitView, splitFocused, ref _lastSplitTabProgressW);
+            UpdateBar(_splitTabProgressFill, _splitTabProgressScale, SplitView, splitFocused, ref _lastSplitTabProgressFrac);
     }
 
     private void UpdatePaneFocusIndicators()
@@ -1722,22 +1914,23 @@ public partial class MainWindow : FluentWindow
         double avail = TabsScroller is not null && TabsScroller.ActualWidth > 120
             ? TabsScroller.ActualWidth - 8.0
             : Math.Max(600.0, ActualWidth - 200.0);
-        double ideal = (avail / _tabs.Count) - 4.0;
-        return Math.Clamp(ideal, 118.0, 224.0);
+        double ideal = (avail / _tabs.Count) - 3.0;
+        return Math.Clamp(ideal, 72.0, 224.0);
     }
 
     private void UpdateTabOverflowControls()
     {
         if (TabsScroller is null || TabsScrollLeftBtn is null || TabsScrollRightBtn is null || AllTabsMenuBtn is null) return;
-        bool hasMulti = _tabs.Count > 1;
-        bool overflows = TabsScroller.ScrollableWidth > 2.0;
+        bool hasAnyTab = _tabs.Count > 0;
+        bool hasOverflow = TabsScroller.ScrollableWidth > 2.0;
 
-        TabsScrollLeftBtn.Visibility = overflows ? Visibility.Visible : Visibility.Collapsed;
-        TabsScrollRightBtn.Visibility = overflows ? Visibility.Visible : Visibility.Collapsed;
+        TabsScrollLeftBtn.Visibility = hasOverflow ? Visibility.Visible : Visibility.Collapsed;
+        TabsScrollRightBtn.Visibility = hasOverflow ? Visibility.Visible : Visibility.Collapsed;
         TabsScrollLeftBtn.IsEnabled = TabsScroller.HorizontalOffset > 1.0;
         TabsScrollRightBtn.IsEnabled = TabsScroller.HorizontalOffset < TabsScroller.ScrollableWidth - 1.0;
 
-        AllTabsMenuBtn.Visibility = hasMulti ? Visibility.Visible : Visibility.Collapsed;
+        // Always show the tabs & close menu whenever at least 1 tab is open so Close Current / Close All are 1 click away
+        AllTabsMenuBtn.Visibility = hasAnyTab ? Visibility.Visible : Visibility.Collapsed;
         AllTabsMenuBtn.Content = $"▾ {_tabs.Count}";
     }
 
@@ -1820,13 +2013,15 @@ public partial class MainWindow : FluentWindow
 
     private void TabsScrollLeft_Click(object sender, RoutedEventArgs e)
     {
-        TabsScroller.ScrollToHorizontalOffset(Math.Max(0, TabsScroller.HorizontalOffset - Math.Max(180, TabsScroller.ViewportWidth * 0.55)));
+        double step = Math.Max(180.0, TabsScroller.ViewportWidth * 0.55);
+        TabsScroller.ScrollToHorizontalOffset(Math.Max(0.0, TabsScroller.HorizontalOffset - step));
         UpdateTabOverflowControls();
     }
 
     private void TabsScrollRight_Click(object sender, RoutedEventArgs e)
     {
-        TabsScroller.ScrollToHorizontalOffset(Math.Min(TabsScroller.ScrollableWidth, TabsScroller.HorizontalOffset + Math.Max(180, TabsScroller.ViewportWidth * 0.55)));
+        double step = Math.Max(180.0, TabsScroller.ViewportWidth * 0.55);
+        TabsScroller.ScrollToHorizontalOffset(Math.Min(TabsScroller.ScrollableWidth, TabsScroller.HorizontalOffset + step));
         UpdateTabOverflowControls();
     }
 
@@ -1952,6 +2147,25 @@ public partial class MainWindow : FluentWindow
             mi.Click += (_, _) => ActivateTab(idx, forcePrimary: true);
             menu.Items.Add(mi);
         }
+        if (_tabs.Count > 0)
+        {
+            menu.Items.Add(new Separator());
+            if (_activeTabIndex >= 0 && _activeTabIndex < _tabs.Count)
+            {
+                var closeCur = new System.Windows.Controls.MenuItem { Header = "Close Current Tab (Ctrl+W)" };
+                closeCur.Click += (_, _) => CloseTab(_activeTabIndex);
+                menu.Items.Add(closeCur);
+                if (_tabs.Count > 1)
+                {
+                    var closeOthers = new System.Windows.Controls.MenuItem { Header = "Close Other Tabs" };
+                    closeOthers.Click += (_, _) => CloseOtherTabs(_activeTabIndex);
+                    menu.Items.Add(closeOthers);
+                }
+            }
+            var closeAll = new System.Windows.Controls.MenuItem { Header = "Close All Tabs (Ctrl+Shift+W)" };
+            closeAll.Click += (_, _) => CloseAllTabs();
+            menu.Items.Add(closeAll);
+        }
         if (_closedTabPaths.Count > 0)
         {
             menu.Items.Add(new Separator());
@@ -1964,24 +2178,109 @@ public partial class MainWindow : FluentWindow
         menu.IsOpen = true;
     }
 
+    private static readonly Geometry TabDocIconGeo = CreateFrozenTabDocGeo();
+    private static Geometry CreateFrozenTabDocGeo()
+    {
+        Geometry g = Geometry.Parse("M6,3 H14.5 L19,7.5 V19.5 A1.5,1.5 0 0 1 17.5,21 H6.5 A1.5,1.5 0 0 1 5,19.5 V4.5 A1.5,1.5 0 0 1 6.5,3 Z M14,3 V8 H19");
+        if (g.CanFreeze) g.Freeze();
+        return g;
+    }
+
+    private void PopulateTabContextMenu(ContextMenu ctx, int idx)
+    {
+        ctx.Items.Clear();
+        if (idx < 0 || idx >= _tabs.Count) return;
+
+        var splitItem = new System.Windows.Controls.MenuItem { Header = "Open in Side-by-Side Split View" };
+        splitItem.Click += (_, _) => OpenTabInSplitPane(idx);
+        ctx.Items.Add(splitItem);
+        var detachItem = new System.Windows.Controls.MenuItem { Header = "Detach Tab to New Window" };
+        detachItem.Click += (_, _) => DetachTabToNewWindow(idx);
+        ctx.Items.Add(detachItem);
+
+        if (_tabs.Count > 1)
+        {
+            if (idx > 0)
+            {
+                var moveLeft = new System.Windows.Controls.MenuItem { Header = "Move Tab Left (Ctrl+Shift+PgUp)" };
+                moveLeft.Click += (_, _) => MoveTabOrder(idx, idx - 1);
+                ctx.Items.Add(moveLeft);
+            }
+            if (idx < _tabs.Count - 1)
+            {
+                var moveRight = new System.Windows.Controls.MenuItem { Header = "Move Tab Right (Ctrl+Shift+PgDn)" };
+                moveRight.Click += (_, _) => MoveTabOrder(idx, idx + 1);
+                ctx.Items.Add(moveRight);
+            }
+        }
+
+        var otherWin = Application.Current.Windows.OfType<MainWindow>().FirstOrDefault(w => !ReferenceEquals(w, this) && w.IsLoaded);
+        if (otherWin is not null)
+        {
+            var moveItem = new System.Windows.Controls.MenuItem { Header = "Move Tab to Other KoraKagaz Window" };
+            moveItem.Click += (_, _) => TransferTabToWindow(idx, otherWin);
+            ctx.Items.Add(moveItem);
+        }
+
+        if (_tabs.Count > 1)
+        {
+            foreach (var (header, run) in new (string, RoutedEventHandler)[]
+                     { ("Compare Open PDFs...", ComparePdfs_Click), ("Reconcile Open PDFs...", ReconcileDocuments_Click) })
+            {
+                var item = new System.Windows.Controls.MenuItem { Header = header };
+                item.Click += (_, e) => run(this, e);
+                ctx.Items.Add(item);
+            }
+            ctx.Items.Add(new Separator());
+        }
+
+        var folderItem = new System.Windows.Controls.MenuItem { Header = "Open Containing Folder", IsEnabled = idx >= 0 && idx < _tabs.Count && File.Exists(_tabs[idx].Engine.FilePath) };
+        folderItem.Click += (_, _) =>
+        {
+            if (idx >= 0 && idx < _tabs.Count && File.Exists(_tabs[idx].Engine.FilePath))
+                try { var psi = new System.Diagnostics.ProcessStartInfo("explorer.exe") { UseShellExecute = false }; psi.ArgumentList.Add("/select," + _tabs[idx].Engine.FilePath); Outside.Start(psi); } catch (Exception ex) { AppLogger.Warn("Shell", "Reveal in Explorer failed", ex.Message); }
+        };
+        ctx.Items.Add(folderItem);
+        ctx.Items.Add(new Separator());
+
+        var closeThis = new System.Windows.Controls.MenuItem { Header = "Close Tab (Ctrl+W)" };
+        closeThis.Click += (_, _) => CloseTab(idx);
+        ctx.Items.Add(closeThis);
+
+        if (_tabs.Count > 1)
+        {
+            var closeOthers = new System.Windows.Controls.MenuItem { Header = "Close Other Tabs" };
+            closeOthers.Click += (_, _) => CloseOtherTabs(idx);
+            ctx.Items.Add(closeOthers);
+        }
+        if (idx < _tabs.Count - 1)
+        {
+            var closeRight = new System.Windows.Controls.MenuItem { Header = "Close Tabs to the Right" };
+            closeRight.Click += (_, _) => CloseTabsToRight(idx);
+            ctx.Items.Add(closeRight);
+        }
+        var closeAllCtx = new System.Windows.Controls.MenuItem { Header = "Close All Tabs (Ctrl+Shift+W)" };
+        closeAllCtx.Click += (_, _) => CloseAllTabs();
+        ctx.Items.Add(closeAllCtx);
+
+        if (_closedTabPaths.Count > 0)
+        {
+            ctx.Items.Add(new Separator());
+            var reopen = new System.Windows.Controls.MenuItem { Header = "Reopen Last Closed Tab (Ctrl+Shift+T)" };
+            reopen.Click += (_, _) => ReopenLastClosedTab();
+            ctx.Items.Add(reopen);
+        }
+    }
+
     private void RebuildTabStrip()
     {
         TabsStrip.Children.Clear();
         _primaryTabProgressFill = null;
-        _primaryTabProgressHost = null;
+        _primaryTabProgressScale = null;
         _splitTabProgressFill = null;
-        _splitTabProgressHost = null;
-        _lastPrimaryTabProgressW = -1;
-        _lastSplitTabProgressW = -1;
-
-        Brush activeBg = TryFindResource("KoraKagazActiveTabBrush") as Brush ?? Brushes.DimGray;
-        Brush hoverBg = TryFindResource("KoraKagazHoverBrush") as Brush ?? Brushes.Transparent;
-        Brush sepRim = TryFindResource("KoraKagazDividerBrush") as Brush ?? Brushes.Transparent;
-        Brush tabBorder = TryFindResource("KoraKagazBorderBrush") as Brush ?? sepRim;
-        Brush fg = TryFindResource("TextFillColorPrimaryBrush") as Brush ?? Brushes.White;
-        Brush accent = TryFindResource("KoraKagazAccentBrush") as Brush ?? Brushes.IndianRed;
-        Brush accentTrack = TryFindResource("KoraKagazAccentSoftBgBrush") as Brush ?? Brushes.Transparent;
-        Brush emerald = TryFindResource("KoraKagazSuccessBrush") as Brush ?? Brushes.MediumSeaGreen;
+        _splitTabProgressScale = null;
+        _lastPrimaryTabProgressFrac = -1;
+        _lastSplitTabProgressFrac = -1;
 
         double tabWidth = ComputeAdaptiveTabWidth();
 
@@ -1999,54 +2298,64 @@ public partial class MainWindow : FluentWindow
             var title = new TextBlock
             {
                 Text = paneTag + _tabs[i].Engine.FileName,
-                Foreground = fg,
+                FontSize = 12,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
                 FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal
             };
+            title.SetResourceReference(TextBlock.ForegroundProperty, isActive ? "KoraKagazInkBrush" : "KoraKagazInk2Brush");
 
             var closeBtn = new Button
             {
                 Content = "×",
                 Focusable = false,
-                Foreground = fg,
-                Opacity = isActive ? 0.85 : 0.58,
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
-                Padding = new Thickness(5, 0, 3, 0),
+                Width = 20,
+                Height = 20,
+                Padding = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Opacity = isActive ? 0.85 : 0.62,
                 Margin = new Thickness(4, 0, 0, 0),
-                FontSize = 14,
-                Cursor = Cursors.Hand,
+                FontSize = 13,
                 ToolTip = "Close tab (Ctrl+W or Middle-click)"
             };
+            if (TryFindResource("AtelierIconBtn") is Style tabCloseIconStyle)
+                closeBtn.Style = tabCloseIconStyle;
+            closeBtn.SetResourceReference(Control.ForegroundProperty, "KoraKagazInkBrush");
             closeBtn.Click += (_, e) => { e.Handled = true; CloseTab(idx); };
 
-            var leftCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            bool compactTab = tabWidth < 110.0;
+            bool hideInactiveClose = tabWidth < 92.0 && !isActive;
+            if (hideInactiveClose) closeBtn.Visibility = Visibility.Collapsed;
+
+            var leftCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, compactTab ? 4 : 6, 0) };
             var docIconCanv = new Canvas { Width = 24, Height = 24 };
-            docIconCanv.Children.Add(new System.Windows.Shapes.Path
+            var docPath = new System.Windows.Shapes.Path
             {
-                Data = Geometry.Parse("M6,3 H14.5 L19,7.5 V19.5 A1.5,1.5 0 0 1 17.5,21 H6.5 A1.5,1.5 0 0 1 5,19.5 V4.5 A1.5,1.5 0 0 1 6.5,3 Z M14,3 V8 H19"),
-                Stroke = isActive ? accent : fg,
-                Opacity = isActive ? 1.0 : 0.55,
+                Data = TabDocIconGeo,
+                Opacity = isActive ? 1.0 : 0.58,
                 StrokeThickness = 1.85,
                 StrokeLineJoin = PenLineJoin.Round,
-                Fill = isActive ? (TryFindResource("KoraKagazIconDuotoneFillBrush") as Brush ?? Brushes.Transparent) : Brushes.Transparent
-            });
+                Fill = Brushes.Transparent
+            };
+            docPath.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, isActive ? "KoraKagazAccentBrush" : "KoraKagazInk2Brush");
+            if (isActive) docPath.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "KoraKagazIconDuotoneFillBrush");
+            docIconCanv.Children.Add(docPath);
             leftCluster.Children.Add(new Viewbox { Width = 13, Height = 13, VerticalAlignment = VerticalAlignment.Center, Child = docIconCanv });
             if (isDirty || isSigned)
             {
-                leftCluster.Children.Add(new System.Windows.Shapes.Ellipse
+                var statusDot = new System.Windows.Shapes.Ellipse
                 {
                     Width = 6,
                     Height = 6,
-                    Margin = new Thickness(5, 0, 0, 0),
+                    Margin = new Thickness(4, 0, 0, 0),
                     VerticalAlignment = VerticalAlignment.Center,
-                    Fill = isDirty ? accent : emerald,
                     ToolTip = isDirty ? "Unsaved edits" : "Digitally signed"
-                });
+                };
+                statusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, isDirty ? "KoraKagazAccentBrush" : "KoraKagazSuccessBrush");
+                leftCluster.Children.Add(statusDot);
             }
 
-            var content = new DockPanel { LastChildFill = true, Margin = new Thickness(10, 6, 6, 6) };
+            var content = new DockPanel { LastChildFill = true, Margin = compactTab ? new Thickness(6, 3, 4, 3) : new Thickness(10, 3, 5, 3) };
             DockPanel.SetDock(leftCluster, Dock.Left);
             DockPanel.SetDock(closeBtn, Dock.Right);
             content.Children.Add(leftCluster);
@@ -2056,7 +2365,7 @@ public partial class MainWindow : FluentWindow
             var tabShell = new Grid();
             tabShell.Children.Add(content);
 
-            // Top-Edge Live Reading Progress Track on active tab(s) only — never paint a stray dash on an inactive dragged tab
+            // Top-Edge 2.5px Rich Crimson Reading Progress Bar + Full-Width Subtle Track on Active Tab(s)
             if (isActive)
             {
                 int totalPg = Math.Max(1, _tabs[i].Engine.PageCount);
@@ -2068,137 +2377,95 @@ public partial class MainWindow : FluentWindow
                         : (_tabs[i].SavedState?.CurrentPage ?? 1);
                 int curPg = Math.Clamp(rawPg, 1, totalPg);
                 double frac = Math.Clamp((double)curPg / totalPg, 0.10, 1.0);
-                double innerW = Math.Max(20.0, tabWidth - 2.0);
-                double initW = innerW * frac;
                 bool isFocusedTab = !_splitEnabled
                     || (isPrimary && _activeView == PrimaryView)
                     || (isSplitTab && _activeView == SplitView);
 
+                var progressScale = new ScaleTransform(frac, 1.0);
                 var progressFill = new Border
                 {
                     Height = 2.5,
-                    Width = initW,
-                    HorizontalAlignment = HorizontalAlignment.Left,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
                     VerticalAlignment = VerticalAlignment.Top,
-                    Background = accent,
                     Opacity = isFocusedTab ? 1.0 : 0.45,
-                    IsHitTestVisible = false
+                    IsHitTestVisible = false,
+                    RenderTransformOrigin = new Point(0, 0.5),
+                    RenderTransform = progressScale
                 };
+                progressFill.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentBrush");
                 var progressTrack = new Border
                 {
                     Height = 2.5,
+                    Margin = new Thickness(0),
                     VerticalAlignment = VerticalAlignment.Top,
-                    Background = accentTrack,
                     ClipToBounds = true,
                     IsHitTestVisible = false,
                     Child = progressFill
                 };
+                progressTrack.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentSoftBgBrush");
                 tabShell.Children.Add(progressTrack);
                 if (isPrimary)
                 {
-                    _primaryTabProgressHost = progressTrack;
                     _primaryTabProgressFill = progressFill;
-                    _lastPrimaryTabProgressW = initW;
+                    _primaryTabProgressScale = progressScale;
+                    _lastPrimaryTabProgressFrac = frac;
                 }
                 if (isSplitTab)
                 {
-                    _splitTabProgressHost = progressTrack;
                     _splitTabProgressFill = progressFill;
-                    _lastSplitTabProgressW = initW;
+                    _splitTabProgressScale = progressScale;
+                    _lastSplitTabProgressFrac = frac;
                 }
             }
 
             var pill = new Border
             {
+                Tag = "tab_pill",
                 Width = tabWidth,
-                Margin = isActive ? new Thickness(0, 0, 3, -1) : new Thickness(0, 0, 3, 0),
-                CornerRadius = new CornerRadius(4, 4, 0, 0),
+                Height = isActive ? 30 : 29,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = isActive ? new Thickness(0, 0, 2, -1) : new Thickness(0, 0, 2, 0),
+                CornerRadius = new CornerRadius(6, 6, 0, 0),
                 ClipToBounds = true,
-                Background = isDragging ? activeBg : isActive ? activeBg : Brushes.Transparent,
-                BorderBrush = isDragging ? accent : isActive ? tabBorder : sepRim,
-                BorderThickness = isDragging ? new Thickness(1.2, 1.2, 1.2, 0) : isActive ? new Thickness(1, 1, 1, 0) : new Thickness(0, 0, 1, 0),
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = isDragging ? new Thickness(1.2, 1.2, 1.2, 0) : new Thickness(1, 1, 1, 0),
                 Opacity = isDragging ? 0.92 : 1.0,
                 Cursor = Cursors.Hand,
                 Child = tabShell,
                 ToolTip = $"{_tabs[i].Engine.FilePath}\nDrag left/right to reorder  •  Drag into workspace to split  •  Drag outside to detach  •  Middle-click to close"
             };
+            if (isDragging || isActive)
+                pill.SetResourceReference(Border.BackgroundProperty, "KoraKagazActiveTabBrush");
+            if (isDragging)
+                pill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentBrush");
+            else if (isActive)
+                pill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+
             if (!isActive && !isDragging)
             {
-                pill.MouseEnter += (_, _) => pill.Background = hoverBg;
-                pill.MouseLeave += (_, _) => pill.Background = Brushes.Transparent;
+                pill.MouseEnter += (_, _) => { pill.SetResourceReference(Border.BackgroundProperty, "KoraKagazHoverBrush"); if (hideInactiveClose) closeBtn.Visibility = Visibility.Visible; };
+                pill.MouseLeave += (_, _) => { pill.Background = Brushes.Transparent; if (hideInactiveClose) closeBtn.Visibility = Visibility.Collapsed; };
             }
 
-            var ctx = new ContextMenu();
-            var splitItem = new System.Windows.Controls.MenuItem { Header = "Open in Side-by-Side Split View" };
-            splitItem.Click += (_, _) => OpenTabInSplitPane(idx);
-            ctx.Items.Add(splitItem);
-            var detachItem = new System.Windows.Controls.MenuItem { Header = "Detach Tab to New Window" };
-            detachItem.Click += (_, _) => DetachTabToNewWindow(idx);
-            ctx.Items.Add(detachItem);
+            // Populate the existing ContextMenu in-place on ContextMenuOpening so first right-click always works!
+            var tabCtx = new ContextMenu();
+            pill.ContextMenu = tabCtx;
+            pill.ContextMenuOpening += (_, _) => PopulateTabContextMenu(tabCtx, idx);
 
-            if (_tabs.Count > 1)
-            {
-                if (idx > 0)
-                {
-                    var moveLeft = new System.Windows.Controls.MenuItem { Header = "Move Tab Left (Ctrl+Shift+PgUp)" };
-                    moveLeft.Click += (_, _) => MoveTabOrder(idx, idx - 1);
-                    ctx.Items.Add(moveLeft);
-                }
-                if (idx < _tabs.Count - 1)
-                {
-                    var moveRight = new System.Windows.Controls.MenuItem { Header = "Move Tab Right (Ctrl+Shift+PgDn)" };
-                    moveRight.Click += (_, _) => MoveTabOrder(idx, idx + 1);
-                    ctx.Items.Add(moveRight);
-                }
-            }
-
-            var otherWin = Application.Current.Windows.OfType<MainWindow>().FirstOrDefault(w => !ReferenceEquals(w, this) && w.IsLoaded);
-            if (otherWin is not null)
-            {
-                var moveItem = new System.Windows.Controls.MenuItem { Header = "Move Tab to Other KoraKagaz Window" };
-                moveItem.Click += (_, _) => TransferTabToWindow(idx, otherWin);
-                ctx.Items.Add(moveItem);
-            }
-
-            var folderItem = new System.Windows.Controls.MenuItem { Header = "Open Containing Folder" };
-            folderItem.Click += (_, _) =>
-            {
-                if (idx >= 0 && idx < _tabs.Count && File.Exists(_tabs[idx].Engine.FilePath))
-                    try { var psi = new System.Diagnostics.ProcessStartInfo("explorer.exe") { UseShellExecute = false }; psi.ArgumentList.Add("/select," + _tabs[idx].Engine.FilePath); System.Diagnostics.Process.Start(psi); } catch (Exception ex) { AppLogger.Warn("Shell", "Reveal in Explorer failed", ex.Message); }
-            };
-            ctx.Items.Add(folderItem);
-            ctx.Items.Add(new Separator());
-
-            var closeThis = new System.Windows.Controls.MenuItem { Header = "Close Tab (Ctrl+W)" };
-            closeThis.Click += (_, _) => CloseTab(idx);
-            ctx.Items.Add(closeThis);
-
-            if (_tabs.Count > 1)
-            {
-                var closeOthers = new System.Windows.Controls.MenuItem { Header = "Close Other Tabs" };
-                closeOthers.Click += (_, _) => CloseOtherTabs(idx);
-                ctx.Items.Add(closeOthers);
-            }
-            if (idx < _tabs.Count - 1)
-            {
-                var closeRight = new System.Windows.Controls.MenuItem { Header = "Close Tabs to the Right" };
-                closeRight.Click += (_, _) => CloseTabsToRight(idx);
-                ctx.Items.Add(closeRight);
-            }
-            pill.ContextMenu = ctx;
-
-            // Smooth continuous tab drag: capture mouse on TabsScroller (survives live RebuildTabStrip swaps!)
+            // Defer mouse capture until the 7px drag threshold is crossed so normal tab clicks NEVER drop on focus/LostMouseCapture!
             pill.PreviewMouseLeftButtonDown += (_, e) =>
             {
                 if (e.OriginalSource is DependencyObject dep && FindVisualAncestor<Button>(dep) == closeBtn)
                     return;
+                e.Handled = true;
                 _draggingTabIndex = idx;
                 _tabDragStarted = false;
                 _tabDragStartScreen = pill.PointToScreen(e.GetPosition(pill));
-                TabsScroller.CaptureMouse();
             };
 
             pill.MouseDown += (_, e) => { if (e.ChangedButton == MouseButton.Middle) { e.Handled = true; CloseTab(idx); } };
+            System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(pill, true);
             TabsStrip.Children.Add(pill);
         }
 
@@ -2219,6 +2486,7 @@ public partial class MainWindow : FluentWindow
         if (!_tabDragStarted)
         {
             _tabDragStarted = true;
+            TabsScroller.CaptureMouse();
             RebuildTabStrip();
         }
 
@@ -2482,12 +2750,37 @@ public partial class MainWindow : FluentWindow
             CloseTab(i);
     }
 
+    internal void CloseAllTabs()
+    {
+        DrainPendingViewEditsSynchronously();
+        while (_tabs.Count > 0)
+        {
+            int before = _tabs.Count;
+            CloseTab(_tabs.Count - 1);
+            // User clicked Cancel on an unsaved dirty tab prompt -> abort cleanly
+            if (_tabs.Count == before)
+                break;
+        }
+    }
+
+    private bool? _lastToolsSyncHasDoc;
+
     private void SyncToolbar()
     {
         if (!PageBox.IsKeyboardFocused)
             PageBox.Text = _activeView.PageCount > 0 ? _activeView.CurrentPage.ToString() : "0";
-        PageTotalText.Text = $"/ {_activeView.PageCount}";
-        ZoomText.Text = $"{Math.Round(_activeView.Zoom * 100)}%";
+        PageTotalText.Text = _activeView.PrintedNumber(_activeView.CurrentPage) is string printed ? $"/ {_activeView.PageCount} · {printed}" : $"/ {_activeView.PageCount}";
+        if (!ZoomText.IsKeyboardFocused)
+            ZoomText.Text = $"{Math.Round(_activeView.Zoom * 100)}%";
+        if (_activeView.Engine is not null)
+        {
+            double maxPct = Math.Floor(_activeView.GetMaxZoom() * 100.0);
+            ZoomText.ToolTip = $"Custom zoom (10% – {maxPct:N0}% for this PDF) — type a number and press Enter";
+        }
+        else
+        {
+            ZoomText.ToolTip = "Custom zoom percentage";
+        }
 
         TabDoc? tab = FindTabForEngine(_activeView.Engine);
         UndoBtn.IsEnabled = tab is not null && tab.UndoStack.Count > 0;
@@ -2497,21 +2790,19 @@ public partial class MainWindow : FluentWindow
         SaveBtn.IsEnabled = _activeView.Engine is not null;
         bool isDirty = tab?.IsModified == true;
         SaveDot.Visibility = isDirty ? Visibility.Visible : Visibility.Collapsed;
-        SaveBtn.Background = isDirty ? (TryFindResource("KoraKagazAccentSoftBgBrush") as Brush ?? Brushes.Transparent) : Brushes.Transparent;
-        SaveBtn.BorderBrush = isDirty ? (TryFindResource("KoraKagazAccentSoftBorderBrush") as Brush ?? Brushes.Transparent) : Brushes.Transparent;
+        if (isDirty)
+        {
+            SaveBtn.SetResourceReference(Control.BackgroundProperty, "KoraKagazAccentSoftBrush");
+            SaveBtn.SetResourceReference(Control.BorderBrushProperty, "KoraKagazAccentBorderBrush");
+        }
+        else
+        {
+            SaveBtn.Background = Brushes.Transparent;
+            SaveBtn.BorderBrush = Brushes.Transparent;
+        }
 
-        HomeRailToggle.IsChecked = _showingHome;
-        OrganizeRailToggle.IsChecked = !_showingHome && _showingOrganizeGrid;
         SplitViewToggle.IsChecked = _splitEnabled;
-
         bool viewerActive = !_showingHome && !_showingOrganizeGrid && _activeView.Engine is not null;
-        SelectRailToggle.IsChecked = viewerActive && _activeView.ToolMode == PdfToolMode.Select;
-        HandRailToggle.IsChecked = viewerActive && _activeView.ToolMode == PdfToolMode.Hand;
-        EditTextRailToggle.IsChecked = viewerActive && _activeView.ToolMode == PdfToolMode.EditText;
-        NoteModeToggle.IsChecked = viewerActive && _activeView.ToolMode == PdfToolMode.AddNote;
-        StampModeToggle.IsChecked = viewerActive && _activeView.ToolMode == PdfToolMode.AddStamp;
-        RedactModeToggle.IsChecked = viewerActive && _activeView.ToolMode == PdfToolMode.Redact;
-        SyncRailGlideRibbon();
 
         SpreadModeToggle.IsChecked = _activeView.LayoutMode == PdfPageLayoutMode.TwoPageSpread;
         NightPagesToggle.IsChecked = _activeView.NightPages;
@@ -2534,6 +2825,7 @@ public partial class MainWindow : FluentWindow
         SearchBtn.IsEnabled = hasDoc;
         PrintBtn.IsEnabled = hasDoc;
         ZoomOutBtn.IsEnabled = hasDoc;
+        ZoomText.IsEnabled = hasDoc;
         ZoomInBtn.IsEnabled = hasDoc;
         FitWidthBtn.IsEnabled = hasDoc;
         FitPageBtn.IsEnabled = hasDoc;
@@ -2542,32 +2834,89 @@ public partial class MainWindow : FluentWindow
         NightPagesToggle.IsEnabled = hasDoc;
         MarkupBarToggle.IsEnabled = hasDoc;
         CommentsBarToggle.IsEnabled = hasDoc;
-
-        SelectRailToggle.IsEnabled = hasDoc;
-        HandRailToggle.IsEnabled = hasDoc;
-        EditTextRailToggle.IsEnabled = hasDoc;
-        HighlightRailBtn.IsEnabled = hasDoc;
-        NoteModeToggle.IsEnabled = hasDoc;
-        StampModeToggle.IsEnabled = hasDoc;
-        InsertPhotoRailBtn.IsEnabled = hasDoc;
-        OrganizeRailToggle.IsEnabled = PrimaryView.Engine is not null;
-        RedactModeToggle.IsEnabled = hasDoc;
-        SignRailBtn.IsEnabled = hasDoc;
         SplitViewToggle.IsEnabled = _tabs.Count > 0;
 
-        foreach (UIElement child in ToolsSidebarPanel.Children)
+        // Grounded 48px Atelier Precision Left Rail + Optional Undocked Draggable Floating Canvas Dock
+        PdfToolMode curTool = _activeView.ToolMode;
+        if (LeftPrecisionRail is not null)
         {
-            if (child is Button sb && sb.Tag is bool reqDoc && reqDoc)
-                sb.IsEnabled = hasDoc;
+            bool railDocked = !_canvasDockFloating;
+            LeftPrecisionRail.Visibility = railDocked ? Visibility.Visible : Visibility.Collapsed;
+            if (LeftRailCol is not null) LeftRailCol.Width = railDocked ? new GridLength(48) : new GridLength(0);
+
+            RailSelectBtn.IsChecked = viewerActive && curTool == PdfToolMode.Select;
+            RailHandBtn.IsChecked = viewerActive && curTool == PdfToolMode.Hand;
+            RailOrganizeBtn.IsChecked = _showingOrganizeGrid;
+            RailEditTextBtn.IsChecked = viewerActive && curTool == PdfToolMode.EditText;
+            RailNoteBtn.IsChecked = viewerActive && curTool == PdfToolMode.AddNote;
+            RailRedactBtn.IsChecked = viewerActive && curTool == PdfToolMode.Redact;
+
+            RailSelectBtn.IsEnabled = hasDoc;
+            RailHandBtn.IsEnabled = hasDoc;
+            RailOrganizeBtn.IsEnabled = hasDoc;
+            RailEditTextBtn.IsEnabled = hasDoc;
+            RailNoteBtn.IsEnabled = hasDoc;
+            RailStampBtn.IsEnabled = hasDoc;
+            RailRedactBtn.IsEnabled = hasDoc;
+            RailSignBtn.IsEnabled = hasDoc;
+
+            if (railDocked)
+                SyncLeftRailGlideRibbon();
+        }
+
+        if (CanvasToolDockHost is not null)
+        {
+            bool showFloatingDock = _canvasDockFloating && viewerActive;
+            bool wasDockVis = CanvasToolDockHost.Visibility == Visibility.Visible;
+            CanvasToolDockHost.Visibility = showFloatingDock ? Visibility.Visible : Visibility.Collapsed;
+            double dockLeft = PrimaryView.SidebarVisible ? 192.0 : 10.0;
+            if (Math.Abs(CanvasToolDockHost.Margin.Left - dockLeft) > 0.5)
+            {
+                CanvasToolDockHost.Margin = new Thickness(dockLeft, 0, 0, 0);
+                if (_canvasDockCustomPos && CanvasDockPosTx is not null)
+                    ApplyCanvasDockOffset(CanvasDockPosTx.X, CanvasDockPosTx.Y);
+            }
+
+            CanvasSelectBtn.IsChecked = viewerActive && curTool == PdfToolMode.Select;
+            CanvasHandBtn.IsChecked = viewerActive && curTool == PdfToolMode.Hand;
+            CanvasEditTextBtn.IsChecked = viewerActive && curTool == PdfToolMode.EditText;
+            CanvasNoteBtn.IsChecked = viewerActive && curTool == PdfToolMode.AddNote;
+            CanvasRedactBtn.IsChecked = viewerActive && curTool == PdfToolMode.Redact;
+            CanvasOrganizeBtn.IsChecked = _showingOrganizeGrid;
+            CanvasSelectBtn.IsEnabled = hasDoc;
+            CanvasHandBtn.IsEnabled = hasDoc;
+            CanvasEditTextBtn.IsEnabled = hasDoc;
+            CanvasNoteBtn.IsEnabled = hasDoc;
+            CanvasStampBtn.IsEnabled = hasDoc;
+            CanvasRedactBtn.IsEnabled = hasDoc;
+            CanvasSignBtn.IsEnabled = hasDoc;
+            CanvasOrganizeBtn.IsEnabled = hasDoc;
+
+            if (showFloatingDock)
+                SyncCanvasDockGlideRibbon(instant: !wasDockVis);
+        }
+
+        if (UxLifecycleService.IsPowerStudioMode(_uxState))
+            RebuildPowerStudioStrip();
+
+        if (_lastToolsSyncHasDoc != hasDoc)
+        {
+            _lastToolsSyncHasDoc = hasDoc;
+            foreach (UIElement child in ToolsSidebarPanel.Children)
+            {
+                if (child is Button sb && sb.Tag is bool reqDoc && reqDoc)
+                {
+                    sb.IsEnabled = hasDoc;
+                }
+            }
         }
 
         SyncTabReadingProgress();
 
         int sigs = _activeView.Engine?.SignatureCount ?? 0;
-        SigBadgeBtn.Visibility = sigs > 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (sigs > 0) SigBadgeText.Text = sigs == 1 ? "Signed" : $"{sigs} Sigs";
+        // The bar above the page says it already; the badge is the way back once that bar was closed
+        SigBadgeBtn.Visibility = sigs > 0 && _activeView.Engine!.SignedBarClosed ? Visibility.Visible : Visibility.Collapsed;
 
-        StatusOcrLangText.Text = PdfOcrService.GetShortStatusBadge();
         if (_activeView.Engine is PdfEngine stEng && stEng.PageCount > 0)
         {
             int curIdx = Math.Clamp(_activeView.CurrentPage - 1, 0, stEng.PageCount - 1);
@@ -2582,11 +2931,13 @@ public partial class MainWindow : FluentWindow
                 ? $"{stEng.FileLength / (1024.0 * 1024.0):0.00} MB"
                 : $"{stEng.FileLength / 1024.0:0.0} KB";
             string panePrefix = _splitEnabled ? (_activeView == SplitView ? "[Right] " : "[Left] ") : "";
-            StatusDocInfoText.Text = $"{panePrefix}{stEng.FileName}  •  {sizeTag} ({wMm:0} × {hMm:0} mm)  •  {szStr}  •  {stEng.PageCount} pg";
+            if (StatusPageDimsText is not null) StatusPageDimsText.Text = sizeTag.EndsWith("mm", StringComparison.Ordinal) ? sizeTag : $"{sizeTag}  ·  {wMm:0} × {hMm:0} mm";
+            StatusDocInfoText.Text = $"{panePrefix}{stEng.FileName}  ·  {szStr}  ·  {stEng.PageCount} {(stEng.PageCount == 1 ? "page" : "pages")}";
         }
         else
         {
-            StatusDocInfoText.Text = "Ready — Drop PDF, Word, Excel, PPTX, MD, HTML, images, or ZIP";
+            if (StatusPageDimsText is not null) StatusPageDimsText.Text = string.Empty;
+            StatusDocInfoText.Text = "Ready";
         }
     }
 
@@ -2597,8 +2948,7 @@ public partial class MainWindow : FluentWindow
             SyncToolbar();
             return false;
         }
-        if (_showingHome || _showingOrganizeGrid)
-            SetHomeVisible(false);
+        ShowPages();
         return true;
     }
 
@@ -2607,31 +2957,60 @@ public partial class MainWindow : FluentWindow
     private void SplitView_Click(object sender, RoutedEventArgs e)
     {
         if (_tabs.Count == 0) { SyncToolbar(); return; }
-        if (_showingHome || _showingOrganizeGrid) SetHomeVisible(false);
+        ShowPages();
         SetSplitEnabled(!_splitEnabled);
+    }
+
+    private void SyncThemeToggleIcons()
+    {
+        Visibility sunVis = _isDark ? Visibility.Visible : Visibility.Collapsed;
+        Visibility moonVis = _isDark ? Visibility.Collapsed : Visibility.Visible;
+        if (ThemeSunIcon is not null) ThemeSunIcon.Visibility = sunVis;
+        if (ThemeMoonIcon is not null) ThemeMoonIcon.Visibility = moonVis;
+        if (ToolbarThemeSunIcon is not null) ToolbarThemeSunIcon.Visibility = sunVis;
+        if (ToolbarThemeMoonIcon is not null) ToolbarThemeMoonIcon.Visibility = moonVis;
+    }
+
+    private void OnGlobalThemeChanged(bool isDark)
+    {
+        if (_isClosed) return;
+        _isDark = isDark;
+        SyncThemeToggleIcons();
+        UpdatePaneFocusIndicators();
+        PrimaryView?.RefreshThemeBrushes();
+        SplitView?.RefreshThemeBrushes();
     }
 
     internal void ApplyStudioVisualTheme()
     {
         KoraKagazTheme.Apply(_isDark);
-        if (ThemeSunIcon is not null) ThemeSunIcon.Visibility = _isDark ? Visibility.Visible : Visibility.Collapsed;
-        if (ThemeMoonIcon is not null) ThemeMoonIcon.Visibility = _isDark ? Visibility.Collapsed : Visibility.Visible;
-        if (SigBadgeIconPath is not null)
-            SigBadgeIconPath.Stroke = new SolidColorBrush(_isDark ? Color.FromRgb(34, 197, 94) : Color.FromRgb(16, 138, 66));
+        SyncThemeToggleIcons();
+    }
+
+    internal void SetThemeForAudit(bool isDark)
+    {
+        if (_isDark == isDark)
+        {
+            ApplyStudioVisualTheme();
+            return;
+        }
+        ToggleTheme();
     }
 
 
     internal void ToggleTheme()
     {
         _isDark = !_isDark;
-        ApplicationThemeManager.Apply(_isDark ? ApplicationTheme.Dark : ApplicationTheme.Light, WindowBackdropType.Mica, false);
         ApplyStudioVisualTheme();
         RebuildTabStrip();
         UpdatePaneFocusIndicators();
         PrimaryView.RefreshThemeBrushes();
         SplitView.RefreshThemeBrushes();
         RebuildRecentList();
-        RebuildHomeQuickCards();
+        RebuildToolsSidebar(ToolsSearchBox?.Text ?? string.Empty);
+        if (UxLifecycleService.IsPowerStudioMode(_uxState))
+            RebuildPowerStudioStrip();
+        PersistAppPreferencesNow();
     }
 
     private void ToggleTheme_Click(object sender, RoutedEventArgs e) => ToggleTheme();
@@ -2640,10 +3019,9 @@ public partial class MainWindow : FluentWindow
 
     private void PageBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && int.TryParse(PageBox.Text, out int page))
+        if (e.Key == Key.Enter && _activeView.GoToTypedPage(PageBox.Text))
         {
             e.Handled = true;
-            _activeView.ScrollToPage(page);
             _activeView.Focus();
             SyncToolbar();
         }
@@ -2655,6 +3033,63 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void ZoomText_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!ZoomText.IsKeyboardFocusWithin)
+        {
+            e.Handled = true;
+            ZoomText.Focus();
+        }
+    }
+
+    private void ZoomText_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => ZoomText.SelectAll();
+
+    private void ZoomText_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (_activeView.Engine is null) return;
+        string expected = $"{Math.Round(_activeView.Zoom * 100)}%";
+        if (!string.Equals(ZoomText.Text.Trim(), expected, StringComparison.Ordinal))
+            CommitZoomTextInput(refocusViewer: false);
+    }
+
+    private void ZoomText_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            CommitZoomTextInput(refocusViewer: true);
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            ZoomText.Text = $"{Math.Round(_activeView.Zoom * 100)}%";
+            _activeView.Focus();
+            SyncToolbar();
+        }
+    }
+
+    private void CommitZoomTextInput(bool refocusViewer)
+    {
+        if (_activeView.Engine is null) return;
+        double maxZoom = _activeView.GetMaxZoom();
+        double maxPct = Math.Floor(maxZoom * 100.0);
+        if (PdfViewControl.TryParseZoomPercent(ZoomText.Text, maxZoom, out double clampedZoom, out string? warning))
+        {
+            ZoomText.Text = $"{Math.Round(clampedZoom * 100)}%";
+            _activeView.SetZoom(clampedZoom, mode: PdfFitMode.None);
+            if (!string.IsNullOrEmpty(warning))
+                _activeView.ShowToast(warning);
+        }
+        else
+        {
+            ZoomText.Text = $"{Math.Round(_activeView.Zoom * 100)}%";
+            _activeView.ShowToast($"Enter a zoom percentage between 10% and {maxPct:N0}%");
+        }
+        if (refocusViewer)
+            _activeView.Focus();
+        SyncToolbar();
+    }
+
     private void Window_DragOver(object sender, DragEventArgs e)
     {
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
@@ -2663,13 +3098,16 @@ public partial class MainWindow : FluentWindow
             bool supported = HasAnySupportedDropFile(files);
             e.Effects = supported ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
+            if (supported && _showingHome && ShowDropChoices(files!)) { PointAtDropChoice(e); return; }
             if (supported && !_showingHome && !_showingOrganizeGrid && _tabs.Count > 0 && WorkspaceGrid.Visibility == Visibility.Visible)
             {
                 Point wsPt = e.GetPosition(WorkspaceGrid);
                 double wsW = WorkspaceGrid.ActualWidth;
                 if (wsW > 200 && wsPt.X >= 0 && wsPt.X <= wsW && wsPt.Y >= 0 && wsPt.Y <= WorkspaceGrid.ActualHeight)
                 {
-                    string firstName = Path.GetFileName(files!.First(f => ClassifyDroppedFile(f) != DroppedFileCategory.Unsupported));
+                    string? firstSupported = files?.FirstOrDefault(f => ClassifyDroppedFile(f) != DroppedFileCategory.Unsupported);
+                    if (firstSupported is null) return;
+                    string firstName = Path.GetFileName(firstSupported);
                     string curName = _activeTabIndex >= 0 && _activeTabIndex < _tabs.Count ? _tabs[_activeTabIndex].Engine.FileName : "Current PDF";
                     string rightName = _splitEnabled && _splitTabIndex >= 0 && _splitTabIndex < _tabs.Count ? _tabs[_splitTabIndex].Engine.FileName : curName;
 
@@ -2693,24 +3131,88 @@ public partial class MainWindow : FluentWindow
         ShowSplitDropZone(0, "");
     }
 
-    private void Window_DragLeave(object sender, DragEventArgs e) => ShowSplitDropZone(0, "");
+    private void Window_DragLeave(object sender, DragEventArgs e)
+    {
+        ShowSplitDropZone(0, "");
+        // Also comes when the pointer moves from one element to the next
+        Point at = e.GetPosition(this);
+        if (at.X <= 1 || at.Y <= 1 || at.X >= ActualWidth - 2 || at.Y >= ActualHeight - 2) HideDropChoices();
+    }
 
     private void Window_Drop(object sender, DragEventArgs e)
     {
+        if (TakeDropOnHome(e)) { e.Handled = true; return; }
         int dropSide = _splitDropTargetSide;
         ShowSplitDropZone(0, "");
         if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
             if (dropSide == 0 && _splitEnabled && SplitPaneHost.IsMouseOver)
                 dropSide = 2;
-            HandleUniversalFileDrop(files, dropSide);
+            RunUiAction("DropIntake", "Open dropped files", () => HandleUniversalFileDropAsync(files, dropSide));
         }
     }
 
     private void Window_Closing(object sender, CancelEventArgs e)
     {
-        if (!s_confirmedUpdateShutdown)
+        SetFullScreen(false);
+        if (_activeTaskCount > 0 && !MotionEffects.SuppressForAudit)
         {
+            string activeName = string.IsNullOrWhiteSpace(_activeTaskLabel) ? "Background operation" : _activeTaskLabel;
+            MessageBoxResult taskRes = MessageBox.Show(
+                this,
+                $"A task is currently running:\n\"{activeName}\"\n\nClosing KoraKagaz now will cancel the operation and may discard incomplete work.\n\nCancel the running task and exit anyway?",
+                "Task In Progress — KoraKagaz",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (taskRes != MessageBoxResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
+            // Re-check after prompt: if all tasks finished while the user was deciding, exit cleanly without firing a stale cancel.
+            if (_activeTaskCount > 0)
+            {
+                foreach (CancellationTokenSource cts in _activeTaskCts.ToArray())
+                {
+                    try { cts.Cancel(); } catch (Exception) { /* Best-effort cancellation */ }
+                }
+            }
+        }
+        if (_backgroundJobs.FirstOrDefault(j => !j.Running && j.ResultNotSaved) is { } waiting && !MotionEffects.SuppressForAudit &&
+            MessageBox.Show(this, $"\"{waiting.Title.TrimEnd('.')}\" is done, but its result was not used yet and will be lost.\n\nClose anyway?", "Result Not Used", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+        {
+            e.Cancel = true;
+            return;
+        }
+        DrainPendingViewEditsSynchronously();
+        if (!s_confirmedUpdateShutdown && !MotionEffects.SuppressForAudit)
+        {
+            if (_tabs.Count >= 2 && _uxState.PromptOnCloseMultipleTabs)
+            {
+                int dirtyCount = _tabs.Count(t => t.IsModified);
+                int curIdx = (_activeTabIndex >= 0 && _activeTabIndex < _tabs.Count) ? _activeTabIndex : 0;
+                string curName = _tabs[curIdx].Engine.FileName;
+                var multiDlg = new CloseMultipleTabsDialog(_tabs.Count, curName, dirtyCount) { Owner = this };
+                bool? res = multiDlg.ShowDialog();
+                if (res != true || multiDlg.Choice == MultiTabCloseChoice.Cancel)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                if (multiDlg.DontAskAgain)
+                {
+                    _uxState = _uxState with { PromptOnCloseMultipleTabs = false };
+                    PersistAppPreferencesNow();
+                }
+                if (multiDlg.Choice == MultiTabCloseChoice.CloseCurrentTab)
+                {
+                    e.Cancel = true;
+                    CloseTab(curIdx);
+                    return;
+                }
+            }
+
             foreach (TabDoc tab in _tabs.ToList())
             {
                 if (!ConfirmCloseDirtyTab(tab))
@@ -2726,37 +3228,7 @@ public partial class MainWindow : FluentWindow
             foreach (TabDoc tab in _tabs)
                 PersistTabReadingPosition(tab);
 
-            bool isMax = WindowState == WindowState.Maximized;
-            Rect b = (WindowState != WindowState.Normal && !RestoreBounds.IsEmpty)
-                ? RestoreBounds
-                : new Rect(Left, Top, ActualWidth, ActualHeight);
-            WindowStateStore.Save(new PersistedWindowState(
-                IsMaximized: isMax,
-                Left: b.Left,
-                Top: b.Top,
-                Width: b.Width,
-                Height: b.Height,
-                IsDarkTheme: _isDark,
-                OcrLanguage: PdfOcrService.DefaultLanguageTag,
-            PageCacheBudget: PdfViewControl.PageCacheBudget,
-            EnableCrashRecovery: SessionRecoveryStore.Enabled,
-            DefaultSaveAsCopy: _defaultSaveAsCopy,
-            StrictOfflineMode: PdfSignatureService.StrictOfflineRevocation,
-            AutoCheckDependencies: DependencyUpdaterService.AutoCheckEnabled,
-            LastDependencyCheckUtc: DependencyUpdaterService.LastCheckedUtc,
-            OpenEachPdfInNewWindow: OpenEachPdfInNewWindow,
-            ShowSidebarByDefault: PdfViewControl.ShowSidebarByDefault,
-            ReducedMotion: MotionEffects.ReducedMotion,
-            AutoCheckAppUpdates: AppUpdaterService.AutoCheckEnabled,
-            IncludePreReleaseUpdates: AppUpdaterService.IncludePreReleases,
-            SkippedAppVersion: AppUpdaterService.SkippedVersion,
-            LastAppUpdateCheckUtc: AppUpdaterService.LastCheckedUtc,
-            CachedUpdateFeedUrl: AppUpdaterService.GetPersistedFeedCacheState().Url,
-            CachedUpdateFeedETag: AppUpdaterService.GetPersistedFeedCacheState().ETag,
-            LastOpenDirectory: DialogPathMemory.LastOpenDirectory,
-            LastSaveDirectory: DialogPathMemory.LastSaveDirectory,
-            LastOutputDirectory: DialogPathMemory.LastOutputDirectory,
-            BackupBeforeOverwrite: _backupBeforeOverwrite));
+            WindowStateStore.Save(StateToKeep());
             SessionRecoveryStore.RemoveSnapshots(_tabs.Select(t => t.RecoveryId));
         }
         // Deterministically release all file-backed streams before window teardown so external apps never see a lingering lock
@@ -2768,7 +3240,7 @@ public partial class MainWindow : FluentWindow
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        ModifierKeys mods = Keyboard.Modifiers;
+        ModifierKeys mods = e.KeyboardDevice.Modifiers;
         bool ctrl = (mods & ModifierKeys.Control) == ModifierKeys.Control;
         bool shift = (mods & ModifierKeys.Shift) == ModifierKeys.Shift;
         bool alt = (mods & ModifierKeys.Alt) == ModifierKeys.Alt;
@@ -2798,6 +3270,13 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
+        if (e.Key == Key.F11 || (e.Key == Key.Escape && IsFullScreen && !inText))
+        {
+            e.Handled = true;
+            SetFullScreen(e.Key == Key.F11 && !IsFullScreen);
+            return;
+        }
+
         if (e.Key == Key.F3)
         {
             if (EnsureViewerActive())
@@ -2805,6 +3284,14 @@ public partial class MainWindow : FluentWindow
                 e.Handled = true;
                 _activeView.FindNextOrPrevious(shift);
             }
+            return;
+        }
+
+        Key effectiveKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (alt && !ctrl && !shift && effectiveKey == Key.M && !inText)
+        {
+            e.Handled = true;
+            StatusWorkspaceMode_Click(this, new RoutedEventArgs());
             return;
         }
 
@@ -2934,22 +3421,25 @@ public partial class MainWindow : FluentWindow
                     e.Handled = true;
                     return;
                 }
-                if (!shift)
+                double scrollStep = shift ? 220.0 : 90.0;
+                if (e.Key == Key.Down) { e.Handled = true; _activeView.ScrollViewportBy(scrollStep); return; }
+                if (e.Key == Key.Up) { e.Handled = true; _activeView.ScrollViewportBy(-scrollStep); return; }
+                if (_activeView.CanScrollHorizontally)
                 {
-                    if (e.Key == Key.Down) { e.Handled = true; _activeView.ScrollViewportBy(90); return; }
-                    if (e.Key == Key.Up) { e.Handled = true; _activeView.ScrollViewportBy(-90); return; }
-                    if (!_activeView.CanScrollHorizontally)
-                    {
-                        if (e.Key == Key.Right) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage + 1); return; }
-                        if (e.Key == Key.Left) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage - 1); return; }
-                    }
+                    if (e.Key == Key.Right) { e.Handled = true; _activeView.ScrollHorizontalBy(scrollStep); return; }
+                    if (e.Key == Key.Left) { e.Handled = true; _activeView.ScrollHorizontalBy(-scrollStep); return; }
+                }
+                else if (!shift)
+                {
+                    if (e.Key == Key.Right) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage + 1); return; }
+                    if (e.Key == Key.Left) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage - 1); return; }
                 }
             }
 
             if (!ctrl && !alt)
             {
-                if (e.Key == Key.PageDown) { e.Handled = true; _activeView.ScrollViewportBy(_activeView.ViewportHeightDip * 0.88); return; }
-                if (e.Key == Key.PageUp) { e.Handled = true; _activeView.ScrollViewportBy(-_activeView.ViewportHeightDip * 0.88); return; }
+                if (e.Key == Key.PageDown) { e.Handled = true; _activeView.PageOn(1); return; }
+                if (e.Key == Key.PageUp) { e.Handled = true; _activeView.PageOn(-1); return; }
                 if (e.Key == Key.Home) { e.Handled = true; _activeView.ScrollToPage(1); return; }
                 if (e.Key == Key.End) { e.Handled = true; _activeView.ScrollToPage(_activeView.PageCount); return; }
             }
@@ -2965,44 +3455,81 @@ public partial class MainWindow : FluentWindow
             }
         }
 
-        // Alt+1..8 (jump to tab N) & Alt+9 (jump to last tab)
-        if (alt && !ctrl && _tabs.Count > 0)
+        // Alt+Left / Alt+Right (viewer Back / Forward jump history) & Alt+1..9 (jump to tab N)
+        if (alt && !ctrl && !inText)
         {
-            int num = e.Key switch
+            Key effKey = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (!_showingHome && !_showingOrganizeGrid && _activeView.Engine is not null)
             {
-                Key.D1 or Key.NumPad1 => 1,
-                Key.D2 or Key.NumPad2 => 2,
-                Key.D3 or Key.NumPad3 => 3,
-                Key.D4 or Key.NumPad4 => 4,
-                Key.D5 or Key.NumPad5 => 5,
-                Key.D6 or Key.NumPad6 => 6,
-                Key.D7 or Key.NumPad7 => 7,
-                Key.D8 or Key.NumPad8 => 8,
-                Key.D9 or Key.NumPad9 => 9,
-                _ => 0
-            };
-            if (num > 0)
+                if (effKey == Key.Left && _activeView.NavigateBack()) { e.Handled = true; return; }
+                if (effKey == Key.Right && _activeView.NavigateForward()) { e.Handled = true; return; }
+            }
+            if (_tabs.Count > 0)
             {
-                e.Handled = true;
-                int target = num == 9 ? _tabs.Count - 1 : Math.Min(num - 1, _tabs.Count - 1);
-                ActivateTab(target, forcePrimary: true);
-                return;
+                int num = effKey switch
+                {
+                    Key.D1 or Key.NumPad1 => 1,
+                    Key.D2 or Key.NumPad2 => 2,
+                    Key.D3 or Key.NumPad3 => 3,
+                    Key.D4 or Key.NumPad4 => 4,
+                    Key.D5 or Key.NumPad5 => 5,
+                    Key.D6 or Key.NumPad6 => 6,
+                    Key.D7 or Key.NumPad7 => 7,
+                    Key.D8 or Key.NumPad8 => 8,
+                    Key.D9 or Key.NumPad9 => 9,
+                    _ => 0
+                };
+                if (num > 0)
+                {
+                    e.Handled = true;
+                    int target = num == 9 ? _tabs.Count - 1 : Math.Min(num - 1, _tabs.Count - 1);
+                    ActivateTab(target, forcePrimary: true);
+                    return;
+                }
             }
         }
 
         if (!ctrl) return;
 
-        switch (e.Key)
+        // A page that is not on the screen is not turned, moved or copied from
+        bool reading = !_showingHome && !_showingOrganizeGrid && _activeView.Engine is not null;
+        switch (effectiveKey)
         {
             case Key.OemComma:
                 e.Handled = true;
                 Settings_Click(this, new RoutedEventArgs());
                 break;
+            case Key.D:
+                if (shift && !alt && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    SignPdf_Click(this, new RoutedEventArgs());
+                }
+                break;
+            case Key.I:
+                if (shift && !alt && !inText)
+                {
+                    e.Handled = true;
+                    AiConfigure_Click(this, new RoutedEventArgs());
+                }
+                break;
             case Key.E:
-                if (shift && !inText && _activeView.Engine is not null)
+                if (alt && !shift && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    EraseRegionMode_Click(this, new RoutedEventArgs());
+                }
+                else if (shift && !alt && !inText && _activeView.Engine is not null)
                 {
                     e.Handled = true;
                     EditTextMode_Click(this, new RoutedEventArgs());
+                }
+                break;
+            case Key.L:
+                if (alt && !shift && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    TableReflowMode_Click(this, new RoutedEventArgs());
                 }
                 break;
             case Key.N:
@@ -3013,9 +3540,17 @@ public partial class MainWindow : FluentWindow
                 }
                 break;
             case Key.O:
-                e.Handled = true;
-                if (shift && PrimaryView.Engine is not null) SetOrganizeGridVisible(!_showingOrganizeGrid);
-                else Open_Click(this, new RoutedEventArgs());
+                if (alt && !shift && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    OcrPdf_Click(this, new RoutedEventArgs());
+                }
+                else
+                {
+                    e.Handled = true;
+                    if (shift && PrimaryView.Engine is not null) SetOrganizeGridVisible(!_showingOrganizeGrid);
+                    else Open_Click(this, new RoutedEventArgs());
+                }
                 break;
             case Key.S:
                 if (alt && !inText && _activeView.Engine is not null)
@@ -3039,7 +3574,7 @@ public partial class MainWindow : FluentWindow
                 if (!inText) { e.Handled = true; Highlight_Click(this, new RoutedEventArgs()); }
                 break;
             case Key.F:
-                if (IsActive && EnsureViewerActive())
+                if (EnsureViewerActive())
                 {
                     e.Handled = true;
                     _activeView.OpenSearchBar(allTabs: shift, showResultsPanel: shift);
@@ -3061,16 +3596,22 @@ public partial class MainWindow : FluentWindow
                 else _activeView.PrintDocument();
                 break;
             case Key.C:
-                if (!inText)
+                if (alt && !shift && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    CompressPdf_Click(this, new RoutedEventArgs());
+                }
+                else if (!inText)
                 {
                     e.Handled = true;
                     if (shift) CommentsSidebar_Click(this, new RoutedEventArgs());
-                    else _activeView.CopySelectionOrPage();
+                    else if (reading) _activeView.CopySelectionOrPage();
                 }
                 break;
             case Key.A:
-                if (shift) { e.Handled = true; SetAiSidebarVisible(!_aiSidebarVisible); }
-                else if (!inText) { e.Handled = true; _activeView.SelectAllOnCurrentPage(); }
+                if (alt && !shift && !inText) { e.Handled = true; AnnexureCompiler_Click(this, new RoutedEventArgs()); }
+                else if (shift) { e.Handled = true; SetAiSidebarVisible(!_aiSidebarVisible); }
+                else if (!inText && reading) { e.Handled = true; _activeView.SelectAllOnCurrentPage(); }
                 break;
             case Key.B:
                 if (!inText && _activeView.Engine is not null) { e.Handled = true; ToggleSidebar_Click(this, new RoutedEventArgs()); }
@@ -3083,7 +3624,12 @@ public partial class MainWindow : FluentWindow
                 else if (alt && !inText && _activeView.Engine is not null) { e.Handled = true; CopyTableSnip_Click(this, new RoutedEventArgs()); }
                 break;
             case Key.R:
-                if (!inText && _activeView.Engine is not null)
+                if (alt && !shift && !inText && _activeView.Engine is not null)
+                {
+                    e.Handled = true;
+                    RedactPii_Click(this, new RoutedEventArgs());
+                }
+                else if (!inText && reading)
                 {
                     e.Handled = true;
                     if (shift) _activeView.RotateCounterClockwise();
@@ -3091,20 +3637,25 @@ public partial class MainWindow : FluentWindow
                 }
                 break;
             case Key.Left:
-                if (!inText && _activeView.Engine is not null) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage - 1); }
+                if (!inText && reading) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage - 1); }
                 break;
             case Key.Right:
-                if (!inText && _activeView.Engine is not null) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage + 1); }
+                if (!inText && reading) { e.Handled = true; _activeView.ScrollToPage(_activeView.CurrentPage + 1); }
                 break;
             case Key.Home:
-                if (!inText && _activeView.Engine is not null) { e.Handled = true; _activeView.ScrollToPage(1); }
+                if (!inText && reading) { e.Handled = true; _activeView.ScrollToPage(1); }
                 break;
             case Key.End:
-                if (!inText && _activeView.Engine is not null) { e.Handled = true; _activeView.ScrollToPage(_activeView.PageCount); }
+                if (!inText && reading) { e.Handled = true; _activeView.ScrollToPage(_activeView.PageCount); }
                 break;
             case Key.W:
             case Key.F4:
             {
+                if (e.Key == Key.W && shift)
+                {
+                    if (_tabs.Count > 0) { e.Handled = true; CloseAllTabs(); }
+                    break;
+                }
                 int closeIdx = (_splitEnabled && _activeView == SplitView && _splitTabIndex >= 0 && _splitTabIndex < _tabs.Count)
                     ? _splitTabIndex
                     : _activeTabIndex;
@@ -3174,7 +3725,6 @@ public partial class MainWindow : FluentWindow
     internal void FocusPaneForAudit(bool rightPane) => SetActivePane(rightPane ? SplitView : PrimaryView);
     internal void ActivateTabForAudit(int index) => ActivateTab(index);
     internal OrganizePagesControl OrganizeGridRef => OrganizeGridView;
-    internal Border ToolsSidebarRef => ToolsSidebarBorder;
     internal StackPanel ToolsSidebarPanelRef => ToolsSidebarPanel;
     internal TextBox ToolsSearchBoxRef => ToolsSearchBox;
     internal bool IsToolsSidebarVisible => _toolsSidebarVisible;
@@ -3186,55 +3736,30 @@ public partial class MainWindow : FluentWindow
     internal Button TabsScrollRightBtnRef => TabsScrollRightBtn;
     internal Button AllTabsMenuBtnRef => AllTabsMenuBtn;
     internal ScrollViewer TabsScrollerRef => TabsScroller;
+    internal StackPanel TabsStripRef => TabsStrip;
+    internal FrameworkElement LeftPrecisionRailRef => LeftPrecisionRail;
+    internal TranslateTransform LeftRailGlideTxRef => LeftRailGlideTx;
+    internal FrameworkElement CanvasToolDockHostRef => CanvasToolDockHost;
+    internal FrameworkElement ToolbarDetachedUtilsRef => ToolbarDetachedUtils;
+    internal TranslateTransform CanvasDockPosTxRef => CanvasDockPosTx;
+    internal TranslateTransform CanvasDockGlideTxRef => CanvasDockGlideTx;
     internal string GetTabFileNameAt(int idx) => (idx >= 0 && idx < _tabs.Count) ? _tabs[idx].Engine.FileName : string.Empty;
     internal void CloseTabForAudit(int idx) => CloseTab(idx);
     internal int SplitTabIndex => _splitTabIndex;
     internal void SyncToolbarNow() => SyncToolbar();
-#endif
-
-    private ToggleButton? _lastRailActiveBtn;
-
-    private void SyncRailGlideRibbon()
+    internal bool ApplyEditForAudit(byte[] updatedBytes, int affectedPageIndex, string actionLabel)
+        => ApplyEditToView(_activeView, updatedBytes, affectedPageIndex, _activeView.Engine, actionLabel);
+    internal bool SaveActiveDocumentForAudit()
     {
-        if (RailGlideRibbon is null || LeftRailTopGrid is null) return;
-        ToggleButton? active = HomeRailToggle.IsChecked == true ? HomeRailToggle
-            : OrganizeRailToggle.IsChecked == true ? OrganizeRailToggle
-            : SelectRailToggle.IsChecked == true ? SelectRailToggle
-            : HandRailToggle.IsChecked == true ? HandRailToggle
-            : EditTextRailToggle.IsChecked == true ? EditTextRailToggle
-            : NoteModeToggle.IsChecked == true ? NoteModeToggle
-            : StampModeToggle.IsChecked == true ? StampModeToggle
-            : RedactModeToggle.IsChecked == true ? RedactModeToggle
-            : null;
-        if (active is null)
-        {
-            RailGlideRibbon.Visibility = Visibility.Collapsed;
-            _lastRailActiveBtn = null;
-            return;
-        }
-        bool firstSnap = RailGlideRibbon.Visibility != Visibility.Visible || _lastRailActiveBtn is null;
-        RailGlideRibbon.Visibility = Visibility.Visible;
-        if (active.ActualHeight < 1 || LeftRailTopGrid.ActualHeight < 1)
-        {
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, SyncRailGlideRibbon);
-            return;
-        }
-        if (!firstSnap && ReferenceEquals(active, _lastRailActiveBtn)) return;
-        _lastRailActiveBtn = active;
-        try
-        {
-            Point pt = active.TransformToAncestor(LeftRailTopGrid).Transform(new Point(0, 0));
-            double targetY = pt.Y + (active.ActualHeight - RailGlideRibbon.Height) * 0.5 - RailGlideRibbon.Margin.Top;
-            MotionEffects.GlideRibbon(RailGlideRibbonTx, TranslateTransform.YProperty, targetY, durationMs: 170, instant: firstSnap);
-        }
-        catch (InvalidOperationException) { /* Visual disconnected during layout transition */ }
+        TabDoc? tab = _activeTabIndex >= 0 && _activeTabIndex < _tabs.Count ? _tabs[_activeTabIndex] : null;
+        return tab is not null && SaveDocument(tab.Engine, tab, saveAs: false, promptSaveChoice: false);
     }
+#endif
 
     internal void DisposeAll()
     {
-        _isClosed = true;
         ShutdownAiAndMcpSubsystem();
-        DocumentOcrIndexService.CancelAll();
+        DocumentOcrIndexService.ClearAll();
         _depAutoCheckTimer?.Stop();
         _appUpdateTimer?.Stop();
         foreach (CancellationTokenSource cts in _activeTaskCts.ToArray())
@@ -3243,7 +3768,12 @@ public partial class MainWindow : FluentWindow
         }
         PrimaryView.LoadDocument(null);
         SplitView.LoadDocument(null);
-        foreach (TabDoc t in _tabs) t.Engine.Dispose();
+        foreach (TabDoc t in _tabs)
+        {
+            ClearUndoStack(t.UndoStack);
+            ClearUndoStack(t.RedoStack);
+            t.Engine.Dispose();
+        }
         _tabs.Clear();
         _closedTabPaths.Clear();
         _activeTabIndex = -1;

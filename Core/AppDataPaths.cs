@@ -39,12 +39,31 @@ public static class AppDataPaths
         }
         catch
         {
+            // Unprobeable install folder: treat as a standard install. AppLogger depends on this path, so it cannot log here.
             return false;
         }
     }
 
     private static string ResolveRootDirectory()
     {
+        string? envOverride = Environment.GetEnvironmentVariable("KORAKAGAZ_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+            return envOverride.Trim();
+
+        // Isolate automated test & audit runs so they NEVER overwrite the user's real settings/onboarding state
+        string[] cmdArgs = Environment.GetCommandLineArgs();
+        for (int i = 1; i < cmdArgs.Length; i++)
+        {
+            string a = cmdArgs[i];
+            if (a.Equals("--self-test", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("--torture-test", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("--smoke-test", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("--capture-ui", StringComparison.OrdinalIgnoreCase))
+            {
+                return Path.Combine(Path.GetTempPath(), "KoraKagaz_IsolatedAuditProfile");
+            }
+        }
+
         if (IsPortableMode)
             return Path.Combine(AppContext.BaseDirectory, "Data");
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoraKagaz");

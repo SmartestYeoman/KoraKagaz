@@ -8,17 +8,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
-using Wpf.Ui.Controls;
-using Button = System.Windows.Controls.Button;
-using CheckBox = System.Windows.Controls.CheckBox;
-using MessageBox = System.Windows.MessageBox;
-using MessageBoxButton = System.Windows.MessageBoxButton;
-using MessageBoxImage = System.Windows.MessageBoxImage;
-using TextBlock = System.Windows.Controls.TextBlock;
-using TextBox = System.Windows.Controls.TextBox;
 
 namespace KoraKagaz;
 
@@ -45,18 +34,19 @@ public sealed record AppUpdateCheckResult(
 /// <summary>
 /// Zero-dependency app updater supporting GitHub Releases API, static latest.json manifests,
 /// and local manifest files for pre-release testing.
-/// Respects Strict Offline Mode; verifies HTTPS and optional SHA-256 before launching installers.
+/// Respects Strict Offline Mode; verifies HTTPS and SHA-256 before launching installers; a package without a checksum is refused.
 /// </summary>
 public static class AppUpdaterService
 {
     // Set to the official GitHub repository / Releases API / latest.json HTTPS URL once published.
     public const string OfficialFeedUrl = "https://github.com/SmartestYeoman/KoraKagaz";
-    public const int DefaultAutoCheckIntervalHours = 1;
+    public const int DefaultAutoCheckIntervalHours = 24;
 
     private static readonly string FeedCacheFilePath = AppDataPaths.GetPath("update_feed_cache.json");
 
-    public static bool AutoCheckEnabled { get; set; } = true;
-    public static bool IncludePreReleases { get; set; } = true;
+    /// <summary>Off until the user says yes, in the first-run window or in Settings.</summary>
+    public static bool AutoCheckEnabled { get; set; }
+    public static bool IncludePreReleases { get; set; }
     public static string SkippedVersion { get; set; } = string.Empty;
     public static DateTime? LastCheckedUtc { get; set; }
 
@@ -95,25 +85,11 @@ public static class AppUpdaterService
             return (_cachedFeedUrl ?? string.Empty, _cachedFeedETag ?? string.Empty);
     }
 
-    internal static void SavePersistedFeedCache(string url, string etag, string json, string? customCachePath = null)
+    internal static void SavePersistedFeedCache(string json, string? customCachePath = null)
     {
         string cachePath = customCachePath ?? FeedCacheFilePath;
-        string tmp = cachePath + $".{Guid.NewGuid():N}.tmp";
-        try
-        {
-            string? dir = Path.GetDirectoryName(cachePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, json, Encoding.UTF8);
-            File.Move(tmp, cachePath, overwrite: true);
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("Updater", "Could not persist update feed cache", ex.Message);
-        }
-        finally
-        {
-            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp cleanup */ } }
-        }
+        try { SafeFile.WriteText(cachePath, json, Encoding.UTF8); }
+        catch (Exception ex) { AppLogger.Warn("Updater", "Could not persist update feed cache", ex.Message); }
     }
 
     /// <summary>Formats an installer byte size cleanly (B / KB / MB / GB) matching Windows File Explorer binary units.</summary>
@@ -154,7 +130,7 @@ public static class AppUpdaterService
                     return clean;
             }
             Version? v = asm.GetName().Version;
-            if (v is null) return "2.2.0";
+            if (v is null) return "2.3.0";
             return v.Build >= 0 ? $"{v.Major}.{v.Minor}.{v.Build}" : $"{v.Major}.{v.Minor}.0";
         }
     }
@@ -268,7 +244,7 @@ public static class AppUpdaterService
         if (Path.IsPathRooted(s) || s.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
             return s;
 
-        Match ghRepo = Regex.Match(s, @"^https://github\.com/([^/\s]+)/([^/\s#?]+?)(?:\.git)?(?:/releases(?:/latest)?)?/?$", RegexOptions.IgnoreCase);
+        Match ghRepo = Regex.Match(s, @"^https://github\.com/([^/\s]+)/([^/\s#?]+?)(?:\.git)?(?:/releases(?:/latest)?)?/?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (ghRepo.Success)
             return $"https://api.github.com/repos/{ghRepo.Groups[1].Value}/{ghRepo.Groups[2].Value}/releases";
 
@@ -322,6 +298,7 @@ public static class AppUpdaterService
         try
         {
             string json;
+            bool localFeed = Path.IsPathRooted(feed) || feed.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
             if (Path.IsPathRooted(feed) || feed.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
             {
                 string localPath = feed.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
@@ -392,13 +369,14 @@ public static class AppUpdaterService
                             _cachedFeedETag = etag;
                             _cachedFeedJson = json;
                         }
-                        SavePersistedFeedCache(reqUrl, etag, json);
+                        SavePersistedFeedCache(json);
                     }
                 }
             }
 
             LastCheckedUtc = DateTime.UtcNow;
             AppUpdateCheckResult parsed = ParseFeedJson(json, curVer, allowPre);
+            if (!localFeed) parsed = OnlyWebPackages(parsed);
             AppLogger.Action("Updater", $"Checked app updates ({feed}): {parsed.StatusMessage}");
             return parsed;
         }
@@ -411,6 +389,13 @@ public static class AppUpdaterService
             AppLogger.Warn("Updater", "App update check failed", ex.Message);
             return new AppUpdateCheckResult(curVer, false, null, [], $"Could not reach update feed: {ex.Message}", ex.Message);
         }
+    }
+
+    /// <summary>A feed from the internet must not make the app start a file from this PC or from a network share.</summary>
+    internal static AppUpdateCheckResult OnlyWebPackages(AppUpdateCheckResult result)
+    {
+        static AppReleaseInfo Web(AppReleaseInfo r) => Uri.TryCreate(r.DownloadUrl, UriKind.Absolute, out Uri? u) && u.Scheme == Uri.UriSchemeHttps ? r : r with { DownloadUrl = null };
+        return result with { LatestRelease = result.LatestRelease is { } latest ? Web(latest) : null, NewerReleases = [.. result.NewerReleases.Select(Web)] };
     }
 
     public static AppUpdateCheckResult ParseFeedJson(string json, string currentVersion, bool includePreReleases)
@@ -540,7 +525,7 @@ public static class AppUpdaterService
 
         if (string.IsNullOrWhiteSpace(sha256) && !string.IsNullOrWhiteSpace(changelog))
         {
-            Match mSha = Regex.Match(changelog, @"(?:sha-?256)\s*[:=]\s*`?([0-9a-fA-F]{64})`?", RegexOptions.IgnoreCase);
+            Match mSha = Regex.Match(changelog, @"(?:sha-?256)\s*[:=]\s*`?([0-9a-fA-F]{64})`?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             if (mSha.Success)
                 sha256 = mSha.Groups[1].Value.ToLowerInvariant();
         }
@@ -551,17 +536,17 @@ public static class AppUpdaterService
     private static int ScoreAssetName(string name)
     {
         string n = name.ToLowerInvariant();
-        if (n.EndsWith(".sha256") || n.EndsWith(".sig") || n.EndsWith(".cer") || n.EndsWith(".txt") || n.EndsWith(".pdb"))
+        if (n.EndsWith(".sha256", StringComparison.Ordinal) || n.EndsWith(".sig", StringComparison.Ordinal) || n.EndsWith(".cer", StringComparison.Ordinal) || n.EndsWith(".txt", StringComparison.Ordinal) || n.EndsWith(".pdb", StringComparison.Ordinal))
             return -1;
         if (n.Contains("arm64") || n.Contains("x86") || n.Contains("win32") || n.Contains("linux") || n.Contains("macos"))
             return -1;
-        if (n.EndsWith(".exe"))
+        if (n.EndsWith(".exe", StringComparison.Ordinal))
             return (n.Contains("setup") || n.Contains("installer") ? 100 : 80)
                  + (n.Contains("x64") || n.Contains("win-x64") ? 20 : 0)
                  + (n.Contains("korakagaz") ? 5 : 0);
-        if (n.EndsWith(".msi"))
+        if (n.EndsWith(".msi", StringComparison.Ordinal))
             return 70 + (n.Contains("x64") ? 15 : 0);
-        if (n.EndsWith(".zip") && (n.Contains("portable") || n.Contains("win-x64") || n.Contains("x64")))
+        if (n.EndsWith(".zip", StringComparison.Ordinal) && (n.Contains("portable") || n.Contains("win-x64") || n.Contains("x64")))
             return 50 + (n.Contains("portable") ? 10 : 0);
         return -1;
     }
@@ -603,8 +588,13 @@ public static class AppUpdaterService
         if (string.IsNullOrWhiteSpace(release.DownloadUrl))
             throw new InvalidOperationException("This release does not include a direct Windows installer download URL.");
 
+        if (string.IsNullOrWhiteSpace(release.Sha256))
+            throw new InvalidDataException("This release has no checksum, so the app cannot tell whether the download is the real one. Nothing was downloaded. Please use the release page in your browser.");
+
         string dl = release.DownloadUrl.Trim();
-        string updateDir = Path.Combine(Path.GetTempPath(), "KoraKagaz_Updates");
+        string updateDir = Path.Combine(Path.GetTempPath(), "KoraKagaz_Updates", Guid.NewGuid().ToString("N")); // an installer also loads files that lie beside it
+        try { Directory.Delete(Path.GetDirectoryName(updateDir)!, recursive: true); } // earlier downloads
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* None, or one is still running */ }
         Directory.CreateDirectory(updateDir);
 
         bool isLocal = Path.IsPathRooted(dl) || dl.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
@@ -663,45 +653,49 @@ public static class AppUpdaterService
                 await CopyWithProgressAsync(src, dst, total, progress, ct).ConfigureAwait(false);
             }
 
-            if (!string.IsNullOrWhiteSpace(release.Sha256))
-            {
-                string actual = ComputeSha256Hex(tempPath);
-                if (!string.Equals(actual, release.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"SHA-256 verification failed!\nExpected: {release.Sha256}\nActual:   {actual}");
-            }
+            VerifyChecksum(tempPath, release.Sha256);
 
-            File.Move(tempPath, destPath, overwrite: true);
+            SafeFile.CommitTempFile(tempPath, destPath);
             AppLogger.Action("Updater", $"Downloaded update package v{release.Version} -> '{destPath}'");
             return destPath;
         }
         catch
         {
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (Exception) { /* Best-effort temp file cleanup */ }
+            SafeFile.TryDelete(tempPath, "Updater");
             throw;
         }
     }
 
     /// <summary>Launches the downloaded installer and returns true when KoraKagaz should shut down so files unlock cleanly.</summary>
-    public static bool LaunchDownloadedPackage(string packagePath)
+    public static bool LaunchDownloadedPackage(string packagePath, string? sha256)
     {
         if (string.IsNullOrWhiteSpace(packagePath) || !File.Exists(packagePath))
             throw new FileNotFoundException("Downloaded update package not found.", packagePath);
+        // Checked again right before the start, and nobody can change the file in between.
+        using FileStream held = new(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        VerifyChecksum(packagePath, sha256);
         string ext = Path.GetExtension(packagePath).ToLowerInvariant();
         if (ext == ".exe")
         {
-            Process.Start(new ProcessStartInfo(packagePath, "/CLOSEAPPLICATIONS") { UseShellExecute = true });
+            Outside.Start(new ProcessStartInfo(packagePath, "/CLOSEAPPLICATIONS") { UseShellExecute = true });
             return true;
         }
         if (ext == ".msi")
         {
             string safeMsi = packagePath.Replace("\"", "");
-            Process.Start(new ProcessStartInfo("msiexec.exe", $"/i \"{safeMsi}\"") { UseShellExecute = true });
+            Outside.Start(new ProcessStartInfo("msiexec.exe", $"/i \"{safeMsi}\"") { UseShellExecute = true });
             return true;
         }
         var psi = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
         psi.ArgumentList.Add("/select," + packagePath);
-        Process.Start(psi);
+        Outside.Start(psi);
         return false;
+    }
+
+    private static void VerifyChecksum(string path, string? expected)
+    {
+        if (!string.Equals(ComputeSha256Hex(path), expected, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The downloaded update is not the file that was published, so it was not started. Please try again later or use the release page in your browser.");
     }
 
     internal static string ComputeSha256Hex(string filePath)
@@ -732,398 +726,4 @@ public static class AppUpdaterService
 
     private static long? GetLong(JsonElement el, string prop)
         => el.TryGetProperty(prop, out JsonElement v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long l) ? l : null;
-}
-
-/// <summary>
-/// Interactive KoraKagaz App Update &amp; Changelog popup dialog.
-/// Displays version diff, release notes, pre-release channel toggle, live download progress, and 1-click install.
-/// </summary>
-public sealed class AppUpdateDialog : FluentWindow
-{
-    private readonly TextBlock _headlineText;
-    private readonly TextBlock _subStatusText;
-    private readonly Border _channelBadge;
-    private readonly TextBlock _channelBadgeText;
-    private readonly TextBox _changelogBox;
-    private readonly StackPanel _progressPanel;
-    private readonly ProgressBar _progressBar;
-    private readonly TextBlock _progressLabel;
-    private readonly CheckBox _chkAutoCheck;
-    private readonly CheckBox _chkPreRelease;
-    private readonly Button _checkNowBtn;
-    private readonly Button _releasePageBtn;
-    private readonly Button _skipBtn;
-    private readonly Button _primaryBtn;
-    private readonly Button _closeBtn;
-    private readonly Func<bool>? _confirmBeforeInstall;
-    private readonly Action? _onPreferencesChanged;
-
-    private AppUpdateCheckResult? _result;
-    private CancellationTokenSource? _opCts;
-    private bool _isBusy;
-    private bool _isClosed;
-
-    public AppUpdateCheckResult? LatestCheckResult => _result;
-
-    public AppUpdateDialog(AppUpdateCheckResult? initialResult = null, bool autoCheckOnOpen = false, Func<bool>? confirmBeforeInstall = null, Action? onPreferencesChanged = null)
-    {
-        _confirmBeforeInstall = confirmBeforeInstall;
-        _onPreferencesChanged = onPreferencesChanged;
-        Grid body = DialogChrome.CreateShell(this, "KoraKagaz — App Updates & Changelog", 660, 510, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // header card
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // changelog label
-        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // changelog viewer
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // download progress
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // feed & preferences
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // footer
-
-        // 1. Version & status card
-        var headerCard = new Border
-        {
-            CornerRadius = new CornerRadius(7),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(14, 10, 14, 10),
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        headerCard.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
-        headerCard.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
-
-        var hdrDock = new DockPanel { LastChildFill = true };
-        _channelBadgeText = new TextBlock { Text = "UP TO DATE", FontSize = 9.5, FontWeight = FontWeights.Bold };
-        _channelBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazBetaFgBrush");
-        _channelBadge = new Border
-        {
-            CornerRadius = new CornerRadius(4),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(8, 2.5, 8, 2.5),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(10, 0, 0, 0),
-            Child = _channelBadgeText
-        };
-        _channelBadge.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentSoftBgBrush");
-        _channelBadge.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentSoftBorderBrush");
-        DockPanel.SetDock(_channelBadge, Dock.Right);
-        hdrDock.Children.Add(_channelBadge);
-
-        var hdrStack = new StackPanel();
-        _headlineText = new TextBlock { Text = $"KoraKagaz v{AppUpdaterService.CurrentVersion}", FontSize = 15, FontWeight = FontWeights.SemiBold };
-        _subStatusText = new TextBlock { Text = "Click 'Check Now' to check for new builds and changelogs.", FontSize = 11.8, Opacity = 0.78, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
-        hdrStack.Children.Add(_headlineText);
-        hdrStack.Children.Add(_subStatusText);
-        hdrDock.Children.Add(hdrStack);
-        headerCard.Child = hdrDock;
-        Grid.SetRow(headerCard, 0);
-        body.Children.Add(headerCard);
-
-        // 2. Changelog header + scrollable release notes viewer
-        var clLabel = DialogChrome.SectionLabel("Release Notes & Changelog");
-        Grid.SetRow(clLabel, 1);
-        body.Children.Add(clLabel);
-
-        _changelogBox = new TextBox
-        {
-            IsReadOnly = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            FontSize = 12,
-            Padding = new Thickness(12, 10, 12, 10),
-            Margin = new Thickness(0, 0, 0, 10),
-            Text = AppUpdaterService.BuildCombinedChangelog([])
-        };
-        Grid.SetRow(_changelogBox, 2);
-        body.Children.Add(_changelogBox);
-
-        // 3. Download progress panel (collapsed until downloading)
-        _progressPanel = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 10) };
-        _progressLabel = new TextBlock { Text = "Downloading update...", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) };
-        _progressBar = new ProgressBar { Height = 7, Minimum = 0, Maximum = 100, Value = 0 };
-        _progressPanel.Children.Add(_progressLabel);
-        _progressPanel.Children.Add(_progressBar);
-        Grid.SetRow(_progressPanel, 3);
-        body.Children.Add(_progressPanel);
-
-        // 4. Compact update preferences strip
-        var prefsCard = new Border
-        {
-            CornerRadius = new CornerRadius(7),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 8, 12, 8),
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        prefsCard.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
-        prefsCard.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
-
-        var prefsDock = new DockPanel { LastChildFill = true };
-        _checkNowBtn = new Button { Content = "Check Now", Padding = new Thickness(12, 5, 12, 5), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
-        DockPanel.SetDock(_checkNowBtn, Dock.Right);
-        prefsDock.Children.Add(_checkNowBtn);
-
-        var checksWrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-        _chkAutoCheck = new CheckBox
-        {
-            Content = "Auto-check on startup",
-            IsChecked = AppUpdaterService.AutoCheckEnabled,
-            FontSize = 11.8,
-            Margin = new Thickness(0, 0, 18, 0)
-        };
-        _chkPreRelease = new CheckBox
-        {
-            Content = "Include pre-release / test builds",
-            IsChecked = AppUpdaterService.IncludePreReleases,
-            FontSize = 11.8
-        };
-        _chkAutoCheck.Checked += (_, _) => { AppUpdaterService.AutoCheckEnabled = true; _onPreferencesChanged?.Invoke(); };
-        _chkAutoCheck.Unchecked += (_, _) => { AppUpdaterService.AutoCheckEnabled = false; _onPreferencesChanged?.Invoke(); };
-        _chkPreRelease.Checked += (_, _) => { AppUpdaterService.IncludePreReleases = true; _onPreferencesChanged?.Invoke(); };
-        _chkPreRelease.Unchecked += (_, _) => { AppUpdaterService.IncludePreReleases = false; _onPreferencesChanged?.Invoke(); };
-        checksWrap.Children.Add(_chkAutoCheck);
-        checksWrap.Children.Add(_chkPreRelease);
-        prefsDock.Children.Add(checksWrap);
-        prefsCard.Child = prefsDock;
-        Grid.SetRow(prefsCard, 4);
-        body.Children.Add(prefsCard);
-
-        // 5. Footer action row
-        var footer = new DockPanel { LastChildFill = false };
-        var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        _releasePageBtn = new Button { Content = "Release Page", Padding = new Thickness(11, 6, 11, 6), FontSize = 11.8, Margin = new Thickness(0, 0, 8, 0), Visibility = Visibility.Collapsed };
-        _skipBtn = new Button { Content = "Skip Version", Padding = new Thickness(11, 6, 11, 6), FontSize = 11.8, Visibility = Visibility.Collapsed };
-        leftBtns.Children.Add(_releasePageBtn);
-        leftBtns.Children.Add(_skipBtn);
-
-        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        _closeBtn = new Button { Content = "Close", Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) };
-        _closeBtn.Click += (_, _) =>
-        {
-            if (_isBusy)
-            {
-                _opCts?.Cancel();
-                return;
-            }
-            Close();
-        };
-        _primaryBtn = new Button
-        {
-            Content = "Check for Updates",
-            IsDefault = true,
-            Padding = new Thickness(16, 6, 16, 6),
-            FontWeight = FontWeights.SemiBold
-        };
-        rightBtns.Children.Add(_closeBtn);
-        rightBtns.Children.Add(_primaryBtn);
-
-        DockPanel.SetDock(leftBtns, Dock.Left);
-        DockPanel.SetDock(rightBtns, Dock.Right);
-        footer.Children.Add(leftBtns);
-        footer.Children.Add(rightBtns);
-        Grid.SetRow(footer, 5);
-        body.Children.Add(footer);
-
-        // Event wiring
-        _checkNowBtn.Click += async (_, _) => await RunCheckAsync();
-        _primaryBtn.Click += async (_, _) =>
-        {
-            if (_result is { IsUpdateAvailable: true, LatestRelease: not null })
-                await DownloadAndInstallAsync(_result.LatestRelease);
-            else
-                await RunCheckAsync();
-        };
-        _skipBtn.Click += (_, _) =>
-        {
-            if (_result?.LatestRelease is AppReleaseInfo r)
-            {
-                AppUpdaterService.SkippedVersion = r.Version;
-                _onPreferencesChanged?.Invoke();
-                AppLogger.Action("Updater", $"User skipped app update v{r.Version}");
-                Close();
-            }
-        };
-        _releasePageBtn.Click += (_, _) =>
-        {
-            string? url = _result?.LatestRelease?.ReleasePageUrl;
-            if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out Uri? u) && u.Scheme == Uri.UriSchemeHttps)
-            {
-                try { Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true }); }
-                catch (Exception ex) { AppLogger.Warn("Updater", "Could not open release page URL", ex.Message); }
-            }
-        };
-        Closed += (_, _) =>
-        {
-            _isClosed = true;
-            _opCts?.Cancel();
-            _opCts?.Dispose();
-            _opCts = null;
-        };
-
-        if (initialResult is not null)
-            ApplyCheckResult(initialResult);
-
-        Loaded += async (_, _) =>
-        {
-            if (!_isClosed && autoCheckOnOpen && initialResult is null)
-                await RunCheckAsync();
-        };
-    }
-
-    private void SetBusy(bool busy, string? status = null)
-    {
-        _isBusy = busy;
-        if (_isClosed) return;
-        _checkNowBtn.IsEnabled = !busy;
-        _primaryBtn.IsEnabled = !busy;
-        _skipBtn.IsEnabled = !busy;
-        _closeBtn.Content = busy ? "Cancel" : (_result?.IsUpdateAvailable == true ? "Remind Me Later" : "Close");
-        if (status is not null) _subStatusText.Text = status;
-    }
-
-    private async Task RunCheckAsync()
-    {
-        if (_isBusy || _isClosed) return;
-        _opCts?.Cancel();
-        _opCts?.Dispose();
-        _opCts = new CancellationTokenSource();
-        CancellationToken ct = _opCts.Token;
-
-        SetBusy(true, "Checking for KoraKagaz updates...");
-        _channelBadgeText.Text = "CHECKING";
-        try
-        {
-            AppUpdateCheckResult res = await AppUpdaterService.CheckForUpdatesAsync(
-                includePreReleases: _chkPreRelease.IsChecked == true,
-                ct: ct);
-            if (_isClosed || ct.IsCancellationRequested) return;
-            ApplyCheckResult(res);
-        }
-        catch (OperationCanceledException) { }
-        finally
-        {
-            SetBusy(false);
-        }
-    }
-
-    private void ApplyCheckResult(AppUpdateCheckResult res)
-    {
-        _result = res;
-        if (res.IsUpdateAvailable && res.LatestRelease is AppReleaseInfo latest)
-        {
-            _headlineText.Text = $"Update Available: v{latest.Version}  (Installed: v{res.CurrentVersion})";
-            string formattedSize = AppUpdaterService.FormatFileSize(latest.FileSizeBytes);
-            string assetTxt = !string.IsNullOrWhiteSpace(latest.AssetName) ? $"  •  {latest.AssetName}" : "";
-            string sizeTxt = !string.IsNullOrEmpty(formattedSize) ? $"  •  {formattedSize}" : "";
-            string dateTxt = latest.PublishedAt is DateTimeOffset d ? $"  •  {WindowsDateTime.FormatDate(d.LocalDateTime)}" : "";
-            _subStatusText.Text = $"{latest.Title}{dateTxt}{sizeTxt}{assetTxt}";
-            _channelBadgeText.Text = latest.IsPreRelease ? "PRE-RELEASE UPDATE" : "NEW UPDATE";
-            _changelogBox.Text = AppUpdaterService.BuildCombinedChangelog(res.NewerReleases.Count > 0 ? res.NewerReleases : [latest]);
-            _primaryBtn.Content = string.IsNullOrWhiteSpace(latest.DownloadUrl) ? "Open Release Page" : "Download & Install Now";
-            _primaryBtn.IsEnabled = !string.IsNullOrWhiteSpace(latest.DownloadUrl) || !string.IsNullOrWhiteSpace(latest.ReleasePageUrl);
-            _skipBtn.Visibility = Visibility.Visible;
-            _releasePageBtn.Visibility = string.IsNullOrWhiteSpace(latest.ReleasePageUrl) ? Visibility.Collapsed : Visibility.Visible;
-            _closeBtn.Content = "Remind Me Later";
-        }
-        else
-        {
-            _headlineText.Text = $"KoraKagaz v{res.CurrentVersion}";
-            _subStatusText.Text = res.StatusMessage;
-            _channelBadgeText.Text = res.ErrorMessage is null ? "UP TO DATE" : "OFFLINE / INFO";
-            _changelogBox.Text = res.LatestRelease is not null
-                ? AppUpdaterService.BuildCombinedChangelog([res.LatestRelease])
-                : AppUpdaterService.BuildCombinedChangelog([]);
-            _primaryBtn.Content = "Check for Updates";
-            _primaryBtn.IsEnabled = true;
-            _skipBtn.Visibility = Visibility.Collapsed;
-            _releasePageBtn.Visibility = string.IsNullOrWhiteSpace(res.LatestRelease?.ReleasePageUrl) ? Visibility.Collapsed : Visibility.Visible;
-            _closeBtn.Content = "Close";
-        }
-    }
-
-    private async Task DownloadAndInstallAsync(AppReleaseInfo release)
-    {
-        if (_isBusy || _isClosed) return;
-        if (string.IsNullOrWhiteSpace(release.DownloadUrl))
-        {
-            if (!string.IsNullOrWhiteSpace(release.ReleasePageUrl) && Uri.TryCreate(release.ReleasePageUrl, UriKind.Absolute, out Uri? u) && u.Scheme == Uri.UriSchemeHttps)
-            {
-                try { Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true }); }
-                catch (Exception ex) { AppLogger.Warn("Updater", "Could not open release page URL", ex.Message); }
-            }
-            return;
-        }
-
-        if (_confirmBeforeInstall is not null && !_confirmBeforeInstall())
-            return;
-
-        _opCts?.Cancel();
-        _opCts?.Dispose();
-        _opCts = new CancellationTokenSource();
-        CancellationToken ct = _opCts.Token;
-
-        _progressPanel.Visibility = Visibility.Visible;
-        _progressBar.IsIndeterminate = false;
-        _progressBar.Value = 0;
-        _progressLabel.Text = $"Downloading KoraKagaz v{release.Version}...";
-        SetBusy(true, $"Downloading update v{release.Version}...");
-
-        try
-        {
-            var prog = new Progress<(long Received, long? Total)>(p =>
-            {
-                if (_isClosed) return;
-                string recFmt = AppUpdaterService.FormatFileSize(Math.Max(1, p.Received));
-                if (p.Total is long tot && tot > 0)
-                {
-                    double pct = Math.Clamp(p.Received * 100.0 / tot, 0, 100);
-                    _progressBar.IsIndeterminate = false;
-                    _progressBar.Value = pct;
-                    _progressLabel.Text = $"Downloading v{release.Version}: {recFmt} / {AppUpdaterService.FormatFileSize(tot)} ({pct:0}%)";
-                }
-                else
-                {
-                    _progressBar.IsIndeterminate = true;
-                    _progressLabel.Text = $"Downloading v{release.Version}: {recFmt}...";
-                }
-            });
-
-            string pkgPath = await AppUpdaterService.DownloadAndVerifyInstallerAsync(release, prog, ct);
-            if (_isClosed || ct.IsCancellationRequested) return;
-            _progressBar.IsIndeterminate = false;
-            _progressBar.Value = 100;
-            _progressLabel.Text = string.IsNullOrWhiteSpace(release.Sha256)
-                ? "Download complete — launching installer..."
-                : "SHA-256 verified — launching installer...";
-
-            bool shouldShutdown = AppUpdaterService.LaunchDownloadedPackage(pkgPath);
-            if (shouldShutdown)
-            {
-                Close();
-                Application.Current?.Shutdown();
-            }
-            else
-            {
-                MessageBox.Show(this, $"Downloaded portable update package to:\n{pkgPath}\n\nExtract the ZIP over your KoraKagaz folder after closing the app.", "Update Downloaded", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            if (!_isClosed)
-            {
-                _progressPanel.Visibility = Visibility.Collapsed;
-                _subStatusText.Text = "Update download cancelled.";
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Updater", $"Update download/install failed for v{release.Version}", ex);
-            if (!_isClosed)
-            {
-                _progressPanel.Visibility = Visibility.Collapsed;
-                MessageBox.Show(this, $"Could not download or verify update:\n\n{ex.Message}", "Update Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                _subStatusText.Text = "Download failed — you can retry or open the release page.";
-            }
-        }
-        finally
-        {
-            SetBusy(false);
-        }
-    }
 }

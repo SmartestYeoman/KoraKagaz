@@ -1,9 +1,7 @@
-using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace KoraKagaz;
@@ -21,7 +19,8 @@ public sealed class KoraKagazMcpServer : IDisposable
     private readonly Func<PdfEngine?> _getActiveEngine;
     private readonly Func<int> _getCurrentPageIndex;
     private readonly Func<AiAccessPolicy> _getPolicy;
-    private readonly Action<List<RedactionRegion>>? _onStageRedactions;
+    private readonly Action<PdfEngine, List<RedactionRegion>>? _onStageRedactions;
+    private readonly Func<IReadOnlyCollection<string>> _getReadableFiles;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _httpCts;
@@ -36,12 +35,14 @@ public sealed class KoraKagazMcpServer : IDisposable
         Func<PdfEngine?> getActiveEngine,
         Func<int> getCurrentPageIndex,
         Func<AiAccessPolicy> getPolicy,
-        Action<List<RedactionRegion>>? onStageRedactions = null)
+        Action<PdfEngine, List<RedactionRegion>>? onStageRedactions = null,
+        Func<IReadOnlyCollection<string>>? getReadableFiles = null)
     {
         _getActiveEngine = getActiveEngine;
         _getCurrentPageIndex = getCurrentPageIndex;
         _getPolicy = getPolicy;
         _onStageRedactions = onStageRedactions;
+        _getReadableFiles = getReadableFiles ?? (() => []);
     }
 
     public void StartLocalHttpServer(int port = 47832)
@@ -64,7 +65,12 @@ public sealed class KoraKagazMcpServer : IDisposable
                 try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
                 catch (HttpListenerException) { break; }
                 catch (ObjectDisposedException) { break; }
-                catch { continue; }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("MCP", "Accepting a local request failed; retrying", ex.Message);
+                    await Task.Delay(200).ConfigureAwait(false); // never spin if the listener keeps failing
+                    continue;
+                }
 
                 _ = Task.Run(() => HandleHttpRequestAsync(ctx, ct), CancellationToken.None);
             }
@@ -153,6 +159,7 @@ public sealed class KoraKagazMcpServer : IDisposable
         string? pageRange = "All";
         bool allowFull = args.Contains("--allow-full-context", StringComparer.OrdinalIgnoreCase);
         AiToolPermission perms = AiToolPermission.AllReadOnly;
+        var allowedFiles = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -162,6 +169,8 @@ public sealed class KoraKagazMcpServer : IDisposable
                 pageRange = args[++i];
             else if (args[i].Equals("--allow-tools", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 perms = ParseToolPermissionsCsv(args[++i]);
+            else if (args[i].Equals("--allow-file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                allowedFiles.Add(args[++i]);
         }
 
         PdfEngine? engine = null;
@@ -171,7 +180,7 @@ public sealed class KoraKagazMcpServer : IDisposable
                 engine = PdfEngine.OpenFile(pdfPath);
 
             var policy = new AiAccessPolicy(AlwaysRedactForAi: !allowFull, AutoOcrScannedPages: true, AllowedPageRange: pageRange, AllowedTools: perms);
-            using var server = new KoraKagazMcpServer(() => engine, () => 0, () => policy);
+            using var server = new KoraKagazMcpServer(() => engine, () => 0, () => policy, getReadableFiles: () => pdfPath is null ? allowedFiles : [.. allowedFiles, pdfPath]);
 
             string? line;
             while ((line = Console.In.ReadLine()) is not null)
@@ -209,6 +218,7 @@ public sealed class KoraKagazMcpServer : IDisposable
                 case "tables": case "extract_tables": p |= AiToolPermission.ExtractTables; break;
                 case "reconcile": case "reconcile_documents": p |= AiToolPermission.Reconcile; break;
                 case "redact": case "stage_redactions": p |= AiToolPermission.StageRedactions; break;
+                case "pictures": case "get_page_picture": p |= AiToolPermission.ReadPictures; break;
                 case "all": p = AiToolPermission.All; break;
             }
         }
@@ -264,10 +274,54 @@ public sealed class KoraKagazMcpServer : IDisposable
         {
             return MakeError(id, -32000, "Request cancelled");
         }
+        catch (ArgumentException ex)
+        {
+            return MakeError(id, -32602, AiPrivacyFirewall.RedactTextWithTokenMap(ex.Message, _getPolicy(), new(), new(), new()).SanitizedText);
+        }
         catch (Exception ex)
         {
-            return MakeError(id, -32603, $"Internal error: {ex.Message}");
+            // Error texts can hold file paths and document text, so the detail stays in the local log.
+            AppLogger.Error("MCP", "Request failed", ex);
+            return MakeError(id, -32603, "Internal error. The details are in the KoraKagaz log on this computer.");
         }
+    }
+
+    /// <summary>
+    /// Asks a connector of its own, over a small sample document, for its tools and calls each of them. Returns the tools that gave a proper answer.
+    /// The sample holds a made-up PAN; a tool that lets it through does not count as working.
+    /// </summary>
+    internal static async Task<List<string>> VerifyToolsAsync(CancellationToken ct = default)
+    {
+        const string pan = "ABCPK1234F";
+        string dir = Directory.CreateTempSubdirectory("kk_mcp_").FullName;
+        try
+        {
+            string a = Path.Combine(dir, "a.csv"), b = Path.Combine(dir, "b.csv");
+            await File.WriteAllTextAsync(a, "Date,Particulars,Amount\n01-04-2024,Rent,1250.00\n", ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(b, "Date,Particulars,Amount\n01-04-2024,Rent,1250.00\n", ct).ConfigureAwait(false);
+            byte[] pdf = await Task.Run(() => OfficeToPdfService.ConvertPlainTextToPdf($"Connection test\nPAN: {pan}\nRent 1,250.00", "sample"), ct).ConfigureAwait(false);
+            using var engine = PdfEngine.OpenBytes(pdf, "sample.pdf", "sample.pdf");
+            var policy = new AiAccessPolicy(AllowedTools: AiToolPermission.All | AiToolPermission.ReadPictures);
+            using var server = new KoraKagazMcpServer(() => engine, () => 0, () => policy, getReadableFiles: () => [a, b]);
+            async Task<JsonNode?> Ask(string method, JsonObject parameters) => JsonNode.Parse(await server.HandleJsonRpcAsync(
+                new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["method"] = method, ["params"] = parameters }.ToJsonString(), ct).ConfigureAwait(false) ?? "null");
+
+            var working = new List<string>();
+            if ((await Ask("initialize", []).ConfigureAwait(false))?["result"]?["serverInfo"] is null) return working;
+            foreach (JsonNode? tool in (await Ask("tools/list", []).ConfigureAwait(false))?["result"]?["tools"]?.AsArray() ?? [])
+            {
+                string name = tool!["name"]!.GetValue<string>();
+                var arguments = new JsonObject
+                {
+                    ["page"] = 1, ["pages"] = "1", ["query"] = "Rent", ["terms"] = new JsonArray("Rent"), ["source_a_path"] = a, ["source_b_path"] = b
+                };
+                JsonNode? reply = await Ask("tools/call", new JsonObject { ["name"] = name, ["arguments"] = arguments }).ConfigureAwait(false);
+                if (reply?["result"]?["content"] is JsonArray { Count: > 0 } && !reply.ToJsonString().Contains(pan, StringComparison.OrdinalIgnoreCase)) working.Add(name);
+                else AppLogger.Warn("MCP", $"Connection test: {name} gave no proper answer", reply?["error"]?["message"]?.ToString() ?? "");
+            }
+            return working;
+        }
+        finally { Directory.Delete(dir, recursive: true); }
     }
 
     private JsonObject BuildToolsListResult()
@@ -305,6 +359,15 @@ public sealed class KoraKagazMcpServer : IDisposable
                     ["max_chars"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional character budget (2000-120000, default 48000). Omitted pages are explicitly reported." }
                 }));
         }
+        if (policy.HasTool(AiToolPermission.ReadPictures))
+        {
+            tools.Add(ToolDef("get_page_picture", "Returns a picture of a permitted page, or of one figure on it, with private text covered. Costs far more tokens than read_pages: use it only for charts, drawings, stamps and layouts that the text cannot answer.",
+                new JsonObject
+                {
+                    ["page"] = new JsonObject { ["type"] = "integer", ["description"] = "Page number, starting at 1." },
+                    ["picture"] = new JsonObject { ["type"] = "integer", ["description"] = "Which figure of the page, starting at 1. Leave out for the whole page." }
+                }, "page"));
+        }
         if (policy.HasTool(AiToolPermission.Search))
         {
             tools.Add(ToolDef("search_document", "Searches permitted pages of the active PDF and returns firewall-redacted snippets.",
@@ -317,7 +380,7 @@ public sealed class KoraKagazMcpServer : IDisposable
         }
         if (policy.HasTool(AiToolPermission.Reconcile))
         {
-            tools.Add(ToolDef("reconcile_documents", "Reconciles two local files (PDF, Excel .xlsx, or CSV) and returns a firewall-redacted summary & exception list.",
+            tools.Add(ToolDef("reconcile_documents", "Reconciles two files the user has open or has allowed (PDF, Excel .xlsx, or CSV) and returns a firewall-redacted summary & exception list.",
                 new JsonObject
                 {
                     ["source_a_path"] = new JsonObject { ["type"] = "string", ["description"] = "Path to Source A file." },
@@ -353,7 +416,7 @@ public sealed class KoraKagazMcpServer : IDisposable
                 List<int> allowed = AiPrivacyFirewall.ResolveAllowedPages(engine.PageCount, policy.AllowedPageRange, _getCurrentPageIndex());
                 var info = new JsonObject
                 {
-                    ["fileName"] = engine.FileName,
+                    ["fileName"] = AiPrivacyFirewall.SafeDocumentName(engine.FileName, policy.AlwaysRedactForAi),
                     ["totalPages"] = engine.PageCount,
                     ["permittedPages"] = allowed.Count,
                     ["permittedRangeSpec"] = policy.AllowedPageRange,
@@ -411,7 +474,7 @@ public sealed class KoraKagazMcpServer : IDisposable
 
                 var outline = new JsonObject
                 {
-                    ["fileName"] = engine.FileName,
+                    ["fileName"] = AiPrivacyFirewall.SafeDocumentName(engine.FileName, policy.AlwaysRedactForAi),
                     ["totalPages"] = engine.PageCount,
                     ["permittedPages"] = allowed.Count,
                     ["estimatedTotalTokens"] = totalEstTokens,
@@ -440,6 +503,29 @@ public sealed class KoraKagazMcpServer : IDisposable
 
                 AiFirewallSnapshot snap = await AiPrivacyFirewall.BuildProtectedContextAsync(engine, policy, _getCurrentPageIndex(), subset, null, ct, useCompactMarkdown: useMd).ConfigureAwait(false);
                 return MakeToolTextResult(id, snap.BuildPromptContext(maxChars));
+            }
+
+            case "get_page_picture":
+            {
+                if (!policy.HasTool(AiToolPermission.ReadPictures))
+                    return MakeError(id, -32003, "Access denied: user has not allowed pictures of pages for AI/MCP.");
+                if (engine is null)
+                    return MakeToolTextResult(id, "No PDF document is currently open.");
+                if (args["page"] is not JsonValue pv || !pv.TryGetValue(out int pageNo)
+                    || !AiPrivacyFirewall.ResolveAllowedPages(engine.PageCount, policy.AllowedPageRange, _getCurrentPageIndex()).Contains(pageNo - 1))
+                    return MakeError(id, -32602, "Give a permitted page number in 'page'.");
+                int? which = args["picture"] is JsonValue wv && wv.TryGetValue(out int wn) ? wn : null;
+
+                // All permitted pages, so that a name labelled on page 1 is covered on page 9 as well.
+                AiFirewallSnapshot known = await AiPrivacyFirewall.BuildProtectedContextAsync(engine, policy, _getCurrentPageIndex(), null, null, ct).ConfigureAwait(false);
+                AiPictureResult pic = await AiPicture.MakeAsync(engine, known, pageNo - 1, which, ct).ConfigureAwait(false);
+                if (pic.Data is null) return MakeToolTextResult(id, pic.Note);
+                return MakeResult(id, new JsonObject
+                {
+                    ["content"] = new JsonArray(
+                        new JsonObject { ["type"] = "text", ["text"] = $"{pic.Note} About {pic.EstimatedTokens} tokens." },
+                        new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(pic.Data), ["mimeType"] = pic.MimeType })
+                });
             }
 
             case "search_document":
@@ -520,7 +606,15 @@ public sealed class KoraKagazMcpServer : IDisposable
                         }
                     }
                 }
-                return MakeToolTextResult(id, tableCount == 0 ? "No structured tables detected on permitted pages." : sb.ToString());
+                if (tableCount == 0) return MakeToolTextResult(id, "No structured tables detected on permitted pages.");
+                string tablesOut = sb.ToString();
+                if (policy.AlwaysRedactForAi)
+                {
+                    // A cell alone has no label beside it; the whole table does ("A/c No | 1234...").
+                    tablesOut = AiPrivacyFirewall.RedactTextWithTokenMap(tablesOut, policy, origToTok, tokToOrig, counters).SanitizedText;
+                    tablesOut = AiPrivacyFirewall.MaskKnownOriginals(tablesOut, tokToOrig, out _);
+                }
+                return MakeToolTextResult(id, tablesOut);
             }
 
             case "reconcile_documents":
@@ -529,18 +623,25 @@ public sealed class KoraKagazMcpServer : IDisposable
                     return MakeError(id, -32003, "Access denied: user has not granted Reconcile permission to AI/MCP.");
                 string pathA = args["source_a_path"]?.GetValue<string>() ?? string.Empty;
                 string pathB = args["source_b_path"]?.GetValue<string>() ?? string.Empty;
-                if (!File.Exists(pathA) || !File.Exists(pathB))
-                    return MakeError(id, -32602, "Both source_a_path and source_b_path must exist on disk.");
+                // Only files the user opened or listed: an AI must not be able to read, or test for, other files on this PC.
+                var readable = new HashSet<string>(_getReadableFiles().Where(f => !string.IsNullOrWhiteSpace(f)).Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
+                bool Readable(string f) => Path.IsPathFullyQualified(f) && readable.Contains(Path.GetFullPath(f)) && File.Exists(f);
+                if (!Readable(pathA) || !Readable(pathB))
+                    return MakeError(id, -32003, "Access denied: both files must be open in KoraKagaz, or listed with --allow-file when the server is started.");
+                if (!string.Equals(policy.AllowedPageRange?.Trim(), "All", StringComparison.OrdinalIgnoreCase))
+                    return MakeError(id, -32003, "Access denied: reconciliation reads whole files, but the user limited AI to some pages.");
 
                 decimal tol = args["amount_tolerance"] is JsonValue jv && jv.TryGetValue<double>(out double td) ? (decimal)Math.Max(0, td) : 1.00m;
                 var recA = await ReconciliationService.ExtractRecordsFromFileAsync(pathA, null, policy.AutoOcrScannedPages, null, ct).ConfigureAwait(false);
                 var recB = await ReconciliationService.ExtractRecordsFromFileAsync(pathB, null, policy.AutoOcrScannedPages, null, ct).ConfigureAwait(false);
-                ReconciliationResult res = ReconciliationService.Reconcile(Path.GetFileName(pathA), recA, Path.GetFileName(pathB), recB, new ReconcileOptions(AmountTolerance: tol));
+                ReconciliationResult res = ReconciliationService.Reconcile("Source A", recA, "Source B", recB, new ReconcileOptions(AmountTolerance: tol));
 
                 var rawSb = new StringBuilder();
                 rawSb.AppendLine(res.Summary);
                 foreach (ReconcileMatchRow ex in res.Rows.Where(r => r.IsException).Take(40))
                     rawSb.AppendLine($"- [{ex.StatusLabel}] Key={ex.MatchedKey} | A={ex.AmountAText} ({ex.DescA}) | B={ex.AmountBText} ({ex.DescB}) | Diff={ex.VarianceText} | {ex.Reason}");
+
+                if (res.ExceptionCount > 40) rawSb.AppendLine($"Only the first 40 of {res.ExceptionCount} exceptions are listed here.");
 
                 var (safeOut, _) = AiPrivacyFirewall.RedactTextWithTokenMap(rawSb.ToString(), policy, new(), new(), new());
                 return MakeToolTextResult(id, safeOut);
@@ -573,7 +674,7 @@ public sealed class KoraKagazMcpServer : IDisposable
                     .ToList();
 
                 if (regions.Count > 0)
-                    _onStageRedactions?.Invoke(regions);
+                    _onStageRedactions?.Invoke(engine, regions);
 
                 return MakeToolTextResult(id, $"Staged {regions.Count} visual redaction box(es) across permitted pages for user review (not burned automatically).");
             }
@@ -592,13 +693,13 @@ public sealed class KoraKagazMcpServer : IDisposable
             arr.Add(new JsonObject
             {
                 ["uri"] = "korakagaz://document/active/markdown",
-                ["name"] = $"{eng.FileName} (Firewall-Protected Compact Markdown)",
+                ["name"] = $"{AiPrivacyFirewall.SafeDocumentName(eng.FileName, _getPolicy().AlwaysRedactForAi)} (Firewall-Protected Compact Markdown)",
                 ["mimeType"] = "text/markdown"
             });
             arr.Add(new JsonObject
             {
                 ["uri"] = "korakagaz://document/active/summary",
-                ["name"] = $"{eng.FileName} (Firewall-Protected Summary)",
+                ["name"] = $"{AiPrivacyFirewall.SafeDocumentName(eng.FileName, _getPolicy().AlwaysRedactForAi)} (Firewall-Protected Summary)",
                 ["mimeType"] = "text/plain"
             });
         }

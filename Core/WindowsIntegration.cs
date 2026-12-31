@@ -5,17 +5,9 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Markup;
-using System.Windows.Media;
 using Microsoft.Win32;
-using Wpf.Ui.Controls;
-using Button = System.Windows.Controls.Button;
-using MessageBox = System.Windows.MessageBox;
-using MessageBoxButton = System.Windows.MessageBoxButton;
-using MessageBoxImage = System.Windows.MessageBoxImage;
-using TextBlock = System.Windows.Controls.TextBlock;
 
 namespace KoraKagaz;
 
@@ -23,6 +15,7 @@ namespace KoraKagaz;
 public static class WindowsDateTime
 {
     private static int _initialized;
+    private static UserPreferenceChangedEventHandler? _localeHandler;
 
     public static void Initialize()
     {
@@ -39,19 +32,27 @@ public static class WindowsDateTime
 
         try
         {
-            SystemEvents.UserPreferenceChanged += (_, args) =>
+            _localeHandler = (_, args) =>
             {
                 if (args.Category == UserPreferenceCategory.Locale)
                     CultureInfo.CurrentCulture.ClearCachedData();
             };
+            SystemEvents.UserPreferenceChanged += _localeHandler;
         }
         catch (Exception ex) { AppLogger.Warn("Locale", "SystemEvents locale listener skipped", ex.Message); }
+    }
+
+    public static void Shutdown()
+    {
+        UserPreferenceChangedEventHandler? handler = Interlocked.Exchange(ref _localeHandler, null);
+        if (handler is null) return;
+        try { SystemEvents.UserPreferenceChanged -= handler; }
+        catch (Exception ex) { AppLogger.Warn("Locale", "SystemEvents locale listener detach failed", ex.Message); }
     }
 
     public static string FormatDate(DateTime dt) => dt.ToString("d", CultureInfo.CurrentCulture);
     public static string FormatDateTime(DateTime dt) => dt.ToString("g", CultureInfo.CurrentCulture);
     public static string FormatDateTimeWithSeconds(DateTime dt) => dt.ToString("G", CultureInfo.CurrentCulture);
-    public static string FormatTimeWithSeconds(DateTime dt) => dt.ToString("T", CultureInfo.CurrentCulture);
 
     public static string FormatStampDateTime(DateTimeOffset dt)
     {
@@ -207,6 +208,7 @@ public sealed class SingleInstanceBus : IDisposable
             }
             catch
             {
+                // Primary instance is still starting: retry until the timeout.
                 if (sw.ElapsedMilliseconds >= timeoutMs) break;
                 Thread.Sleep(80);
             }
@@ -289,8 +291,8 @@ public sealed class SingleInstanceBus : IDisposable
                                     onPathsReceived(paths);
                             }
                         }
-                        catch (OperationCanceledException) { }
-                        catch (ObjectDisposedException) { }
+                        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+                        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
                         catch (Exception ex) { AppLogger.Warn("IPC", "Pipe client read failed", ex.Message); }
                         finally { try { slots.Release(); } catch (Exception) { /* Best-effort resource teardown */ } }
                     }, CancellationToken.None);
@@ -306,7 +308,7 @@ public sealed class SingleInstanceBus : IDisposable
                     server?.Dispose();
                     if (slotAcquired) { try { slots.Release(); } catch (Exception) { /* Best-effort resource teardown */ } }
                     AppLogger.Warn("IPC", "Pipe listener transient error", ex.Message);
-                    try { await Task.Delay(120, ct).ConfigureAwait(false); } catch { break; }
+                    try { await Task.Delay(120, ct).ConfigureAwait(false); } catch { /* Cancelled during back-off: the app is shutting down. */ break; }
                 }
             }
         }, ct);
@@ -331,6 +333,8 @@ public static class WindowsShellRegistrar
 {
     private const string ProgId = "KoraKagaz.Document";
     private const string AppExeKey = @"Software\Classes\Applications\KoraKagaz.exe";
+    private const string CapabilitiesKey = @"Software\KoraKagaz\Capabilities";
+    private const string RegisteredAppsKey = @"Software\RegisteredApplications";
     public const string PdfDocIconFileName = "KoraKagaz_Doc.ico";
 
     [DllImport("shell32.dll")]
@@ -352,15 +356,43 @@ public static class WindowsShellRegistrar
         return $"\"{exe}\",0";
     }
 
+    public static string? GetCurrentDefaultPdfProgId()
+    {
+        try
+        {
+            using RegistryKey? latest = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoiceLatest\ProgId");
+            if (latest?.GetValue("ProgId") is string latestProg && !string.IsNullOrWhiteSpace(latestProg))
+                return latestProg;
+        }
+        catch { /* Key absent or protected on this Windows build: try the older UserChoice key. */ }
+        try
+        {
+            using RegistryKey? uc = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice");
+            if (uc?.GetValue("ProgId") is string ucProg && !string.IsNullOrWhiteSpace(ucProg))
+                return ucProg;
+        }
+        catch { /* Key absent or protected: report no known default handler. */ }
+        return null;
+    }
+
+    public static bool IsDefaultPdfHandler()
+    {
+        string? prog = GetCurrentDefaultPdfProgId();
+        return string.Equals(prog, ProgId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(prog, @"Applications\KoraKagaz.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool IsRegisteredForCurrentUser()
     {
         try
         {
             using RegistryKey? k = Registry.CurrentUser.OpenSubKey($@"Software\Classes\{ProgId}\shell\open\command");
             string? val = k?.GetValue(null) as string;
-            return !string.IsNullOrWhiteSpace(val);
+            using RegistryKey? regApp = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey);
+            string? cap = regApp?.GetValue("KoraKagaz") as string;
+            return !string.IsNullOrWhiteSpace(val) && !string.IsNullOrWhiteSpace(cap);
         }
-        catch { return false; }
+        catch { /* Registry unreadable: treat as not registered. */ return false; }
     }
 
     public static void RegisterCurrentUser()
@@ -395,20 +427,40 @@ public static class WindowsShellRegistrar
             openWith.SetValue(ProgId, Array.Empty<byte>(), RegistryValueKind.Binary);
         }
 
+        // Windows 11 Default Apps Capabilities + RegisteredApplications (required for UserChoiceLatest binding)
+        using (RegistryKey caps = Registry.CurrentUser.CreateSubKey(CapabilitiesKey))
+        {
+            caps.SetValue("ApplicationName", "KoraKagaz");
+            caps.SetValue("ApplicationDescription", "Open-source, local-first native PDF studio for Windows");
+            using RegistryKey assoc = caps.CreateSubKey("FileAssociations");
+            assoc.SetValue(".pdf", ProgId);
+        }
+        using (RegistryKey regApps = Registry.CurrentUser.CreateSubKey(RegisteredAppsKey))
+        {
+            regApps.SetValue("KoraKagaz", CapabilitiesKey);
+        }
+
         SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero);
-        AppLogger.Action("Shell", $"Registered per-user 'Open with KoraKagaz' -> {exe}");
+        AppLogger.Action("Shell", $"Registered per-user 'Open with KoraKagaz' + Windows 11 Default Apps Capabilities -> {exe}");
     }
 
     public static void UnregisterCurrentUser()
     {
         try { Registry.CurrentUser.DeleteSubKeyTree($@"Software\Classes\{ProgId}", throwOnMissingSubKey: false); } catch (Exception ex) { AppLogger.Warn("Shell", "Registry ProgId cleanup fallback", ex.Message); }
         try { Registry.CurrentUser.DeleteSubKeyTree(AppExeKey, throwOnMissingSubKey: false); } catch (Exception ex) { AppLogger.Warn("Shell", "Registry AppExeKey cleanup fallback", ex.Message); }
+        try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\KoraKagaz", throwOnMissingSubKey: false); } catch (Exception ex) { AppLogger.Warn("Shell", "Registry Capabilities cleanup fallback", ex.Message); }
         try
         {
             using RegistryKey? openWith = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.pdf\OpenWithProgids", writable: true);
             openWith?.DeleteValue(ProgId, throwOnMissingValue: false);
         }
         catch (Exception ex) { AppLogger.Warn("Shell", "Registry OpenWithProgids cleanup fallback", ex.Message); }
+        try
+        {
+            using RegistryKey? regApps = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey, writable: true);
+            regApps?.DeleteValue("KoraKagaz", throwOnMissingValue: false);
+        }
+        catch (Exception ex) { AppLogger.Warn("Shell", "Registry RegisteredApplications cleanup fallback", ex.Message); }
 
         SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero);
         AppLogger.Action("Shell", "Unregistered per-user 'Open with KoraKagaz' shell association");
@@ -416,102 +468,16 @@ public static class WindowsShellRegistrar
 
     public static void OpenWindowsDefaultAppsSettings()
     {
-        Process.Start(new ProcessStartInfo { FileName = "ms-settings:defaultapps", UseShellExecute = true });
-    }
-}
-
-public sealed class WindowsIntegrationDialog : FluentWindow
-{
-    private readonly TextBlock _statusText;
-    private readonly Border _statusBadge;
-    private readonly Button _registerBtn;
-    private readonly Button _unregisterBtn;
-
-    public WindowsIntegrationDialog()
-    {
-        Grid body = DialogChrome.CreateShell(this, "Windows Shell & Default PDF Integration", 560);
-        var stack = new StackPanel();
-
-        stack.Children.Add(new TextBlock
+        try
         {
-            Text = "Register KoraKagaz in Windows Explorer (per-user, zero Admin rights required) so double-clicking PDFs opens them directly as new tabs in your active KoraKagaz window.",
-            TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.84,
-            Margin = new Thickness(0, 0, 0, 12)
-        });
-
-        var card = new Border
+            if (!IsRegisteredForCurrentUser())
+                RegisterCurrentUser();
+            Outside.Start(new ProcessStartInfo { FileName = "ms-settings:defaultapps?registeredAppUser=KoraKagaz", UseShellExecute = true });
+        }
+        catch
         {
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 10, 12, 10),
-            Margin = new Thickness(0, 0, 0, 14)
-        };
-        card.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
-
-        var cardStack = new StackPanel();
-        var topRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-        _statusBadge = new Border { Width = 10, Height = 10, CornerRadius = new CornerRadius(5), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        _statusText = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        topRow.Children.Add(_statusBadge);
-        topRow.Children.Add(_statusText);
-        cardStack.Children.Add(topRow);
-
-        cardStack.Children.Add(new TextBlock
-        {
-            Text = $"Executable: {WindowsShellRegistrar.GetCurrentExecutablePath()}",
-            FontSize = 11.5,
-            Opacity = 0.72,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 4)
-        });
-        cardStack.Children.Add(new TextBlock
-        {
-            Text = "Single-Instance Tab Forwarding: Active  •  Multi-Window Tab Detach & Re-attach: Active",
-            FontSize = 11.5,
-            Opacity = 0.78
-        });
-        card.Child = cardStack;
-        stack.Children.Add(card);
-
-        var actionsRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 14) };
-        _registerBtn = new Button { Content = "Register 'Open with KoraKagaz'", Padding = new Thickness(12, 6, 12, 6), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 8, 6) };
-        _unregisterBtn = new Button { Content = "Remove Registration", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 6) };
-        var defAppsBtn = new Button { Content = "Windows Default Apps...", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 0, 6) };
-        actionsRow.Children.Add(_registerBtn);
-        actionsRow.Children.Add(_unregisterBtn);
-        actionsRow.Children.Add(defAppsBtn);
-        stack.Children.Add(actionsRow);
-
-        var closeBtn = new Button { Content = "Close", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6), HorizontalAlignment = HorizontalAlignment.Right };
-        stack.Children.Add(closeBtn);
-        body.Children.Add(stack);
-
-        _registerBtn.Click += (_, _) =>
-        {
-            try { WindowsShellRegistrar.RegisterCurrentUser(); RefreshStatus(); }
-            catch (Exception ex) { MessageBox.Show(this, $"Registration failed: {ex.Message}", "Windows Integration", MessageBoxButton.OK, MessageBoxImage.Error); }
-        };
-        _unregisterBtn.Click += (_, _) =>
-        {
-            try { WindowsShellRegistrar.UnregisterCurrentUser(); RefreshStatus(); }
-            catch (Exception ex) { MessageBox.Show(this, $"Unregister failed: {ex.Message}", "Windows Integration", MessageBoxButton.OK, MessageBoxImage.Error); }
-        };
-        defAppsBtn.Click += (_, _) =>
-        {
-            try { WindowsShellRegistrar.OpenWindowsDefaultAppsSettings(); }
-            catch (Exception ex) { MessageBox.Show(this, $"Could not open Settings: {ex.Message}", "Default Apps", MessageBoxButton.OK, MessageBoxImage.Warning); }
-        };
-
-        RefreshStatus();
-    }
-
-    private void RefreshStatus()
-    {
-        bool reg = WindowsShellRegistrar.IsRegisteredForCurrentUser();
-        _statusText.Text = reg ? "Registered in Windows Explorer (Current User)" : "Not yet registered in Windows Explorer";
-        _statusBadge.Background = new SolidColorBrush(reg ? Color.FromRgb(34, 197, 94) : Color.FromRgb(148, 163, 184));
-        _unregisterBtn.IsEnabled = reg;
+            // Older Windows builds reject the per-app link: open the general page.
+            Outside.Start(new ProcessStartInfo { FileName = "ms-settings:defaultapps", UseShellExecute = true });
+        }
     }
 }

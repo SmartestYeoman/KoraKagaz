@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -6,26 +5,11 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Microsoft.Win32;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.IO;
-using Wpf.Ui.Controls;
-using Button = System.Windows.Controls.Button;
-using CheckBox = System.Windows.Controls.CheckBox;
-using ComboBox = System.Windows.Controls.ComboBox;
-using Image = System.Windows.Controls.Image;
-using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
-using MessageBoxButton = System.Windows.MessageBoxButton;
-using MessageBoxImage = System.Windows.MessageBoxImage;
-using RadioButton = System.Windows.Controls.RadioButton;
-using TextBlock = System.Windows.Controls.TextBlock;
-using TextBox = System.Windows.Controls.TextBox;
 
 namespace KoraKagaz;
 
@@ -48,7 +32,6 @@ public sealed class AnnexureSourceEntry
     public int DuplicatePageCount => Pages.Count(p => p.WillRemove);
     public int FlaggedDuplicateCount => Pages.Count(p => p.IsDuplicate);
     public string MetaLine => $"{PageCount} page{(PageCount == 1 ? "" : "s")} • {(PdfBytes.Length >= 1024 * 1024 ? $"{PdfBytes.Length / (1024.0 * 1024.0):0.00} MB" : $"{PdfBytes.Length / 1024.0:0.0} KB")}";
-    public bool HasActiveDuplicates => DuplicatePageCount > 0;
     public string StatusBadge
     {
         get
@@ -141,11 +124,11 @@ public static class AnnexureCompilerService
     // on otherwise identical pages does NOT cause false negatives.
     private static readonly Regex RxVolatilePageCounter = new(
         @"\b(?:page|pg\.?|p\.?)\s*\d{1,5}(?:\s*(?:of|/)\s*\d{1,5})?\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex RxVolatilePrintStamp = new(
         @"\b(?:printed|generated|downloaded|exported)\s*(?:on|at|date)?\s*[:\-]?\s*[\d/\-.: ]{6,28}(?:am|pm)?\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex RxTokenSplit = new(
         @"[\p{L}\p{Nd}]+(?:[./\-][\p{L}\p{Nd}]+)*",
@@ -283,7 +266,7 @@ public static class AnnexureCompilerService
         if (fpHasText && prevHasText)
         {
             if (fp.TextHash == prev.TextHash)
-                return (true, 1.00, "Exact normalized text match");
+                return (true, 1.00, "The same text");
 
             // Check token similarity while strictly protecting numeric/code tokens (invoice #, amounts, dates)
             if (fp.WordTokens is { Count: >= 6 } && prev.WordTokens is { Count: >= 6 })
@@ -299,7 +282,7 @@ public static class AnnexureCompilerService
                 if (wordSim >= 0.94 && (!hasNumbers || numSim >= 0.96))
                 {
                     double score = hasNumbers ? (wordSim * 0.6 + numSim * 0.4) : wordSim;
-                    return (true, score, $"{score * 100:0.#}% text match (header/footer delta ignored)");
+                    return (true, score, $"{score * 100:0.#}% of the text is the same");
                 }
             }
 
@@ -315,18 +298,19 @@ public static class AnnexureCompilerService
             var (mad, maxQuad) = CompareVisualGrids(fp.VisualGrid, prev.VisualGrid);
             double inkDelta = Math.Abs(fp.InkRatio - prev.InkRatio);
 
-            // Exact or near-exact scan match: low dhash, very low whole-page MAD, and no localized quadrant jump
-            if (dDist <= 3 && mad <= 4.5 && maxQuad <= 14.0 && inkDelta <= 0.04)
+            // Exact or near-exact scan match: strict dhash, low whole-page MAD, and tight localized quadrant guard
+            // (prevents template-based scanned invoices/receipts with different amounts from false-positiving)
+            if (dDist <= 2 && mad <= 3.6 && maxQuad <= 10.5 && inkDelta <= 0.03)
             {
                 double visualScore = Math.Clamp(1.0 - (mad / 64.0) - (dDist * 0.012), 0.85, 0.999);
-                return (true, visualScore, $"Visual scan match ({visualScore * 100:0.#}%, dHash={dDist}, MAD={mad:0.1})");
+                return (true, visualScore, $"The scans look {visualScore * 100:0.#}% the same");
             }
             return (false, 0.0, "");
         }
 
         // Fallback when synthetic fingerprints (e.g. unit tests) have no VisualGrid populated
         if (dDist <= 3 && (!fpHasText || !prevHasText))
-            return (true, 1.0 - dDist * 0.03, $"Perceptual hash match (dHash={dDist})");
+            return (true, 1.0 - dDist * 0.03, "The pages look the same");
 
         return (false, 0.0, "");
     }
@@ -338,6 +322,7 @@ public static class AnnexureCompilerService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         var rawFiles = new List<(string Name, string Path, byte[] Bytes)>();
         foreach (string p in inputPaths)
         {
@@ -548,23 +533,23 @@ public static class AnnexureCompilerService
         int balancedParts = Math.Max(1, (int)Math.Ceiling(estBalanced / (maxBytes * 0.92)));
         int targetDpi = estLossless <= maxBytes ? 0 : minDpi;
 
-        string dupDesc = dupPages > 0 ? $" • {dupPages} duplicate page(s) to remove" : "";
+        string dupDesc = dupPages > 0 ? $" • {Words.N(dupPages, "duplicate page")} to remove" : "";
         string modeDesc = opts.OutputMode switch
         {
             AnnexureOutputMode.SeparateCleanedFiles =>
-                $"Output: {entries.Count} separate cleaned PDF(s)" + (opts.GenerateMasterIndexPdf ? " + Master Index PDF" : "") + $" (each <= {opts.MaxPartSizeMb:0.#} MB)",
+                $"Output: {Words.N(entries.Count, "separate cleaned PDF")}" + (opts.GenerateMasterIndexPdf ? " + Master Index PDF" : "") + $" (each <= {opts.MaxPartSizeMb:0.#} MB)",
             AnnexureOutputMode.PortalCapZipBundles =>
-                $"Output: ~{balancedParts} portal-cap ZIP bundle(s) (each <= {opts.MaxPartSizeMb:0.#} MB) containing separate cleaned annexures",
+                $"Output: ~{Words.N(balancedParts, "portal-cap ZIP bundle")} (each <= {opts.MaxPartSizeMb:0.#} MB) containing separate cleaned annexures",
             _ => targetDpi == 0
                 ? $"Consolidated: 1 file (~{FmtMb(estLossless)}) • 100% lossless vector"
-                : $"Consolidated: ~{balancedParts} file(s) (~{FmtMb(estBalanced)} total @ {targetDpi} DPI legibility floor)"
+                : $"Consolidated: ~{Words.N(balancedParts, "file")} (~{FmtMb(estBalanced)} total @ {targetDpi} DPI legibility floor)"
         };
 
-        string lossDesc = $"Lossless estimate: ~{FmtMb(estLossless)} across {losslessParts} cap-sized chunk(s)";
+        string lossDesc = $"Lossless estimate: ~{FmtMb(estLossless)} across {Words.N(losslessParts, "cap-sized chunk")}";
 
         return new AnnexurePlanComparison(
             totalPages, dupPages, outPages, estLossless, losslessParts, estBalanced, balancedParts, targetDpi,
-            $"{outPages} output page(s){dupDesc}\n{modeDesc}\n{lossDesc}");
+            $"{Words.N(outPages, "output page")}{dupDesc}\n{modeDesc}\n{lossDesc}");
     }
 
     public static async Task<AnnexureCompileResult> CompileAnnexuresAsync(
@@ -575,6 +560,7 @@ public static class AnnexureCompilerService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (entries.Count == 0) throw new InvalidOperationException("Add at least one PDF or image file.");
         Directory.CreateDirectory(outputFolder);
 
@@ -698,7 +684,7 @@ public static class AnnexureCompilerService
 
             if (optPdf.LongLength <= maxBytes)
             {
-                string outPath = Path.Combine(outputFolder, $"{uniqueBase}.pdf");
+                string outPath = SafeFile.FreePath(outputFolder, $"{uniqueBase}.pdf");
                 PdfOperations.SaveAtomic(outPath, optPdf);
                 outFiles.Add(outPath);
                 totalOutBytes += optPdf.LongLength;
@@ -708,10 +694,10 @@ public static class AnnexureCompilerService
             else
             {
                 List<SplitPart> parts = await Task.Run(() => SplitBalancedPreferringBoundaries(optPdf, maxBytes, [], ct), ct).ConfigureAwait(false);
+                string[] partPaths = SafeFile.FreePaths(outputFolder, [.. parts.Select((_, i) => $"{uniqueBase}_Part{i + 1:D2}_of_{parts.Count:D2}.pdf")]);
                 for (int i = 0; i < parts.Count; i++)
                 {
-                    string partName = $"{uniqueBase}_Part{i + 1:D2}_of_{parts.Count:D2}.pdf";
-                    string outPath = Path.Combine(outputFolder, partName);
+                    string outPath = partPaths[i], partName = Path.GetFileName(outPath);
                     PdfOperations.SaveAtomic(outPath, parts[i].Bytes);
                     outFiles.Add(outPath);
                     totalOutBytes += parts[i].Bytes.LongLength;
@@ -728,13 +714,13 @@ public static class AnnexureCompilerService
         {
             progress?.Report("Generating Master Annexure Index PDF...");
             byte[] indexPdf = await Task.Run(() => BuildMasterIndexPdf(outputBaseName, indexRows, totalDupsRemoved), ct).ConfigureAwait(false);
-            string idxPath = Path.Combine(outputFolder, $"00_{SanitizeFileName(outputBaseName)}_Index.pdf");
+            string idxPath = SafeFile.FreePath(outputFolder, $"00_{SanitizeFileName(outputBaseName)}_Index.pdf");
             PdfOperations.SaveAtomic(idxPath, indexPdf);
             outFiles.Insert(0, idxPath);
             totalOutBytes += indexPdf.LongLength;
         }
 
-        string strategy = $"Separate Cleaned Annexures ({outFiles.Count} file(s), cap <= {opts.MaxPartSizeMb:0.#} MB)"
+        string strategy = $"Separate Cleaned Annexures ({Words.N(outFiles.Count, "file")}, cap <= {opts.MaxPartSizeMb:0.#} MB)"
             + (worstDpi > 0 ? $" @ {worstDpi} DPI floor" : " • 100% Lossless");
         AppLogger.Action("Annexure", $"Exported separate annexures: {outFiles.Count} file(s), {totalOutPages} pg ({totalDupsRemoved} dups removed) in {sw.ElapsedMilliseconds}ms");
         return new AnnexureCompileResult(outFiles, totalInPages, totalDupsRemoved, totalOutPages, worstDpi, totalOutBytes, strategy);
@@ -764,7 +750,7 @@ public static class AnnexureCompilerService
             };
             AnnexureCompileResult sepRes = await CompileSeparateFilesAsync(entries, sepOpts, stageDir, outputBaseName, progress, ct).ConfigureAwait(false);
 
-            progress?.Report($"Packing {sepRes.OutputFiles.Count} cleaned file(s) into <= {opts.MaxPartSizeMb:0.#} MB ZIP bundle(s)...");
+            progress?.Report($"Packing {Words.N(sepRes.OutputFiles.Count, "cleaned file")} into ZIP files of at most {opts.MaxPartSizeMb:0.#} MB...");
             var zipFiles = new List<string>();
             long totalZipBytes = 0;
 
@@ -786,26 +772,25 @@ public static class AnnexureCompilerService
             }
             if (currentBundle.Count > 0) bundles.Add(currentBundle);
 
+            string[] zipPaths = SafeFile.FreePaths(outputFolder, [.. bundles.Select((_, i) => bundles.Count == 1
+                ? $"{SanitizeFileName(outputBaseName)}.zip"
+                : $"{SanitizeFileName(outputBaseName)}_Bundle{i + 1:D2}_of_{bundles.Count:D2}.zip")]);
             for (int i = 0; i < bundles.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                string zipName = bundles.Count == 1
-                    ? $"{SanitizeFileName(outputBaseName)}.zip"
-                    : $"{SanitizeFileName(outputBaseName)}_Bundle{i + 1:D2}_of_{bundles.Count:D2}.zip";
-                string zipPath = Path.Combine(outputFolder, zipName);
-                if (File.Exists(zipPath)) File.Delete(zipPath);
-
-                using (var za = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+                string zipPath = zipPaths[i];
+                SafeFile.WriteViaTemp(zipPath, tmpZip =>
                 {
+                    using var za = ZipFile.Open(tmpZip, ZipArchiveMode.Create);
                     foreach (string f in bundles[i])
                         za.CreateEntryFromFile(f, Path.GetFileName(f), CompressionLevel.Optimal);
-                }
+                });
 
                 zipFiles.Add(zipPath);
                 totalZipBytes += new FileInfo(zipPath).Length;
             }
 
-            string strategy = $"Portal-Cap ZIP Bundles ({zipFiles.Count} ZIP(s) containing {sepRes.OutputFiles.Count} cleaned file(s), <= {opts.MaxPartSizeMb:0.#} MB)";
+            string strategy = $"Portal-Cap ZIP Bundles ({Words.N(zipFiles.Count, "ZIP")} containing {Words.N(sepRes.OutputFiles.Count, "cleaned file")}, <= {opts.MaxPartSizeMb:0.#} MB)";
             AppLogger.Action("Annexure", $"Packed {zipFiles.Count} portal ZIP bundle(s), {sepRes.FinalOutputPages} pg ({sepRes.DuplicatesRemoved} dups removed) in {sw.ElapsedMilliseconds}ms");
             return new AnnexureCompileResult(zipFiles, sepRes.TotalInputPages, sepRes.DuplicatesRemoved, sepRes.FinalOutputPages, sepRes.AppliedDpi, totalZipBytes, strategy);
         }
@@ -846,26 +831,26 @@ public static class AnnexureCompilerService
         void DrawPageHeader(bool firstPage)
         {
             gfx.DrawRectangle(accentBrush, margin, 36, 4, firstPage ? 38 : 22);
-            gfx.DrawString(firstPage ? $"{title} — Master Annexure Index" : $"{title} — Master Index (cont.)",
+            gfx.DrawText(firstPage ? $"{title} — Master Annexure Index" : $"{title} — Master Index (cont.)",
                 firstPage ? titleFont : hdrFont, XBrushes.Black, new XPoint(margin + 12, firstPage ? 52 : 50));
             if (firstPage)
             {
                 int totalPg = rows.Sum(r => r.Pages);
                 long totalSz = rows.Sum(r => r.Bytes);
-                gfx.DrawString(
-                    $"Generated {DateTime.Now:dd-MMM-yyyy HH:mm}  •  {rows.Count} file(s)  •  {totalPg} page(s)  •  {FmtMb(totalSz)}"
-                    + (totalDupsRemoved > 0 ? $"  •  {totalDupsRemoved} duplicate page(s) removed" : ""),
+                gfx.DrawText(
+                    $"Generated {DateTime.Now:dd-MMM-yyyy HH:mm}  •  {Words.N(rows.Count, "file")}  •  {Words.N(totalPg, "page")}  •  {FmtMb(totalSz)}"
+                    + (totalDupsRemoved > 0 ? $"  •  {Words.N(totalDupsRemoved, "duplicate page")} removed" : ""),
                     subFont, XBrushes.DimGray, new XPoint(margin + 12, 69));
             }
 
             double tblTop = firstPage ? 94 : 74;
             gfx.DrawRectangle(headerBg, margin, tblTop, pageW - margin * 2, rowH);
             gfx.DrawLine(borderPen, margin, tblTop + rowH, pageW - margin, tblTop + rowH);
-            gfx.DrawString("#", hdrFont, XBrushes.Black, new XPoint(margin + 6, tblTop + 15));
-            gfx.DrawString("Annexure File Name", hdrFont, XBrushes.Black, new XPoint(margin + 42, tblTop + 15));
-            gfx.DrawString("Pages", hdrFont, XBrushes.Black, new XPoint(pageW - margin - 135, tblTop + 15));
-            gfx.DrawString("Size", hdrFont, XBrushes.Black, new XPoint(pageW - margin - 82, tblTop + 15));
-            gfx.DrawString("Dups", hdrFont, XBrushes.Black, new XPoint(pageW - margin - 32, tblTop + 15));
+            gfx.DrawText("#", hdrFont, XBrushes.Black, new XPoint(margin + 6, tblTop + 15));
+            gfx.DrawText("Annexure File Name", hdrFont, XBrushes.Black, new XPoint(margin + 42, tblTop + 15));
+            gfx.DrawText("Pages", hdrFont, XBrushes.Black, new XPoint(pageW - margin - 135, tblTop + 15));
+            gfx.DrawText("Size", hdrFont, XBrushes.Black, new XPoint(pageW - margin - 82, tblTop + 15));
+            gfx.DrawText("Dups", hdrFont, XBrushes.Black, new XPoint(pageW - margin - 32, tblTop + 15));
         }
 
         try
@@ -891,11 +876,11 @@ public static class AnnexureCompilerService
 
                 var r = rows[i];
                 string fname = r.FileName.Length > 58 ? r.FileName[..57] + "…" : r.FileName;
-                gfx.DrawString(r.Serial, cellFont, XBrushes.Black, new XPoint(margin + 6, y + 15));
-                gfx.DrawString(fname, cellFont, XBrushes.Black, new XPoint(margin + 42, y + 15));
-                gfx.DrawString(r.Pages.ToString(CultureInfo.InvariantCulture), cellFont, XBrushes.Black, new XPoint(pageW - margin - 135, y + 15));
-                gfx.DrawString(FmtMb(r.Bytes), cellFont, XBrushes.Black, new XPoint(pageW - margin - 82, y + 15));
-                gfx.DrawString(r.DupsRemoved > 0 ? $"-{r.DupsRemoved}" : "—", cellFont, XBrushes.DimGray, new XPoint(pageW - margin - 32, y + 15));
+                gfx.DrawText(r.Serial, cellFont, XBrushes.Black, new XPoint(margin + 6, y + 15));
+                gfx.DrawText(fname, cellFont, XBrushes.Black, new XPoint(margin + 42, y + 15));
+                gfx.DrawText(r.Pages.ToString(CultureInfo.InvariantCulture), cellFont, XBrushes.Black, new XPoint(pageW - margin - 135, y + 15));
+                gfx.DrawText(FmtMb(r.Bytes), cellFont, XBrushes.Black, new XPoint(pageW - margin - 82, y + 15));
+                gfx.DrawText(r.DupsRemoved > 0 ? $"-{r.DupsRemoved}" : "—", cellFont, XBrushes.DimGray, new XPoint(pageW - margin - 32, y + 15));
                 gfx.DrawLine(borderPen, margin, y + rowH, pageW - margin, y + rowH);
                 y += rowH;
             }
@@ -964,9 +949,9 @@ public static class AnnexureCompilerService
                     string divFontFamily = PdfOperations.ContainsIndic(src.DisplayName) ? "Nirmala UI" : "Segoe UI";
                     var titleFont = new XFont(divFontFamily, 20, XFontStyleEx.Bold);
                     var subFont = new XFont("Segoe UI", 12, XFontStyleEx.Regular);
-                    gfx.DrawString($"ANNEXURE {sectionStarts.Count}", subFont, new XSolidBrush(XColor.FromArgb(224, 82, 82)), new XPoint(74, 330));
-                    gfx.DrawString(src.DisplayName.Length > 48 ? src.DisplayName[..47] + "…" : src.DisplayName, titleFont, XBrushes.Black, new XPoint(74, 372));
-                    gfx.DrawString($"{keptPages.Count} page(s)", subFont, XBrushes.Gray, new XPoint(74, 412));
+                    gfx.DrawText($"ANNEXURE {sectionStarts.Count}", subFont, new XSolidBrush(XColor.FromArgb(224, 82, 82)), new XPoint(74, 330));
+                    gfx.DrawText(src.DisplayName.Length > 48 ? src.DisplayName[..47] + "…" : src.DisplayName, titleFont, XBrushes.Black, new XPoint(74, 372));
+                    gfx.DrawText($"{Words.N(keptPages.Count, "page")}", subFont, XBrushes.Gray, new XPoint(74, 412));
                 }
 
                 byte[] normalizedSrc = PdfOperations.ExtractPages(src.PdfBytes, null, keptPages);
@@ -1028,13 +1013,14 @@ public static class AnnexureCompilerService
             List<SplitPart> parts = await Task.Run(() =>
                 SplitBalancedPreferringBoundaries(workingPdf, maxBytes, sectionStarts.Select(s => s.ZeroBasedPage).ToHashSet(), ct), ct).ConfigureAwait(false);
 
+            string[] partPaths = SafeFile.FreePaths(outputFolder, [.. parts.Select((_, i) => $"{SanitizeFileName(outputBaseName)}_Part{i + 1:D2}_of_{parts.Count:D2}.pdf")]);
             int pageOffset = 0;
             for (int i = 0; i < parts.Count; i++)
             {
                 byte[] partBytes = opts.AddBookmarks
                     ? await Task.Run(() => AttachSectionBookmarks(parts[i].Bytes, sectionStarts, pageOffset, $"{outputBaseName} (Part {i + 1}/{parts.Count})", maxBytes), ct).ConfigureAwait(false)
                     : parts[i].Bytes;
-                string partPath = Path.Combine(outputFolder, $"{SanitizeFileName(outputBaseName)}_Part{i + 1:D2}_of_{parts.Count:D2}.pdf");
+                string partPath = partPaths[i];
                 PdfOperations.SaveAtomic(partPath, partBytes);
                 outFiles.Add(partPath);
                 totalOutBytes += partBytes.LongLength;
@@ -1236,742 +1222,4 @@ public static class AnnexureCompilerService
 
     private static string FmtMb(long bytes)
         => bytes >= 1024 * 1024 ? $"{bytes / (1024.0 * 1024.0):0.00} MB" : $"{bytes / 1024.0:0.0} KB";
-}
-
-// ===========================================================================
-// Interactive Duplicate Review Dialog (D6) — Side-by-Side Visual Comparison
-// ===========================================================================
-public sealed class DuplicateReviewDialog : FluentWindow
-{
-    private sealed class DupPairItem
-    {
-        public required AnnexureSourceEntry Entry { get; init; }
-        public required AnnexurePageFingerprint Fingerprint { get; init; }
-        public string Title => $"{Entry.DisplayName} (p.{Fingerprint.PageIndex + 1})";
-        public string OriginalLabel => Fingerprint.DuplicateOfLabel ?? "Earlier page";
-        public string Badge => Fingerprint.KeepOverride ? "KEEP" : "REMOVE";
-        public bool IsKept => Fingerprint.KeepOverride;
-        public string MatchSubline => $"Matches {OriginalLabel} • {Fingerprint.SimilarityScore * 100:0.#}%";
-        public string DisplayLine => $"[{Badge}]  {Title}  ≈  {OriginalLabel}  ({Fingerprint.SimilarityScore * 100:0.#}%)";
-        public override string ToString() => DisplayLine;
-    }
-
-    private readonly ObservableCollection<DupPairItem> _items = [];
-    private readonly ListBox _listBox;
-    private readonly Image _origImg;
-    private readonly Image _dupImg;
-    private readonly TextBlock _origTitle;
-    private readonly TextBlock _dupTitle;
-    private readonly TextBlock _reasonText;
-    private readonly CheckBox _chkKeepThis;
-    private readonly TextBlock _summaryText;
-    private bool _suppressCheck;
-
-    public DuplicateReviewDialog(IReadOnlyList<AnnexureSourceEntry> entries)
-    {
-        Grid body = DialogChrome.CreateShell(this, "Review Flagged Duplicate Pages", 880, 620, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        foreach (AnnexureSourceEntry e in entries)
-        {
-            foreach (AnnexurePageFingerprint fp in e.Pages)
-            {
-                if (fp.IsDuplicate)
-                    _items.Add(new DupPairItem { Entry = e, Fingerprint = fp });
-            }
-        }
-
-        var split = new Grid();
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(310) });
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        // Left card: flagged pairs list
-        var leftStack = new Grid();
-        leftStack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        leftStack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-        var bulkRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-        var remAllBtn = new Button { Content = "Remove All", Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(0, 0, 6, 0), FontSize = 11.5 };
-        var keepAllBtn = new Button { Content = "Keep All", Padding = new Thickness(9, 4, 9, 4), FontSize = 11.5 };
-        remAllBtn.Click += (_, _) => SetAllKeep(false);
-        keepAllBtn.Click += (_, _) => SetAllKeep(true);
-        bulkRow.Children.Add(remAllBtn);
-        bulkRow.Children.Add(keepAllBtn);
-        Grid.SetRow(bulkRow, 0);
-        leftStack.Children.Add(bulkRow);
-
-        _listBox = new ListBox
-        {
-            ItemsSource = _items,
-            Tag = "No duplicate pages flagged",
-            ItemTemplate = BuildDupPairTemplate()
-        };
-        _listBox.SelectionChanged += (_, _) => RenderSelectedPair();
-        Grid.SetRow(_listBox, 1);
-        leftStack.Children.Add(_listBox);
-
-        Border leftCard = DialogChrome.SectionCard("Flagged Pairs", "Select a pair to compare side-by-side", leftStack, margin: new Thickness(0));
-        Grid.SetColumn(leftCard, 0);
-        split.Children.Add(leftCard);
-
-        // Right card: side-by-side thumbnails + Keep toggle
-        var rightGrid = new Grid();
-        rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        _reasonText = new TextBlock { Text = "Select a flagged page to inspect.", FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
-        _reasonText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-        Grid.SetRow(_reasonText, 0);
-        rightGrid.Children.Add(_reasonText);
-
-        var thumbGrid = new Grid();
-        thumbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        thumbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-        thumbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        (_origTitle, _origImg) = BuildPreviewWell("Original (Kept)", out Border origBox);
-        (_dupTitle, _dupImg) = BuildPreviewWell("Flagged Duplicate", out Border dupBox);
-        Grid.SetColumn(origBox, 0);
-        Grid.SetColumn(dupBox, 2);
-        thumbGrid.Children.Add(origBox);
-        thumbGrid.Children.Add(dupBox);
-        Grid.SetRow(thumbGrid, 1);
-        rightGrid.Children.Add(thumbGrid);
-
-        _chkKeepThis = new CheckBox
-        {
-            Content = "Keep this page (do not remove as duplicate)",
-            FontSize = 12.2,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 10, 0, 0)
-        };
-        _chkKeepThis.Click += (_, _) =>
-        {
-            if (_suppressCheck || _listBox.SelectedItem is not DupPairItem item) return;
-            item.Fingerprint.KeepOverride = _chkKeepThis.IsChecked == true;
-            _listBox.Items.Refresh();
-            UpdateSummary();
-        };
-        Grid.SetRow(_chkKeepThis, 2);
-        rightGrid.Children.Add(_chkKeepThis);
-
-        Border rightCard = DialogChrome.SectionCard("Visual Comparison", "Verify before removing — zero genuine pages lost", rightGrid, margin: new Thickness(0));
-        Grid.SetColumn(rightCard, 2);
-        split.Children.Add(rightCard);
-
-        Grid.SetRow(split, 0);
-        body.Children.Add(split);
-
-        _summaryText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 12 };
-        _summaryText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-        var doneBtn = new Button { Content = "Done", IsDefault = true, IsCancel = true, Padding = new Thickness(18, 6, 18, 6), FontWeight = FontWeights.SemiBold };
-        doneBtn.Click += (_, _) => Close();
-        Border actionBar = DialogChrome.CreateActionBar([_summaryText], [doneBtn]);
-        Grid.SetRow(actionBar, 1);
-        body.Children.Add(actionBar);
-
-        UpdateSummary();
-        if (_items.Count > 0) _listBox.SelectedIndex = 0;
-    }
-
-    private static DataTemplate BuildDupPairTemplate()
-    {
-        var grid = new FrameworkElementFactory(typeof(Grid));
-        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
-        c0.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
-        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
-        c1.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
-        grid.AppendChild(c0);
-        grid.AppendChild(c1);
-
-        var pill = new FrameworkElementFactory(typeof(Border));
-        pill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
-        pill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        pill.SetValue(Border.PaddingProperty, new Thickness(6, 2, 6, 2));
-        pill.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
-        pill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        pill.SetValue(Grid.ColumnProperty, 0);
-
-        var pillStyle = new Style(typeof(Border));
-        pillStyle.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("KoraKagazDangerSoftBgBrush")));
-        pillStyle.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("KoraKagazDangerSoftBorderBrush")));
-        var keepTrig = new DataTrigger { Binding = new System.Windows.Data.Binding(nameof(DupPairItem.IsKept)), Value = true };
-        keepTrig.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("KoraKagazSuccessSoftBgBrush")));
-        keepTrig.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("KoraKagazSuccessSoftBorderBrush")));
-        pillStyle.Triggers.Add(keepTrig);
-        pill.SetValue(FrameworkElement.StyleProperty, pillStyle);
-
-        var badgeTxt = new FrameworkElementFactory(typeof(TextBlock));
-        badgeTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(DupPairItem.Badge)));
-        badgeTxt.SetValue(TextBlock.FontSizeProperty, 9.8);
-        badgeTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
-        var txtStyle = new Style(typeof(TextBlock));
-        txtStyle.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("KoraKagazDangerFgBrush")));
-        var keepTxtTrig = new DataTrigger { Binding = new System.Windows.Data.Binding(nameof(DupPairItem.IsKept)), Value = true };
-        keepTxtTrig.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("KoraKagazSuccessBrush")));
-        txtStyle.Triggers.Add(keepTxtTrig);
-        badgeTxt.SetValue(FrameworkElement.StyleProperty, txtStyle);
-        pill.AppendChild(badgeTxt);
-        grid.AppendChild(pill);
-
-        var textStack = new FrameworkElementFactory(typeof(StackPanel));
-        textStack.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        textStack.SetValue(Grid.ColumnProperty, 1);
-
-        var t1 = new FrameworkElementFactory(typeof(TextBlock));
-        t1.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(DupPairItem.Title)));
-        t1.SetValue(TextBlock.FontSizeProperty, 11.8);
-        t1.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
-        t1.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-        textStack.AppendChild(t1);
-
-        var t2 = new FrameworkElementFactory(typeof(TextBlock));
-        t2.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(DupPairItem.MatchSubline)));
-        t2.SetValue(TextBlock.FontSizeProperty, 10.4);
-        t2.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-        t2.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-        textStack.AppendChild(t2);
-
-        grid.AppendChild(textStack);
-        return new DataTemplate { VisualTree = grid };
-    }
-
-    private static (TextBlock Title, Image Img) BuildPreviewWell(string header, out Border container)
-    {
-        var g = new Grid();
-        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-        var title = new TextBlock
-        {
-            Text = header,
-            FontSize = 11.5,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 0, 0, 6)
-        };
-        Grid.SetRow(title, 0);
-        g.Children.Add(title);
-
-        var img = new Image { Stretch = Stretch.Uniform };
-        var well = new Border
-        {
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(6),
-            Child = img
-        };
-        well.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
-        well.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
-        Grid.SetRow(well, 1);
-        g.Children.Add(well);
-
-        container = new Border { Child = g };
-        return (title, img);
-    }
-
-    private void SetAllKeep(bool keep)
-    {
-        foreach (DupPairItem it in _items) it.Fingerprint.KeepOverride = keep;
-        _listBox.Items.Refresh();
-        if (_listBox.SelectedItem is DupPairItem sel)
-        {
-            _suppressCheck = true;
-            _chkKeepThis.IsChecked = sel.Fingerprint.KeepOverride;
-            _suppressCheck = false;
-        }
-        UpdateSummary();
-    }
-
-    private void UpdateSummary()
-    {
-        int rem = _items.Count(i => !i.Fingerprint.KeepOverride);
-        int kept = _items.Count - rem;
-        _summaryText.Text = $"{_items.Count} flagged pair(s)  •  {rem} to remove  •  {kept} kept";
-    }
-
-    private void RenderSelectedPair()
-    {
-        if (_listBox.SelectedItem is not DupPairItem item) return;
-        _suppressCheck = true;
-        _chkKeepThis.IsChecked = item.Fingerprint.KeepOverride;
-        _suppressCheck = false;
-
-        _origTitle.Text = $"Original: {item.OriginalLabel}";
-        _dupTitle.Text = $"Flagged: {item.Title}";
-        _reasonText.Text = $"Match: {item.Fingerprint.DuplicateReason ?? "Duplicate"} ({item.Fingerprint.SimilarityScore * 100:0.#}% similarity)";
-
-        _dupImg.Source = RenderThumb(item.Entry.PdfBytes, item.Fingerprint.PageIndex);
-        _origImg.Source = item.Fingerprint.DuplicateOfEntry is not null && item.Fingerprint.DuplicateOfPageIndex >= 0
-            ? RenderThumb(item.Fingerprint.DuplicateOfEntry.PdfBytes, item.Fingerprint.DuplicateOfPageIndex)
-            : null;
-    }
-
-    private static BitmapSource? RenderThumb(byte[] pdfBytes, int pageIndex)
-    {
-        try
-        {
-            using var eng = PdfEngine.OpenBytes(pdfBytes, "preview.pdf", "preview.pdf");
-            if (pageIndex < 0 || pageIndex >= eng.PageCount) return null;
-            return eng.RenderPage(pageIndex, 320, 420, 0, dpi: 96, forPrint: false, lcdText: true);
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("Annexure", $"Could not render duplicate preview page {pageIndex + 1}", ex.Message);
-            return null;
-        }
-    }
-}
-
-public sealed class AnnexureCompilerDialog : FluentWindow
-{
-    private readonly ObservableCollection<AnnexureSourceEntry> _entries = [];
-    private readonly ListBox _listBox;
-    private readonly TextBox _maxMbBox;
-    private readonly RadioButton _rbOutConsolidated;
-    private readonly RadioButton _rbOutSeparate;
-    private readonly RadioButton _rbOutZip;
-    private readonly RadioButton _rbBalanced;
-    private readonly RadioButton _rbLossless;
-    private readonly ComboBox _dpiFloorCombo;
-    private readonly CheckBox _chkDedup;
-    private readonly CheckBox _chkBookmarks;
-    private readonly CheckBox _chkDividers;
-    private readonly CheckBox _chkAutoNumber;
-    private readonly CheckBox _chkMasterIndex;
-    private readonly CheckBox _chkBates;
-    private readonly TextBox _batesPrefixBox;
-    private readonly Button _reviewDupsBtn;
-    private readonly TextBlock _previewBox;
-    private readonly TextBlock _statusText;
-    private readonly Button _compileBtn;
-    private readonly CancellationTokenSource _dlgCts = new();
-    private bool _isClosed;
-
-    public List<string> CompiledOutputFiles { get; } = [];
-
-    public AnnexureCompilerDialog(IReadOnlyList<string>? initialPaths = null)
-    {
-        Grid body = DialogChrome.CreateShell(this, "Annexure Compiler", 940, 680, resizable: true);
-        MinWidth = 760;
-        MinHeight = 560;
-        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        // Card 1: Source Annexures
-        var srcGrid = new Grid();
-        srcGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        srcGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-        var topBar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-        _reviewDupsBtn = new Button
-        {
-            Content = "Review Duplicates (0)...",
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(6, 0, 0, 0),
-            IsEnabled = false,
-            ToolTip = "Inspect side-by-side thumbnails of flagged duplicates before removing"
-        };
-        _reviewDupsBtn.Click += (_, _) => OpenDuplicateReview();
-        DockPanel.SetDock(_reviewDupsBtn, Dock.Right);
-        topBar.Children.Add(_reviewDupsBtn);
-
-        var addFilesBtn = new Button { Content = "+ Add PDFs / Images...", Padding = new Thickness(11, 5, 11, 5), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 6, 0) };
-        var addFolderBtn = new Button { Content = "+ Folder / ZIP...", Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 6, 0) };
-        var upBtn = new Button { Content = "Up", Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 0, 4, 0) };
-        var downBtn = new Button { Content = "Down", Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 0, 4, 0) };
-        var remBtn = new Button { Content = "Remove", Padding = new Thickness(8, 5, 8, 5) };
-        addFilesBtn.Click += async (_, _) => await AddFilesAsync();
-        addFolderBtn.Click += async (_, _) => await AddFolderOrZipAsync();
-        upBtn.Click += (_, _) => MoveSelected(-1);
-        downBtn.Click += (_, _) => MoveSelected(1);
-        remBtn.Click += (_, _) => RemoveSelected();
-
-        var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        foreach (Button b in new[] { addFilesBtn, addFolderBtn, upBtn, downBtn, remBtn }) leftBtns.Children.Add(b);
-        topBar.Children.Add(leftBtns);
-        Grid.SetRow(topBar, 0);
-        srcGrid.Children.Add(topBar);
-
-        _listBox = new ListBox
-        {
-            ItemsSource = _entries,
-            MinHeight = 185,
-            Tag = "Drop PDFs, images, folders, or ZIPs here • Drag rows up/down to arrange filing order",
-            ItemTemplate = BuildAnnexureEntryTemplate()
-        };
-        ListBoxDragReorderBehavior.Attach(
-            _listBox,
-            _entries,
-            onReordered: () =>
-            {
-                AnnexureCompilerService.RecomputeDuplicates(_entries);
-                _listBox.Items.Refresh();
-                RefreshPreview();
-            },
-            onExternalFilesDropped: files => _ = LoadPathsAsync(files));
-        _listBox.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Delete) { e.Handled = true; RemoveSelected(); } };
-        Grid.SetRow(_listBox, 1);
-        srcGrid.Children.Add(_listBox);
-
-        Border srcCard = DialogChrome.SectionCard(
-            "Source Files (Drag to Reorder)",
-            "Drop files or folders directly below, or drag any row up/down to set the exact order",
-            srcGrid);
-        Grid.SetRow(srcCard, 0);
-        body.Children.Add(srcCard);
-
-        // Card 2: Output Mode & Portal Cap
-        var optsStack = new StackPanel();
-
-        var outModeWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        _rbOutConsolidated = new RadioButton { GroupName = "AnnexOutMode", Content = new TextBlock { Text = "Single Compiled PDF (Auto-fit to cap)", FontSize = 12.1 }, IsChecked = true, Margin = new Thickness(0, 0, 14, 4) };
-        _rbOutSeparate = new RadioButton { GroupName = "AnnexOutMode", Content = new TextBlock { Text = "Separate Cleaned Files", FontSize = 12.1 }, Margin = new Thickness(0, 0, 14, 4) };
-        _rbOutZip = new RadioButton { GroupName = "AnnexOutMode", Content = new TextBlock { Text = "Portal-Cap ZIP Bundles", FontSize = 12.1 }, Margin = new Thickness(0, 0, 8, 4) };
-        _rbOutConsolidated.Checked += (_, _) => { SyncModeControls(); RefreshPreview(); };
-        _rbOutSeparate.Checked += (_, _) => { SyncModeControls(); RefreshPreview(); };
-        _rbOutZip.Checked += (_, _) => { SyncModeControls(); RefreshPreview(); };
-        outModeWrap.Children.Add(_rbOutConsolidated);
-        outModeWrap.Children.Add(_rbOutSeparate);
-        outModeWrap.Children.Add(_rbOutZip);
-        optsStack.Children.Add(outModeWrap);
-
-        var capRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        capRow.Children.Add(new TextBlock { Text = "Portal Cap (MB):", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), FontSize = 12 });
-        _maxMbBox = new TextBox { Text = "5.0", Width = 60, Margin = new Thickness(0, 0, 8, 0) };
-        _maxMbBox.TextChanged += (_, _) => RefreshPreview();
-        capRow.Children.Add(_maxMbBox);
-
-        foreach (string preset in new[] { "2", "5", "10", "20" })
-        {
-            string val = preset;
-            var pb = new Button { Content = $"{val} MB", Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(0, 0, 5, 0), FontSize = 11.4 };
-            pb.Click += (_, _) => { _maxMbBox.Text = val + ".0"; RefreshPreview(); };
-            capRow.Children.Add(pb);
-        }
-
-        capRow.Children.Add(new TextBlock { Text = "Legibility Floor:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 6, 0), FontSize = 12 });
-        _dpiFloorCombo = new ComboBox { Width = 192 };
-        _dpiFloorCombo.Items.Add("150 DPI (Balanced)");
-        _dpiFloorCombo.Items.Add("115 DPI (Max Single PDF)");
-        _dpiFloorCombo.Items.Add("180 DPI (High Crisp)");
-        _dpiFloorCombo.SelectedIndex = 0;
-        _dpiFloorCombo.SelectionChanged += (_, _) => RefreshPreview();
-        capRow.Children.Add(_dpiFloorCombo);
-        optsStack.Children.Add(capRow);
-
-        var modeWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
-        _rbBalanced = new RadioButton { GroupName = "AnnexPackMode", Content = new TextBlock { Text = "Smart Quality-Balanced (Legibility floor + balanced split)", FontSize = 12 }, IsChecked = true, Margin = new Thickness(0, 0, 14, 4) };
-        _rbLossless = new RadioButton { GroupName = "AnnexPackMode", Content = new TextBlock { Text = "Lossless Only (100% vector, split if needed)", FontSize = 12 }, Margin = new Thickness(0, 0, 8, 4) };
-        _rbBalanced.Checked += (_, _) => RefreshPreview();
-        _rbLossless.Checked += (_, _) => RefreshPreview();
-        modeWrap.Children.Add(_rbBalanced);
-        modeWrap.Children.Add(_rbLossless);
-        var chkWrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
-        _chkDedup = new CheckBox { Content = "Smart duplicate removal", IsChecked = true, Margin = new Thickness(0, 0, 12, 4), FontSize = 11.8 };
-        _chkBookmarks = new CheckBox { Content = "TOC Bookmarks", IsChecked = true, Margin = new Thickness(0, 0, 12, 4), FontSize = 11.8 };
-        _chkDividers = new CheckBox { Content = "Section Dividers", IsChecked = false, Margin = new Thickness(0, 0, 12, 4), FontSize = 11.8 };
-        _chkAutoNumber = new CheckBox { Content = "Auto-number (01_...)", IsChecked = true, Margin = new Thickness(0, 0, 12, 4), FontSize = 11.8, Visibility = Visibility.Collapsed };
-        _chkMasterIndex = new CheckBox { Content = "Master Index PDF", IsChecked = true, Margin = new Thickness(0, 0, 12, 4), FontSize = 11.8, Visibility = Visibility.Collapsed };
-        _chkBates = new CheckBox { Content = "Bates:", IsChecked = false, Margin = new Thickness(0, 0, 6, 4), FontSize = 11.8 };
-        _batesPrefixBox = new TextBox { Text = "ANNEX-", Width = 84, FontSize = 11.8 };
-        _chkDedup.Click += (_, _) => RefreshPreview();
-        _chkDividers.Click += (_, _) => RefreshPreview();
-        _chkMasterIndex.Click += (_, _) => RefreshPreview();
-        chkWrap.Children.Add(_chkDedup);
-        chkWrap.Children.Add(_chkBookmarks);
-        chkWrap.Children.Add(_chkDividers);
-        chkWrap.Children.Add(_chkAutoNumber);
-        chkWrap.Children.Add(_chkMasterIndex);
-        chkWrap.Children.Add(_chkBates);
-        chkWrap.Children.Add(_batesPrefixBox);
-
-        var advStack = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
-        advStack.Children.Add(modeWrap);
-        advStack.Children.Add(chkWrap);
-        var moreExpander = new Expander
-        {
-            Header = "More Options (Compression mode, bookmarks, dividers & Bates numbering)",
-            FontSize = 11.8,
-            IsExpanded = false,
-            Content = advStack
-        };
-        optsStack.Children.Add(moreExpander);
-
-        Border optsCard = DialogChrome.SectionCard("Output Mode & Size Target", null, optsStack);
-        Grid.SetRow(optsCard, 1);
-        body.Children.Add(optsCard);
-
-        // Card 3: Live Estimate
-        _previewBox = new TextBlock
-        {
-            Text = "Add PDFs, scanned images, a folder, or a ZIP to see output file estimates and duplicate checks.",
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap
-        };
-        _previewBox.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-        Border prevCard = DialogChrome.SectionCard("Live Output Plan", null, _previewBox, padding: new Thickness(14, 9, 14, 10), margin: new Thickness(0, 0, 0, 2));
-        Grid.SetRow(prevCard, 2);
-        body.Children.Add(prevCard);
-
-        // Sticky Action Bar
-        _statusText = new TextBlock { Text = "Ready", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-        var cancelBtn = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(14, 6, 14, 6) };
-        _compileBtn = new Button { Content = "Compile & Export...", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold, IsEnabled = false };
-        _compileBtn.Click += async (_, _) => await RunCompileAsync();
-        Border actionBar = DialogChrome.CreateActionBar([_statusText], [cancelBtn, _compileBtn]);
-        Grid.SetRow(actionBar, 3);
-        body.Children.Add(actionBar);
-
-        Closed += (_, _) => { _isClosed = true; _dlgCts.Cancel(); _dlgCts.Dispose(); };
-        if (initialPaths is { Count: > 0 })
-        {
-            List<string> valid = initialPaths.Where(p => !string.IsNullOrWhiteSpace(p) && (File.Exists(p) || Directory.Exists(p))).ToList();
-            if (valid.Count > 0)
-                Loaded += async (_, _) => await LoadPathsAsync(valid);
-        }
-    }
-
-    private static DataTemplate BuildAnnexureEntryTemplate()
-    {
-        var grid = new FrameworkElementFactory(typeof(Grid));
-        var cGrip = new FrameworkElementFactory(typeof(ColumnDefinition));
-        cGrip.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
-        var c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
-        c0.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
-        var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
-        c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
-        grid.AppendChild(cGrip);
-        grid.AppendChild(c0);
-        grid.AppendChild(c1);
-
-        var grip = ListBoxDragReorderBehavior.BuildDragGripFactory();
-        grip.SetValue(Grid.ColumnProperty, 0);
-        grid.AppendChild(grip);
-
-        var st = new FrameworkElementFactory(typeof(StackPanel));
-        st.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        st.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 2, 10, 2));
-        st.SetValue(Grid.ColumnProperty, 1);
-
-        var nameTxt = new FrameworkElementFactory(typeof(TextBlock));
-        nameTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(AnnexureSourceEntry.DisplayName)));
-        nameTxt.SetValue(TextBlock.FontSizeProperty, 12.1);
-        nameTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
-        nameTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-        st.AppendChild(nameTxt);
-
-        var metaTxt = new FrameworkElementFactory(typeof(TextBlock));
-        metaTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(AnnexureSourceEntry.MetaLine)));
-        metaTxt.SetValue(TextBlock.FontSizeProperty, 10.6);
-        metaTxt.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-        metaTxt.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
-        st.AppendChild(metaTxt);
-        grid.AppendChild(st);
-
-        var pill = new FrameworkElementFactory(typeof(Border));
-        pill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
-        pill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        pill.SetValue(Border.PaddingProperty, new Thickness(7, 2, 7, 2));
-        pill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        pill.SetValue(Grid.ColumnProperty, 2);
-
-        var pillStyle = new Style(typeof(Border));
-        pillStyle.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("KoraKagazSuccessSoftBgBrush")));
-        pillStyle.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("KoraKagazSuccessSoftBorderBrush")));
-        var dupTrig = new DataTrigger { Binding = new System.Windows.Data.Binding(nameof(AnnexureSourceEntry.HasActiveDuplicates)), Value = true };
-        dupTrig.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("KoraKagazWarningSoftBgBrush")));
-        dupTrig.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("KoraKagazWarningSoftBorderBrush")));
-        pillStyle.Triggers.Add(dupTrig);
-        pill.SetValue(FrameworkElement.StyleProperty, pillStyle);
-
-        var badgeTxt = new FrameworkElementFactory(typeof(TextBlock));
-        badgeTxt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(AnnexureSourceEntry.StatusBadge)));
-        badgeTxt.SetValue(TextBlock.FontSizeProperty, 10.4);
-        badgeTxt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
-        var txtStyle = new Style(typeof(TextBlock));
-        txtStyle.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("KoraKagazSuccessBrush")));
-        var dupTxtTrig = new DataTrigger { Binding = new System.Windows.Data.Binding(nameof(AnnexureSourceEntry.HasActiveDuplicates)), Value = true };
-        dupTxtTrig.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("KoraKagazWarningFgBrush")));
-        txtStyle.Triggers.Add(dupTxtTrig);
-        badgeTxt.SetValue(FrameworkElement.StyleProperty, txtStyle);
-        pill.AppendChild(badgeTxt);
-        grid.AppendChild(pill);
-
-        return new DataTemplate { VisualTree = grid };
-    }
-
-    private void SyncModeControls()
-    {
-        bool isConsolidated = _rbOutConsolidated.IsChecked == true;
-        _chkBookmarks.Visibility = isConsolidated ? Visibility.Visible : Visibility.Collapsed;
-        _chkDividers.Visibility = isConsolidated ? Visibility.Visible : Visibility.Collapsed;
-        _chkAutoNumber.Visibility = isConsolidated ? Visibility.Collapsed : Visibility.Visible;
-        _chkMasterIndex.Visibility = isConsolidated ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    private AnnexureCompileOptions BuildOptions()
-    {
-        double cap = double.TryParse(_maxMbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0.2 ? v : 5.0;
-        int minDpi = _dpiFloorCombo.SelectedIndex switch { 1 => 115, 2 => 180, _ => 150 };
-        AnnexureOutputMode outMode = _rbOutSeparate.IsChecked == true
-            ? AnnexureOutputMode.SeparateCleanedFiles
-            : _rbOutZip.IsChecked == true
-                ? AnnexureOutputMode.PortalCapZipBundles
-                : AnnexureOutputMode.ConsolidatedPack;
-
-        return new AnnexureCompileOptions(
-            MaxPartSizeMb: cap,
-            PackMode: _rbLossless.IsChecked == true ? AnnexurePackMode.LosslessOnly : AnnexurePackMode.QualityBalanced,
-            MinReadableDpi: minDpi,
-            RemoveDuplicates: _chkDedup.IsChecked == true,
-            AddBookmarks: _chkBookmarks.IsChecked == true,
-            InsertDividerPages: _chkDividers.IsChecked == true,
-            AddBatesNumbers: _chkBates.IsChecked == true,
-            BatesPrefix: _batesPrefixBox.Text.Trim(),
-            OutputMode: outMode,
-            AutoNumberSeparateFiles: _chkAutoNumber.IsChecked == true,
-            GenerateMasterIndexPdf: _chkMasterIndex.IsChecked == true);
-    }
-
-    private void RefreshPreview()
-    {
-        int flagged = _entries.Sum(e => e.FlaggedDuplicateCount);
-        _reviewDupsBtn.Content = $"Review Duplicates ({flagged})...";
-        _reviewDupsBtn.IsEnabled = flagged > 0;
-
-        if (_entries.Count == 0)
-        {
-            _previewBox.Text = "Add PDFs, scanned images, a folder, or a ZIP to see output file estimates and duplicate checks.";
-            _compileBtn.IsEnabled = false;
-            return;
-        }
-        AnnexurePlanComparison cmp = AnnexureCompilerService.EstimateComparison(_entries, BuildOptions());
-        _previewBox.Text = cmp.SummaryText;
-        _compileBtn.IsEnabled = true;
-    }
-
-    private void OpenDuplicateReview()
-    {
-        if (_entries.Sum(e => e.FlaggedDuplicateCount) == 0) return;
-        var rev = new DuplicateReviewDialog([.. _entries]) { Owner = this };
-        rev.ShowDialog();
-        _listBox.Items.Refresh();
-        RefreshPreview();
-    }
-
-    private async Task AddFilesAsync()
-    {
-        var d = new OpenFileDialog
-        {
-            Title = "Select Annexure PDFs, Images, or ZIP Archives",
-            Multiselect = true,
-            Filter = "Supported (*.pdf;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.zip)|*.pdf;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.zip|All Files (*.*)|*.*"
-        };
-        DialogPathMemory.ApplyOpenDirectory(d);
-        if (d.ShowDialog(this) != true) return;
-        if (d.FileNames.Length > 0) DialogPathMemory.RememberOpenPath(d.FileNames[0]);
-        await LoadPathsAsync(d.FileNames);
-    }
-
-    private async Task AddFolderOrZipAsync()
-    {
-        var d = new OpenFolderDialog { Title = "Select Folder of Annexures" };
-        DialogPathMemory.ApplyOutputFolder(d);
-        if (d.ShowDialog(this) != true) return;
-        DialogPathMemory.RememberOpenPath(d.FolderName);
-        await LoadPathsAsync([d.FolderName]);
-    }
-
-    private async Task LoadPathsAsync(IReadOnlyList<string> paths)
-    {
-        _compileBtn.IsEnabled = false;
-        var prog = new Progress<string>(msg => { if (!_isClosed) _statusText.Text = msg; });
-        try
-        {
-            List<AnnexureSourceEntry> loaded = await AnnexureCompilerService.LoadAndScanSourcesAsync(paths, detectDuplicates: true, prog, _dlgCts.Token);
-            if (_isClosed) return;
-            foreach (AnnexureSourceEntry e in loaded) _entries.Add(e);
-            AnnexureCompilerService.RecomputeDuplicates(_entries);
-            _listBox.Items.Refresh();
-            _statusText.Text = $"Loaded {_entries.Count} annexure(s).";
-            RefreshPreview();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            if (!_isClosed)
-            {
-                _statusText.Text = $"Load failed: {ex.Message}";
-                MessageBox.Show(this, $"Could not load annexures: {ex.Message}", "Annexure Compiler", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-        }
-        finally
-        {
-            if (!_isClosed) _compileBtn.IsEnabled = _entries.Count > 0;
-        }
-    }
-
-    private void MoveSelected(int delta)
-    {
-        int idx = _listBox.SelectedIndex;
-        int next = idx + delta;
-        if (idx < 0 || next < 0 || next >= _entries.Count) return;
-        _entries.Move(idx, next);
-        AnnexureCompilerService.RecomputeDuplicates(_entries);
-        _listBox.Items.Refresh();
-        _listBox.SelectedIndex = next;
-        RefreshPreview();
-    }
-
-    private void RemoveSelected()
-    {
-        int idx = _listBox.SelectedIndex;
-        if (idx < 0 || idx >= _entries.Count) return;
-        _entries.RemoveAt(idx);
-        AnnexureCompilerService.RecomputeDuplicates(_entries);
-        _listBox.Items.Refresh();
-        RefreshPreview();
-    }
-
-    private async Task RunCompileAsync()
-    {
-        if (_entries.Count == 0) return;
-        var folderDlg = new OpenFolderDialog { Title = "Choose Output Folder for Compiled Annexures" };
-        DialogPathMemory.ApplyOutputFolder(folderDlg);
-        if (folderDlg.ShowDialog(this) != true) return;
-        DialogPathMemory.RememberOutputFolder(folderDlg.FolderName);
-
-        _compileBtn.IsEnabled = false;
-        var prog = new Progress<string>(msg => { if (!_isClosed) _statusText.Text = msg; });
-        try
-        {
-            AnnexureCompileResult res = await AnnexureCompilerService.CompileAnnexuresAsync([.. _entries], BuildOptions(), folderDlg.FolderName, "Compiled_Annexures", prog, _dlgCts.Token);
-            if (_isClosed) return;
-            CompiledOutputFiles.Clear();
-            CompiledOutputFiles.AddRange(res.OutputFiles);
-            _statusText.Text = $"Done: {res.OutputFiles.Count} file(s), {res.FinalOutputPages} pages ({res.StrategySummary})";
-            MessageBox.Show(this,
-                $"Exported {res.FinalOutputPages} page(s) into {res.OutputFiles.Count} file(s):\n{string.Join("\n", res.OutputFiles.Select(Path.GetFileName))}\n\nDuplicates removed: {res.DuplicatesRemoved}\nStrategy: {res.StrategySummary}",
-                "Annexure Compilation Complete",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
-            if (!_isClosed) DialogResult = true;
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            if (!_isClosed) MessageBox.Show(this, $"Compilation failed: {ex.Message}", "Annexure Compiler", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-        finally
-        {
-            if (!_isClosed) _compileBtn.IsEnabled = _entries.Count > 0;
-        }
-    }
 }

@@ -47,9 +47,6 @@ public static class DocumentOcrIndexService
     /// <summary>When true, scanned/hybrid pages pre-index silently in the background. Default false so opening files never stalls low/mid devices (OCR runs on demand).</summary>
     public static bool BackgroundPreIndexEnabled { get; set; } = false;
 
-    /// <summary>Raised when a page finishes pre-indexing: (ContentHash, IndexedScannedPages, TotalDocPages).</summary>
-    public static event Action<string, int, int>? DocumentIndexProgress;
-
     private static string MakeKey(string contentHash, int pageIndex, string? languageTag)
     {
         string effLang = string.IsNullOrWhiteSpace(languageTag) ? PdfOcrService.DefaultLanguageTag : languageTag.Trim();
@@ -172,40 +169,51 @@ public static class DocumentOcrIndexService
     /// </summary>
     public static void SchedulePreIndex(PdfEngine? engine, int focusPageIndex = 0, bool forcePriority = false, string? languageTag = null)
     {
-        if (engine is null || engine.PageCount <= 0 || string.IsNullOrWhiteSpace(engine.ContentHash))
+        if (engine is null || engine.PageCount <= 0)
             return;
         if (!BackgroundPreIndexEnabled && !forcePriority)
             return;
         if (MotionEffects.SuppressForAudit)
             return;
 
-        string docHash = engine.ContentHash;
+        string? cachedHash = engine.CachedContentHash;
+        if (!forcePriority && !string.IsNullOrWhiteSpace(cachedHash) && ActiveDocJobs.ContainsKey(cachedHash))
+            return;
+
         string effLang = string.IsNullOrWhiteSpace(languageTag) ? PdfOcrService.DefaultLanguageTag : languageTag;
-
-        if (!forcePriority && ActiveDocJobs.ContainsKey(docHash))
-            return;
-
-        if (forcePriority)
-            CancelDocument(docHash);
-
-        var cts = new CancellationTokenSource();
-        if (!ActiveDocJobs.TryAdd(docHash, cts))
-        {
-            cts.Dispose();
-            return;
-        }
-
         int totalPages = engine.PageCount;
         int pageCap = forcePriority ? Math.Min(totalPages, 60) : Math.Min(totalPages, DefaultAutoPreIndexPageCap);
         List<int> order = BuildOutwardPriorityOrder(totalPages, focusPageIndex, pageCap);
-        CancellationToken ct = cts.Token;
 
+        // Compute ContentHash off the UI thread so opening large streamed PDFs stays <150 ms
         _ = Task.Run(async () =>
         {
+            CancellationTokenSource? cts = null;
+            string docHash = string.Empty;
             try
             {
                 if (!forcePriority)
-                    await Task.Delay(650, ct).ConfigureAwait(false);
+                    await Task.Delay(650).ConfigureAwait(false);
+
+                docHash = engine.ContentHash;
+                if (string.IsNullOrWhiteSpace(docHash))
+                    return;
+
+                if (!forcePriority && ActiveDocJobs.ContainsKey(docHash))
+                    return;
+
+                if (forcePriority)
+                    CancelDocument(docHash);
+
+                cts = new CancellationTokenSource();
+                if (!ActiveDocJobs.TryAdd(docHash, cts))
+                {
+                    cts.Dispose();
+                    cts = null;
+                    return;
+                }
+
+                CancellationToken ct = cts.Token;
 
                 foreach (int p in order)
                 {
@@ -234,7 +242,6 @@ public static class DocumentOcrIndexService
                             OcrBridgeDocument bridge = OcrRedactionBridge.Build(ocr, pageSize, map);
                             sw.Stop();
                             StorePage(docHash, effLang, new IndexedOcrPage(p, ocr, bridge, pageSize, IsHybrid: false, IsDigitalOnly: false, sw.ElapsedMilliseconds, DateTime.UtcNow));
-                            DocumentIndexProgress?.Invoke(docHash, GetCachedOcrPageCount(docHash, effLang), totalPages);
                         }
                         else
                         {
@@ -246,7 +253,6 @@ public static class DocumentOcrIndexService
                                 OcrBridgeDocument bridge = OcrRedactionBridge.Build(hybridOcr, pageSize, map);
                                 sw.Stop();
                                 StorePage(docHash, effLang, new IndexedOcrPage(p, hybridOcr, bridge, pageSize, IsHybrid: true, IsDigitalOnly: false, sw.ElapsedMilliseconds, DateTime.UtcNow));
-                                DocumentIndexProgress?.Invoke(docHash, GetCachedOcrPageCount(docHash, effLang), totalPages);
                             }
                             else
                             {
@@ -266,17 +272,18 @@ public static class DocumentOcrIndexService
                         await Task.Delay(60, ct).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) { }
-            catch (ObjectDisposedException) { }
+            catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+            catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
             catch (Exception ex)
             {
                 AppLogger.Warn("OCRIndex", "Background OCR pre-indexing paused", ex.Message);
             }
             finally
             {
-                if (ActiveDocJobs.TryGetValue(docHash, out var cur) && ReferenceEquals(cur, cts))
+                if (!string.IsNullOrEmpty(docHash) && ActiveDocJobs.TryGetValue(docHash, out var cur) && ReferenceEquals(cur, cts))
                     ActiveDocJobs.TryRemove(docHash, out _);
-                try { cts.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ }
+                if (cts is not null)
+                    try { cts.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ }
             }
         }, CancellationToken.None);
     }

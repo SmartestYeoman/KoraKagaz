@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -18,7 +19,7 @@ public sealed record AuditLogEntry(
     {
         get
         {
-            string baseLine = $"[{WindowsDateTime.FormatTimeWithSeconds(Timestamp)}] [{Level.ToString().ToUpperInvariant(),-6}] [{Category}] {Message}";
+            string baseLine = $"[{Timestamp:HH:mm:ss.fff}] [{Level.ToString().ToUpperInvariant(),-6}] [{Category}] {Message}";
             return string.IsNullOrWhiteSpace(Details) ? baseLine : $"{baseLine}\n    {Details.Replace("\r\n", "\n").Replace("\n", "\n    ")}";
         }
     }
@@ -26,17 +27,22 @@ public sealed record AuditLogEntry(
 
 public static class AppLogger
 {
-    private const int MaxMemoryEntries = 1000;
+    private const int MaxMemoryEntries = 4000;
     private static readonly object Sync = new();
+    private static readonly object DiskSync = new();
     private static readonly List<AuditLogEntry> Entries = [];
+    private static readonly ConcurrentQueue<(string DateStamp, string Line)> PendingDiskLines = new();
+    private static readonly AutoResetEvent FlushSignal = new(false);
+
     private static string? _logFilePath;
+    private static string? _sessionLogFilePath;
     private static string? _logFileDateStamp;
     private static bool _usingTempFallback;
     private static volatile bool _initialized;
-
-    public static event Action<AuditLogEntry>? EntryAdded;
+    private static Thread? _writerThread;
 
     public static string LogDirectory => AppDataPaths.GetPath("logs");
+    public static string SessionLogDirectory => Path.Combine(LogDirectory, "sessions");
 
     public static string CurrentLogFile
     {
@@ -47,29 +53,53 @@ public static class AppLogger
         }
     }
 
+    public static string CurrentSessionLogFile
+    {
+        get
+        {
+            EnsureInitialized();
+            return _sessionLogFilePath ?? _logFilePath!;
+        }
+    }
+
     public static void Initialize()
     {
         lock (Sync)
         {
             if (_initialized) return;
-            string stamp = DateTime.Now.ToString("yyyyMMdd");
+            DateTime now = DateTime.Now;
+            string stamp = now.ToString("yyyyMMdd");
+            string sessionStamp = now.ToString("yyyyMMdd_HHmmss");
+            int pid = Environment.ProcessId;
             _logFileDateStamp = stamp;
             try
             {
                 Directory.CreateDirectory(LogDirectory);
+                Directory.CreateDirectory(SessionLogDirectory);
                 _logFilePath = Path.Combine(LogDirectory, $"korakagaz_{stamp}.log");
+                _sessionLogFilePath = Path.Combine(SessionLogDirectory, $"session_{sessionStamp}_pid{pid}.log");
                 _usingTempFallback = false;
                 CleanupOldLogs();
             }
             catch
             {
+                // The logger itself cannot log: fall back to the temp folder.
                 _usingTempFallback = true;
                 _logFilePath = Path.Combine(Path.GetTempPath(), $"korakagaz_{stamp}.log");
+                _sessionLogFilePath = Path.Combine(Path.GetTempPath(), $"korakagaz_session_{sessionStamp}_pid{pid}.log");
             }
             _initialized = true;
+
+            _writerThread = new Thread(DiskWriterLoop)
+            {
+                Name = "KoraKagaz.LogWriter",
+                IsBackground = true,
+                Priority = ThreadPriority.BelowNormal
+            };
+            _writerThread.Start();
         }
 
-        Info("App", $"KoraKagaz started | OS={RuntimeInformation.OSDescription} | .NET={Environment.Version} | Arch={RuntimeInformation.ProcessArchitecture}");
+        Info("App", $"KoraKagaz v{AppUpdaterService.CurrentVersion} started | PID={Environment.ProcessId} | OS={RuntimeInformation.OSDescription} | .NET={Environment.Version} | Arch={RuntimeInformation.ProcessArchitecture} | SessionLog={Path.GetFileName(CurrentSessionLogFile)}");
     }
 
     private static void EnsureInitialized()
@@ -93,39 +123,90 @@ public static class AppLogger
     {
         EnsureInitialized();
         var entry = new AuditLogEntry(DateTime.Now, level, category, message, details);
+        string formatted = entry.FormattedLine;
+        string todayStamp = entry.Timestamp.ToString("yyyyMMdd");
+
         lock (Sync)
         {
             Entries.Add(entry);
             if (Entries.Count > MaxMemoryEntries)
                 Entries.RemoveAt(0);
+        }
 
-            string todayStamp = entry.Timestamp.ToString("yyyyMMdd");
-            if (!string.Equals(_logFileDateStamp, todayStamp, StringComparison.Ordinal))
+        PendingDiskLines.Enqueue((todayStamp, formatted));
+        FlushSignal.Set();
+
+        if (level == AuditLevel.Error)
+            Flush();
+    }
+
+    public static void Flush()
+    {
+        if (!_initialized) return;
+        DrainPendingToDisk();
+    }
+
+    private static void DiskWriterLoop()
+    {
+        while (true)
+        {
+            try
             {
-                _logFileDateStamp = todayStamp;
-                string baseDir = _usingTempFallback ? Path.GetTempPath() : LogDirectory;
-                _logFilePath = Path.Combine(baseDir, $"korakagaz_{todayStamp}.log");
+                FlushSignal.WaitOne(250);
+                DrainPendingToDisk();
+            }
+            catch
+            {
+                // Never allow background log flush to crash the app.
+            }
+        }
+    }
+
+    private static void DrainPendingToDisk()
+    {
+        if (PendingDiskLines.IsEmpty) return;
+
+        lock (DiskSync)
+        {
+            if (PendingDiskLines.IsEmpty) return;
+
+            var dailyBatches = new Dictionary<string, StringBuilder>(StringComparer.Ordinal);
+            var sessionBatch = new StringBuilder();
+
+            while (PendingDiskLines.TryDequeue(out var item))
+            {
+                if (!dailyBatches.TryGetValue(item.DateStamp, out StringBuilder? sb))
+                {
+                    sb = new StringBuilder();
+                    dailyBatches[item.DateStamp] = sb;
+                }
+                string line = LogPrivacy.Clean(item.Line);
+                sb.AppendLine(line);
+                sessionBatch.AppendLine(line);
+            }
+
+            foreach (var kv in dailyBatches)
+            {
+                if (!string.Equals(_logFileDateStamp, kv.Key, StringComparison.Ordinal))
+                {
+                    _logFileDateStamp = kv.Key;
+                    string baseDir = _usingTempFallback ? Path.GetTempPath() : LogDirectory;
+                    _logFilePath = Path.Combine(baseDir, $"korakagaz_{kv.Key}.log");
+                }
+                try
+                {
+                    if (_logFilePath is not null)
+                        File.AppendAllText(_logFilePath, kv.Value.ToString(), Encoding.UTF8);
+                }
+                catch { /* Ignore transient disk locks */ }
             }
 
             try
             {
-                if (_logFilePath is not null)
-                    File.AppendAllText(_logFilePath, entry.FormattedLine + Environment.NewLine, Encoding.UTF8);
+                if (_sessionLogFilePath is not null && sessionBatch.Length > 0)
+                    File.AppendAllText(_sessionLogFilePath, sessionBatch.ToString(), Encoding.UTF8);
             }
-            catch
-            {
-                // Never allow logging I/O failure to crash the app.
-            }
-        }
-
-        Action<AuditLogEntry>? handlers = EntryAdded;
-        if (handlers is not null)
-        {
-            foreach (Delegate d in handlers.GetInvocationList())
-            {
-                try { ((Action<AuditLogEntry>)d)(entry); }
-                catch { /* Isolate throwing log UI listeners so other subscribers still receive entries */ }
-            }
+            catch { /* Ignore transient disk locks */ }
         }
     }
 
@@ -152,24 +233,26 @@ public static class AppLogger
 
         var sb = new StringBuilder();
         sb.AppendLine("=== KORAKAGAZ AUDIT & DIAGNOSTIC REPORT ===");
-        sb.AppendLine($"Generated : {WindowsDateTime.FormatDateTimeWithSeconds(DateTime.Now)}");
-        sb.AppendLine($"OS        : {RuntimeInformation.OSDescription}");
-        sb.AppendLine($"Runtime   : .NET {Environment.Version} ({RuntimeInformation.ProcessArchitecture})");
-        sb.AppendLine($"Log File  : {CurrentLogFile}");
-        sb.AppendLine($"Entries   : {snap.Count} (showing last {snap.Count - skip})");
-        sb.AppendLine("==========================================");
+        sb.AppendLine($"Generated   : {WindowsDateTime.FormatDateTimeWithSeconds(DateTime.Now)}");
+        sb.AppendLine($"OS          : {RuntimeInformation.OSDescription}");
+        sb.AppendLine($"Runtime     : .NET {Environment.Version} ({RuntimeInformation.ProcessArchitecture})");
+        sb.AppendLine($"Daily Log   : {CurrentLogFile}");
+        sb.AppendLine($"Session Log : {CurrentSessionLogFile}");
+        sb.AppendLine($"Entries     : {snap.Count} (showing last {snap.Count - skip})");
+        sb.AppendLine("===========================================");
         for (int i = skip; i < snap.Count; i++)
             sb.AppendLine(snap[i].FormattedLine);
-        return sb.ToString();
+        return LogPrivacy.Clean(sb.ToString());
     }
 
     public static void OpenLogFolder()
     {
         EnsureInitialized();
+        Flush();
         try
         {
             Directory.CreateDirectory(LogDirectory);
-            Process.Start(new ProcessStartInfo
+            Outside.Start(new ProcessStartInfo
             {
                 FileName = LogDirectory,
                 UseShellExecute = true
@@ -185,7 +268,7 @@ public static class AppLogger
     {
         try
         {
-            DateTime cutoff = DateTime.Now.AddDays(-7);
+            DateTime cutoff = DateTime.Now.AddDays(-14);
             foreach (string file in Directory.GetFiles(LogDirectory, "korakagaz_*.log"))
             {
                 try
@@ -193,7 +276,19 @@ public static class AppLogger
                     if (File.GetLastWriteTime(file) < cutoff)
                         File.Delete(file);
                 }
-                catch { /* Skip locked log file and continue cleaning older logs */ }
+                catch { /* Skip locked log file */ }
+            }
+            if (Directory.Exists(SessionLogDirectory))
+            {
+                foreach (string file in Directory.GetFiles(SessionLogDirectory, "session_*.log"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTime(file) < cutoff)
+                            File.Delete(file);
+                    }
+                    catch { /* Skip locked session log */ }
+                }
             }
         }
         catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[AppLogger] CleanupOldLogs skipped: {ex.Message}"); }

@@ -2,25 +2,11 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
 using System.Xml;
 using System.Xml.Linq;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.Advanced;
 using PdfSharp.Pdf.IO;
-using Wpf.Ui.Controls;
-using Button = System.Windows.Controls.Button;
-using CheckBox = System.Windows.Controls.CheckBox;
-using ComboBox = System.Windows.Controls.ComboBox;
-using MessageBox = System.Windows.MessageBox;
-using MessageBoxButton = System.Windows.MessageBoxButton;
-using MessageBoxImage = System.Windows.MessageBoxImage;
-using RadioButton = System.Windows.Controls.RadioButton;
-using ScrollViewer = System.Windows.Controls.ScrollViewer;
-using TextBlock = System.Windows.Controls.TextBlock;
-using TextBox = System.Windows.Controls.TextBox;
 
 namespace KoraKagaz;
 
@@ -80,6 +66,27 @@ public static class PdfXfaService
     public static bool ContainsXfaMarker(byte[]? pdfBytes)
         => pdfBytes is { Length: > 16 } && pdfBytes.AsSpan().IndexOf(XfaMarker) >= 0;
 
+    public static XfaFormInfo? ParseXfaFromEngine(PdfEngine engine)
+    {
+        if (engine is null || !engine.HasXfaForm) return null;
+        if (engine.HasMaterializedRawBytes)
+            return ParseXfa(engine.RawBytes, engine.OpenedPassword);
+        if (string.IsNullOrWhiteSpace(engine.FilePath) || !File.Exists(engine.FilePath))
+            return null;
+
+        try
+        {
+            using var doc = OpenSharpForReadFromFile(engine.FilePath, engine.OpenedPassword);
+            if (doc is null) return null;
+            return ParseXfaDocument(doc);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("XFA", "ParseXfaFromEngine failed", ex);
+            return null;
+        }
+    }
+
     public static XfaFormInfo? ParseXfa(byte[] pdfBytes, string? password)
     {
         if (!ContainsXfaMarker(pdfBytes)) return null;
@@ -87,50 +94,54 @@ public static class PdfXfaService
         {
             using var doc = OpenSharpForRead(pdfBytes, password);
             if (doc is null) return null;
-
-            (string? templateXml, string? datasetsXml, bool hasAcroFields) = ExtractXfaStreams(doc);
-            if (string.IsNullOrWhiteSpace(templateXml) && string.IsNullOrWhiteSpace(datasetsXml))
-                return null;
-
-            var dataValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var dataByLocalName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (!string.IsNullOrWhiteSpace(datasetsXml))
-                CollectDatasetValues(datasetsXml, dataValues, dataByLocalName);
-
-            var fields = new List<XfaFieldInfo>();
-            string title = "Dynamic XFA Form";
-
-            if (!string.IsNullOrWhiteSpace(templateXml))
-            {
-                XDocument tDoc = ParseXmlSafe(templateXml, LoadOptions.None);
-                XElement? rootSubform = tDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "subform");
-                if (rootSubform is not null)
-                {
-                    string? rootName = rootSubform.Attribute("name")?.Value;
-                    if (!string.IsNullOrWhiteSpace(rootName))
-                        title = PrettifyName(rootName);
-                    WalkTemplateNode(rootSubform, "", "", fields, dataValues, dataByLocalName);
-                }
-            }
-
-            // Fallback: if template had no explicit <field> elements, expose <xfa:data> leaf elements directly
-            if (fields.Count == 0 && dataValues.Count > 0)
-            {
-                foreach (var kv in dataValues)
-                {
-                    string shortName = kv.Key.Contains('.') ? kv.Key[(kv.Key.LastIndexOf('.') + 1)..] : kv.Key;
-                    fields.Add(new XfaFieldInfo(kv.Key, shortName, "Form Data", PrettifyName(shortName), XfaFieldKind.Text, kv.Value, []));
-                }
-            }
-
-            if (fields.Count == 0) return null;
-            return new XfaFormInfo(IsXfaOnly: !hasAcroFields, FormTitle: title, Fields: fields);
+            return ParseXfaDocument(doc);
         }
         catch (Exception ex)
         {
             AppLogger.Error("XFA", "ParseXfa failed", ex);
             return null;
         }
+    }
+
+    private static XfaFormInfo? ParseXfaDocument(PdfDocument doc)
+    {
+        (string? templateXml, string? datasetsXml, bool hasAcroFields) = ExtractXfaStreams(doc);
+        if (string.IsNullOrWhiteSpace(templateXml) && string.IsNullOrWhiteSpace(datasetsXml))
+            return null;
+
+        var dataValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var dataByLocalName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(datasetsXml))
+            CollectDatasetValues(datasetsXml, dataValues, dataByLocalName);
+
+        var fields = new List<XfaFieldInfo>();
+        string title = "Dynamic XFA Form";
+
+        if (!string.IsNullOrWhiteSpace(templateXml))
+        {
+            XDocument tDoc = ParseXmlSafe(templateXml, LoadOptions.None);
+            XElement? rootSubform = tDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "subform");
+            if (rootSubform is not null)
+            {
+                string? rootName = rootSubform.Attribute("name")?.Value;
+                if (!string.IsNullOrWhiteSpace(rootName))
+                    title = PrettifyName(rootName);
+                WalkTemplateNode(rootSubform, "", "", fields, dataValues, dataByLocalName);
+            }
+        }
+
+        // Fallback: if template had no explicit <field> elements, expose <xfa:data> leaf elements directly
+        if (fields.Count == 0 && dataValues.Count > 0)
+        {
+            foreach (var kv in dataValues)
+            {
+                string shortName = kv.Key.Contains('.') ? kv.Key[(kv.Key.LastIndexOf('.') + 1)..] : kv.Key;
+                fields.Add(new XfaFieldInfo(kv.Key, shortName, "Form Data", PrettifyName(shortName), XfaFieldKind.Text, kv.Value, []));
+            }
+        }
+
+        if (fields.Count == 0) return null;
+        return new XfaFormInfo(IsXfaOnly: !hasAcroFields, FormTitle: title, Fields: fields);
     }
 
     /// <summary>Updates &lt;xfa:datasets&gt;&lt;xfa:data&gt; XML directly inside the PDF's /XFA stream so standard XFA viewers &amp; govt portals read the new values natively.</summary>
@@ -303,9 +314,36 @@ public static class PdfXfaService
         }
         catch when (password is null)
         {
+            // Some files only open with an explicit empty password.
             var ms2 = new MemoryStream(pdfBytes, 0, pdfBytes.Length, writable: false, publiclyVisible: true);
             return PdfReader.Open(ms2, string.Empty, PdfDocumentOpenMode.Modify);
         }
+    }
+
+    private static PdfDocument? OpenSharpForReadFromFile(string filePath, string? password)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+        foreach (var (mode, pwd) in new[]
+        {
+            (PdfDocumentOpenMode.Modify, password),
+            (PdfDocumentOpenMode.Import, password),
+            (PdfDocumentOpenMode.Import, string.Empty)
+        })
+        {
+            if (pwd is "" && !string.IsNullOrEmpty(password)) continue;
+            FileStream? fs = null;
+            try
+            {
+                fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.RandomAccess);
+                return pwd is null ? PdfReader.Open(fs, mode) : PdfReader.Open(fs, pwd, mode);
+            }
+            catch
+            {
+                // Try the next open mode; null tells the caller that none worked.
+                fs?.Dispose();
+            }
+        }
+        return null;
     }
 
     private static PdfDocument? OpenSharpForRead(byte[] pdfBytes, string? password)
@@ -327,6 +365,7 @@ public static class PdfXfaService
             }
             catch
             {
+                // Try the next open mode; null tells the caller that none worked.
                 ms?.Dispose();
             }
         }
@@ -340,7 +379,7 @@ public static class PdfXfaService
     {
         if (dict.Stream is null) return [];
         try { return dict.Stream.UnfilteredValue; }
-        catch { return dict.Stream.Value ?? []; }
+        catch { /* Undecodable filter: hand back the raw bytes, which the XML parser then rejects. */ return dict.Stream.Value ?? []; }
     }
 
     private static string DecodeXmlBytes(byte[] bytes)
@@ -383,7 +422,7 @@ public static class PdfXfaService
                 string? ds = xdp.Descendants().FirstOrDefault(e => e.Name.LocalName == "datasets")?.ToString();
                 return (tmpl, ds, hasAcroFields);
             }
-            catch { return (fullXml, fullXml, hasAcroFields); }
+            catch (Exception ex) { AppLogger.Warn("XFA", "XFA packet is not well-formed XML; passing it through unparsed", ex.Message); return (fullXml, fullXml, hasAcroFields); }
         }
 
         if (xfaItem is PdfArray arr)
@@ -909,212 +948,3 @@ public static class PdfXfaService
 }
 
 public enum XfaSaveAction { Cancel, SaveXfaXml, ConvertEditablePdf, ConvertFlattenedPdf }
-
-// ===========================================================================
-// Native Fluent XFA Dynamic Form Editor Dialog
-// ===========================================================================
-public sealed class XfaFormEditorDialog : FluentWindow
-{
-    private readonly XfaFormInfo _formInfo;
-    private readonly Dictionary<string, Func<string>> _valueGetters = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<(string SearchKey, UIElement Row, TextBlock? SectionHeader)> _fieldRows = [];
-    private readonly List<TextBlock> _sectionHeaders = [];
-    private readonly TextBox _filterBox;
-
-    public XfaSaveAction SelectedAction { get; private set; } = XfaSaveAction.Cancel;
-    public Dictionary<string, string> UpdatedValues { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
-
-    public XfaFormEditorDialog(XfaFormInfo formInfo, string fileName)
-    {
-        _formInfo = formInfo;
-        Grid body = DialogChrome.CreateShell(this, $"Dynamic XFA Form Editor — {fileName}", 760, 610, resizable: true);
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var topStack = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var titleWrap = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 6) };
-        Border xfaBeta = DialogChrome.CreateBetaBadge(compact: true, margin: new Thickness(0, 0, 8, 0));
-        DockPanel.SetDock(xfaBeta, Dock.Left);
-        titleWrap.Children.Add(xfaBeta);
-        titleWrap.Children.Add(new TextBlock
-        {
-            Text = $"{formInfo.FormTitle}  •  {formInfo.Fields.Count} dynamic XFA field(s) extracted from PDF XFA XML",
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        });
-        topStack.Children.Add(titleWrap);
-        _filterBox = new TextBox { FontSize = 12, Padding = new Thickness(8, 5, 8, 5) };
-        var filterRow = new DockPanel();
-        var flbl = new TextBlock { Text = "Filter fields:", FontSize = 11.5, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
-        DockPanel.SetDock(flbl, Dock.Left);
-        filterRow.Children.Add(flbl);
-        filterRow.Children.Add(_filterBox);
-        topStack.Children.Add(filterRow);
-        Grid.SetRow(topStack, 0);
-        body.Children.Add(topStack);
-
-        var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 12) };
-        var stack = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
-
-        string? lastSection = null;
-        TextBlock? currentSecHdr = null;
-        foreach (XfaFieldInfo field in formInfo.Fields)
-        {
-            if (!string.Equals(lastSection, field.Section, StringComparison.Ordinal))
-            {
-                currentSecHdr = new TextBlock
-                {
-                    Text = field.Section.ToUpperInvariant(),
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold,
-                    Opacity = 0.72,
-                    Margin = new Thickness(0, lastSection is null ? 2 : 12, 0, 6)
-                };
-                stack.Children.Add(currentSecHdr);
-                _sectionHeaders.Add(currentSecHdr);
-                lastSection = field.Section;
-            }
-
-            var rowCard = new Border
-            {
-                CornerRadius = new CornerRadius(6),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 7, 10, 7),
-                Margin = new Thickness(0, 0, 0, 6)
-            };
-            rowCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-            rowCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
-
-            var rowGrid = new Grid();
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var lbl = new TextBlock
-            {
-                Text = field.Caption,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap
-            };
-            Grid.SetColumn(lbl, 0);
-            rowGrid.Children.Add(lbl);
-
-            UIElement editor;
-            if (field.Kind == XfaFieldKind.CheckBox)
-            {
-                bool isOn = string.Equals(field.Value, field.OnValue, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(field.Value, "Yes", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(field.Value, "true", StringComparison.OrdinalIgnoreCase) ||
-                            field.Value == "1";
-                var chk = new CheckBox { Content = field.OnValue == "1" ? "Checked" : field.OnValue, IsChecked = isOn, IsEnabled = !field.IsReadOnly, VerticalAlignment = VerticalAlignment.Center };
-                string onV = field.OnValue, offV = field.OffValue;
-                _valueGetters[field.Key] = () => chk.IsChecked == true ? onV : offV;
-                editor = chk;
-            }
-            else if (field.Kind == XfaFieldKind.ChoiceList && field.Options.Count > 0)
-            {
-                var cb = new ComboBox { IsEditable = true, IsEnabled = !field.IsReadOnly };
-                foreach (string o in field.Options) cb.Items.Add(o);
-                cb.Text = field.Value;
-                _valueGetters[field.Key] = () => cb.Text;
-                editor = cb;
-            }
-            else if (field.Kind == XfaFieldKind.RadioGroup && field.Options.Count > 0)
-            {
-                var wp = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-                string groupId = "xfa_" + field.Key;
-                var radios = new List<(RadioButton Rb, string Val)>();
-                foreach (string opt in field.Options)
-                {
-                    var rb = new RadioButton
-                    {
-                        Content = opt,
-                        GroupName = groupId,
-                        IsChecked = string.Equals(opt, field.Value, StringComparison.OrdinalIgnoreCase),
-                        IsEnabled = !field.IsReadOnly,
-                        Margin = new Thickness(0, 0, 14, 2)
-                    };
-                    wp.Children.Add(rb);
-                    radios.Add((rb, opt));
-                }
-                _valueGetters[field.Key] = () => radios.FirstOrDefault(x => x.Rb.IsChecked == true).Val ?? field.Value;
-                editor = wp;
-            }
-            else
-            {
-                var tb = new TextBox
-                {
-                    Text = field.Value,
-                    IsReadOnly = field.IsReadOnly,
-                    AcceptsReturn = field.Kind == XfaFieldKind.MultilineText,
-                    TextWrapping = field.Kind == XfaFieldKind.MultilineText ? TextWrapping.Wrap : TextWrapping.NoWrap,
-                    MinHeight = field.Kind == XfaFieldKind.MultilineText ? 54 : 30
-                };
-                _valueGetters[field.Key] = () => tb.Text;
-                editor = tb;
-            }
-
-            Grid.SetColumn(editor, 2);
-            rowGrid.Children.Add(editor);
-            rowCard.Child = rowGrid;
-            stack.Children.Add(rowCard);
-            _fieldRows.Add(($"{field.Section} {field.Caption} {field.Name}", rowCard, currentSecHdr));
-        }
-
-        scroll.Content = stack;
-        Grid.SetRow(scroll, 1);
-        body.Children.Add(scroll);
-
-        var footer = new DockPanel { LastChildFill = false };
-        var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        var flatBtn = new Button { Content = "Convert & Flatten PDF", Padding = new Thickness(11, 6, 11, 6), Margin = new Thickness(0, 0, 6, 0), ToolTip = "Bake filled XFA form into a clean static vector PDF for portals & printing" };
-        var stdBtn = new Button { Content = "Convert to Standard PDF", Padding = new Thickness(11, 6, 11, 6), ToolTip = "Convert to a standard editable AcroForm PDF (replaces 'Please wait...' fallback)" };
-        leftBtns.Children.Add(stdBtn);
-        leftBtns.Children.Add(flatBtn);
-        DockPanel.SetDock(leftBtns, Dock.Left);
-
-        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) };
-        var saveXfaBtn = new Button { Content = "Save into XFA PDF", IsDefault = true, Padding = new Thickness(16, 6, 16, 6), FontWeight = FontWeights.SemiBold };
-        rightBtns.Children.Add(cancelBtn);
-        rightBtns.Children.Add(saveXfaBtn);
-        DockPanel.SetDock(rightBtns, Dock.Right);
-
-        footer.Children.Add(leftBtns);
-        footer.Children.Add(rightBtns);
-        Grid.SetRow(footer, 2);
-        body.Children.Add(footer);
-
-        _filterBox.TextChanged += (_, _) =>
-        {
-            string q = _filterBox.Text.Trim();
-            var visibleSecs = new HashSet<TextBlock>();
-            foreach (var (sKey, row, secHdr) in _fieldRows)
-            {
-                bool show = string.IsNullOrEmpty(q) || sKey.Contains(q, StringComparison.OrdinalIgnoreCase);
-                row.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-                if (show && secHdr is not null) visibleSecs.Add(secHdr);
-            }
-            foreach (TextBlock sh in _sectionHeaders)
-                sh.Visibility = string.IsNullOrEmpty(q) || visibleSecs.Contains(sh) ? Visibility.Visible : Visibility.Collapsed;
-        };
-
-        void Finish(XfaSaveAction action)
-        {
-            UpdatedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (k, getter) in _valueGetters)
-                UpdatedValues[k] = getter();
-            SelectedAction = action;
-            DialogResult = true;
-        }
-
-        saveXfaBtn.Click += (_, _) => Finish(XfaSaveAction.SaveXfaXml);
-        stdBtn.Click += (_, _) => Finish(XfaSaveAction.ConvertEditablePdf);
-        flatBtn.Click += (_, _) => Finish(XfaSaveAction.ConvertFlattenedPdf);
-    }
-}

@@ -110,8 +110,7 @@ public static class ToolUsageStore
         {
             string? dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, JsonSerializer.Serialize(counts, JsonOpts));
-            File.Move(tmp, path, overwrite: true);
+            SafeFile.WriteText(path, JsonSerializer.Serialize(counts, JsonOpts));
             if (customPath is null)
                 _cache = new Dictionary<string, int>(counts, StringComparer.OrdinalIgnoreCase);
         }
@@ -121,7 +120,7 @@ public static class ToolUsageStore
         }
         finally
         {
-            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ } }
+            SafeFile.TryDelete(tmp, "ToolUsage");
         }
     }
 
@@ -203,9 +202,7 @@ public static class ToolUsageStore
         {
             string? dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(list, JsonOpts));
-            File.Move(tmp, path, overwrite: true);
+            SafeFile.WriteText(path, JsonSerializer.Serialize(list, JsonOpts));
             if (customPath is null) _pinnedCache = [.. list];
         }
         catch (Exception ex)

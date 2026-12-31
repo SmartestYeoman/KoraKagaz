@@ -15,7 +15,9 @@ public enum ReconcileMatchStatus
     ToleranceMatch,
     ValueMismatch,
     OnlyInA,
-    OnlyInB
+    OnlyInB,
+    /// <summary>Two equally good partners, or everything agrees except the document number. A person must look.</summary>
+    NeedsReview
 }
 
 public sealed record ReconcileRecord(
@@ -26,7 +28,18 @@ public sealed record ReconcileRecord(
     decimal? Amount,
     string SourceLocator,
     int? PdfPageIndex = null,
-    PdfRect? PdfBounds = null);
+    PdfRect? PdfBounds = null)
+{
+    /// <summary>Every further amount column of the row (IGST, TDS, invoice value...), by normalised heading.</summary>
+    public IReadOnlyDictionary<string, decimal>? OtherAmounts { get; init; }
+    /// <summary>What <see cref="Amount"/> is, by normalised heading ("Total", "Taxable value"); empty when unknown.</summary>
+    public string AmountLabel { get; init; } = "";
+    /// <summary>GSTIN, PAN or TAN of the other party. It says who, never which document.</summary>
+    public string PartyId { get; init; } = "";
+}
+
+/// <summary>A source row that was not compared, with the reason. Nothing is left out silently.</summary>
+public sealed record ReconcileExcludedRow(string Locator, string Text, string Reason);
 
 public sealed record ReconcileOptions(
     decimal AmountTolerance = 1.00m,
@@ -50,11 +63,12 @@ public sealed record ReconcileMatchRow(
 {
     public string StatusLabel => Status switch
     {
-        ReconcileMatchStatus.ExactMatch => "Exact Match",
-        ReconcileMatchStatus.ToleranceMatch => "Tolerance Match",
-        ReconcileMatchStatus.ValueMismatch => "Value Mismatch",
-        ReconcileMatchStatus.OnlyInA => "Only in Source A",
-        _ => "Only in Source B"
+        ReconcileMatchStatus.ExactMatch => "Matched",
+        ReconcileMatchStatus.ToleranceMatch => "Small difference",
+        ReconcileMatchStatus.ValueMismatch => "Different amount",
+        ReconcileMatchStatus.OnlyInA => "Only in A",
+        ReconcileMatchStatus.NeedsReview => "To review",
+        _ => "Only in B"
     };
 
     public string ConfidenceText => Confidence > 0 ? $"{Math.Round(Confidence * 100):0}%" : "-";
@@ -67,7 +81,7 @@ public sealed record ReconcileMatchRow(
     public string AmountBText => ItemB?.Amount is decimal b ? b.ToString("#,##0.00", CultureInfo.InvariantCulture) : "";
     public string LocB => ItemB?.SourceLocator ?? "";
     public string VarianceText => Variance == 0m ? "0.00" : Variance.ToString("+#,##0.00;-#,##0.00;0.00", CultureInfo.InvariantCulture);
-    public bool IsException => Status is ReconcileMatchStatus.ValueMismatch or ReconcileMatchStatus.OnlyInA or ReconcileMatchStatus.OnlyInB;
+    public bool IsException => Status is ReconcileMatchStatus.ValueMismatch or ReconcileMatchStatus.NeedsReview or ReconcileMatchStatus.OnlyInA or ReconcileMatchStatus.OnlyInB;
 }
 
 public sealed record ReconciliationResult(
@@ -86,10 +100,13 @@ public sealed record ReconciliationResult(
     decimal NetVariance,
     long ElapsedMs)
 {
-    public int ExceptionCount => MismatchCount + OnlyInACount + OnlyInBCount;
+    public IReadOnlyList<ReconcileExcludedRow> ExcludedA { get; init; } = [];
+    public IReadOnlyList<ReconcileExcludedRow> ExcludedB { get; init; } = [];
+    public int NeedsReviewCount { get; init; }
+    public int ExceptionCount => MismatchCount + NeedsReviewCount + OnlyInACount + OnlyInBCount;
     public int MatchedCount => ExactCount + ToleranceCount;
     public string Summary =>
-        $"{MatchedCount} matched ({ExactCount} exact, {ToleranceCount} tolerance) • {MismatchCount} mismatch • {OnlyInACount} only in A • {OnlyInBCount} only in B • Net Diff: {NetVariance:+#,##0.00;-#,##0.00;0.00}";
+        $"{MatchedCount} matched ({ExactCount} exact, {ToleranceCount} tolerance) • {MismatchCount} mismatch • {NeedsReviewCount} to review • {OnlyInACount} only in A • {OnlyInBCount} only in B • Net Diff: {NetVariance:+#,##0.00;-#,##0.00;0.00}";
 }
 
 /// <summary>
@@ -104,9 +121,10 @@ public static partial class ReconciliationService
         "dd-MMM-yyyy", "d-MMM-yyyy", "dd MMM yyyy", "d MMM yyyy",
         "dd/MM/yyyy", "d/M/yyyy", "dd-MM-yyyy", "d-M-yyyy",
         "yyyy-MM-dd", "yyyy/MM/dd", "dd.MM.yyyy", "d.M.yyyy",
-        "MMM dd, yyyy", "dd-MMM-yy", "dd/MM/yy", "dd-MM-yy",
-        "MM/dd/yyyy", "M/d/yyyy"
+        "MMM dd, yyyy", "dd-MMM-yy", "dd/MM/yy", "dd-MM-yy"
     ];
+
+    private static readonly string[] MonthFirstDateFormats = ["MM/dd/yyyy", "M/d/yyyy", "MM-dd-yyyy", "M-d-yyyy", "MM/dd/yy", "MM-dd-yy"];
 
     private static readonly HashSet<string> NoiseTokens = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -116,6 +134,20 @@ public static partial class ReconciliationService
 
     [GeneratedRegex(@"(?i)\b(?:grand\s+total|sub[\s\-]?total|total\b|closing\s+balance|opening\s+balance|balance\s+c/?f|balance\s+b/?f|carried\s+forward|brought\s+forward|page\s+\d+\s+of\s+\d+)\b")]
     private static partial Regex SummaryRowRegex();
+
+    [GeneratedRegex(@"(?i)\b(?:grand\s+total|sub[\s\-]?total|closing\s+balance|opening\s+balance|balance\s+c/?f|balance\s+b/?f|carried\s+forward|brought\s+forward|page\s+\d+\s+of\s+\d+)\b")]
+    private static partial Regex CertainSummaryRegex();
+
+    /// <summary>
+    /// A total or balance line, as opposed to an entry whose party is called "Total Lubricants". An entry has its own
+    /// document number, or at least a date.
+    /// </summary>
+    private static bool IsSummaryRow(string rowText, string refKey, bool hasDate)
+    {
+        if (!SummaryRowRegex().IsMatch(rowText)) return false;
+        if (refKey.Any(char.IsDigit) && !SummaryRowRegex().IsMatch(refKey)) return false;
+        return CertainSummaryRegex().IsMatch(rowText) || !hasDate;
+    }
 
     [GeneratedRegex(@"\b(?:\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}|\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}|\d{1,2}[-\s](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-\s]\d{2,4})\b", RegexOptions.IgnoreCase)]
     private static partial Regex InlineDateRegex();
@@ -135,7 +167,8 @@ public static partial class ReconciliationService
         string? password = null,
         bool useOcrForScanned = true,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ICollection<ReconcileExcludedRow>? excluded = null)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
             throw new FileNotFoundException("Reconciliation source file not found.", filePath);
@@ -143,9 +176,9 @@ public static partial class ReconciliationService
         string ext = Path.GetExtension(filePath).ToLowerInvariant();
         return ext switch
         {
-            ".pdf" => await ExtractRecordsFromPdfBytesAsync(await File.ReadAllBytesAsync(filePath, ct).ConfigureAwait(false), password, useOcrForScanned, progress, ct).ConfigureAwait(false),
-            ".xlsx" => await Task.Run(() => ExtractRecordsFromExcelBytes(File.ReadAllBytes(filePath)), ct).ConfigureAwait(false),
-            ".csv" or ".tsv" or ".txt" => await Task.Run(() => ExtractRecordsFromCsvText(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(filePath), out _)), ct).ConfigureAwait(false),
+            ".pdf" => await ExtractRecordsFromPdfBytesAsync(await File.ReadAllBytesAsync(filePath, ct).ConfigureAwait(false), password, useOcrForScanned, progress, ct, excluded).ConfigureAwait(false),
+            ".xlsx" => await Task.Run(() => ExtractRecordsFromExcelBytes(File.ReadAllBytes(filePath), excluded), ct).ConfigureAwait(false),
+            ".csv" or ".tsv" or ".txt" => await Task.Run(() => ExtractRecordsFromCsvText(MultiFormatRedactor.DecodeTextDetectEncoding(File.ReadAllBytes(filePath), out _), excluded), ct).ConfigureAwait(false),
             _ => throw new NotSupportedException($"Unsupported reconciliation format '{ext}'. Supported: .pdf, .xlsx, .csv, .tsv, .txt")
         };
     }
@@ -155,17 +188,19 @@ public static partial class ReconciliationService
         string? password = null,
         bool useOcrForScanned = true,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ICollection<ReconcileExcludedRow>? excluded = null)
     {
         using var engine = PdfEngine.OpenBytes(pdfBytes, "reconcile_src.pdf", "reconcile_src.pdf", password);
-        return await ExtractRecordsFromPdfEngineAsync(engine, useOcrForScanned, progress, ct).ConfigureAwait(false);
+        return await ExtractRecordsFromPdfEngineAsync(engine, useOcrForScanned, progress, ct, excluded).ConfigureAwait(false);
     }
 
     public static async Task<List<ReconcileRecord>> ExtractRecordsFromPdfEngineAsync(
         PdfEngine engine,
         bool useOcrForScanned = true,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ICollection<ReconcileExcludedRow>? excluded = null)
     {
         var records = new List<ReconcileRecord>();
         int nextIdx = 1;
@@ -194,7 +229,7 @@ public static partial class ReconciliationService
                     double botY = r + 1 < tbl.RowYs.Length ? tbl.RowYs[r + 1] : tbl.BottomY;
                     rowRects.Add(new PdfRect(tbl.LeftX, topY, tbl.RightX, botY));
                 }
-                ExtractRecordsFromTableMatrix(matrix, $"p.{p + 1}", p, rowRects, records, ref nextIdx);
+                ExtractRecordsFromTableMatrix(matrix, $"p.{p + 1}", p, rowRects, records, ref nextIdx, excluded: excluded);
             }
 
             // If a page had no structured table records, parse freeform lines (statements, vouchers, clauses, schedules)
@@ -203,8 +238,13 @@ public static partial class ReconciliationService
                 foreach (LinePageBlock lb in blocks.OfType<LinePageBlock>())
                 {
                     string line = lb.Line.PlainText.Trim();
-                    if (line.Length < 4 || SummaryRowRegex().IsMatch(line)) continue;
+                    if (line.Length < 4) continue;
                     ReconcileRecord? parsed = TryParseFreeformLine(line, $"p.{p + 1}", p, new PdfRect(lb.Line.Left, lb.Line.Top, lb.Line.Right, lb.Line.Bottom), nextIdx);
+                    if (IsSummaryRow(line, parsed?.ReferenceKey ?? string.Empty, parsed?.Date is not null))
+                    {
+                        excluded?.Add(new ReconcileExcludedRow($"p.{p + 1}", line, "Total or balance line"));
+                        continue;
+                    }
                     if (parsed is not null)
                     {
                         records.Add(parsed);
@@ -217,7 +257,7 @@ public static partial class ReconciliationService
         return records;
     }
 
-    public static List<ReconcileRecord> ExtractRecordsFromExcelBytes(byte[] xlsxBytes)
+    public static List<ReconcileRecord> ExtractRecordsFromExcelBytes(byte[] xlsxBytes, ICollection<ReconcileExcludedRow>? excluded = null)
     {
         var records = new List<ReconcileRecord>();
         int nextIdx = 1;
@@ -265,13 +305,13 @@ public static partial class ReconciliationService
             foreach (var r in matrix)
                 while (r.Count < maxCol) r.Add(string.Empty);
 
-            ExtractRecordsFromTableMatrix(matrix, sheetName, pdfPageIndex: null, rowRects: null, records, ref nextIdx, excelRowNumbers: rowNumbers);
+            ExtractRecordsFromTableMatrix(matrix, sheetName, pdfPageIndex: null, rowRects: null, records, ref nextIdx, excelRowNumbers: rowNumbers, excluded: excluded);
         }
 
         return records;
     }
 
-    public static List<ReconcileRecord> ExtractRecordsFromCsvText(string csvText)
+    public static List<ReconcileRecord> ExtractRecordsFromCsvText(string csvText, ICollection<ReconcileExcludedRow>? excluded = null)
     {
         var records = new List<ReconcileRecord>();
         int nextIdx = 1;
@@ -295,7 +335,7 @@ public static partial class ReconciliationService
         foreach (var r in matrix)
             while (r.Count < maxCol) r.Add(string.Empty);
 
-        ExtractRecordsFromTableMatrix(matrix, "Row", pdfPageIndex: null, rowRects: null, records, ref nextIdx);
+        ExtractRecordsFromTableMatrix(matrix, "Row", pdfPageIndex: null, rowRects: null, records, ref nextIdx, excluded: excluded);
         return records;
     }
 
@@ -310,7 +350,8 @@ public static partial class ReconciliationService
         List<PdfRect>? rowRects,
         List<ReconcileRecord> output,
         ref int nextIdx,
-        List<uint>? excelRowNumbers = null)
+        List<uint>? excelRowNumbers = null,
+        ICollection<ReconcileExcludedRow>? excluded = null)
     {
         if (matrix.Count == 0) return;
         int colCount = matrix[0].Count;
@@ -328,7 +369,7 @@ public static partial class ReconciliationService
             {
                 if (IsRefHeader(cell) || IsDateHeader(cell) || IsDescHeader(cell) || IsAmountHeader(cell) || IsDebitHeader(cell) || IsCreditHeader(cell))
                     score += 3;
-                else if (!string.IsNullOrWhiteSpace(cell) && !TryParseAmount(cell, out _) && !TryParseDate(cell, out _))
+                else if (!string.IsNullOrWhiteSpace(cell) && !TryParseAmount(cell, out _) && !IsDateInAnyOrder(cell))
                     score += 1;
             }
             if (score > bestHeaderScore)
@@ -342,19 +383,32 @@ public static partial class ReconciliationService
         bool hasHeader = headerRow >= 0 && bestHeaderScore >= 3;
         int startRow = hasHeader ? headerRow + 1 : 0;
 
-        int refCol = -1, dateCol = -1, descCol = -1, amtCol = -1, debitCol = -1, creditCol = -1;
+        int refCol = -1, dateCol = -1, descCol = -1, amtCol = -1, debitCol = -1, creditCol = -1, partyCol = -1;
         if (hasHeader)
         {
+            string[] heads = [.. matrix[headerRow].Select(h => h.Trim())];
+            int Best(Func<string, int> rank)
+            {
+                int best = Enumerable.Range(0, colCount).Where(c => c != refCol && c != partyCol).OrderByDescending(c => rank(heads[c])).FirstOrDefault(-1);
+                return best >= 0 && rank(heads[best]) > 0 ? best : -1;
+            }
+            partyCol = Array.FindIndex(heads, h => PartyIdHeaderRegex().IsMatch(h));
+            refCol = Best(ReferenceHeaderRank);
+            dateCol = Best(h => !IsDateHeader(h) ? 0 : DocumentWordRegex().IsMatch(h) ? 2 : 1);
             for (int c = 0; c < colCount; c++)
             {
-                string h = matrix[headerRow][c].Trim();
-                if (string.IsNullOrEmpty(h)) continue;
-                if (refCol < 0 && IsRefHeader(h)) refCol = c;
-                else if (dateCol < 0 && IsDateHeader(h)) dateCol = c;
-                else if (debitCol < 0 && IsDebitHeader(h)) debitCol = c;
+                string h = heads[c];
+                if (h.Length == 0 || c == refCol || c == dateCol || c == partyCol || IsDateHeader(h) || ReferenceHeaderRank(h) > 2) continue;
+                if (debitCol < 0 && IsDebitHeader(h)) debitCol = c;
                 else if (creditCol < 0 && IsCreditHeader(h)) creditCol = c;
-                else if (amtCol < 0 && IsAmountHeader(h)) amtCol = c;
+                else if (amtCol < 0 && IsAmountHeader(h) && !NotAnAmountRegex().IsMatch(h)) amtCol = c;
                 else if (descCol < 0 && IsDescHeader(h)) descCol = c;
+            }
+            // A list with one line for each GSTIN or PAN and no document numbers: there the ID is the number.
+            if (refCol < 0 && partyCol >= 0)
+            {
+                List<string> ids = [.. matrix.Skip(startRow).Select(x => x[partyCol].Trim()).Where(x => x.Length > 0)];
+                if (ids.Count > 0 && ids.Distinct(StringComparer.OrdinalIgnoreCase).Count() >= ids.Count * 0.95) (refCol, partyCol) = (partyCol, -1);
             }
         }
 
@@ -374,7 +428,7 @@ public static partial class ReconciliationService
                 {
                     string v = matrix[r][c].Trim();
                     if (v.Length == 0) continue;
-                    if (TryParseDate(v, out _)) colDateHits[c]++;
+                    if (IsDateInAnyOrder(v)) colDateHits[c]++;
                     else if (TryParseAmount(v, out _)) colAmtHits[c]++;
                     else
                     {
@@ -388,8 +442,9 @@ public static partial class ReconciliationService
 
             if (dateCol < 0)
             {
-                int best = Enumerable.Range(0, colCount).OrderByDescending(c => colDateHits[c]).First();
-                if (colDateHits[best] >= Math.Max(1, sampleRows / 3)) dateCol = best;
+                // Of two columns full of dates the first one counts, also when a scan spoiled one of its dates.
+                int most = colDateHits.Max(), best = Array.FindIndex(colDateHits, n => n >= most * 0.75);
+                if (most >= Math.Max(1, sampleRows / 3)) dateCol = best;
             }
             if (amtCol < 0 && debitCol < 0 && creditCol < 0)
             {
@@ -397,7 +452,7 @@ public static partial class ReconciliationService
                 int best = -1;
                 for (int c = colCount - 1; c >= 0; c--)
                 {
-                    if (c == dateCol || c == refCol) continue;
+                    if (c == dateCol || c == refCol || c == partyCol) continue;
                     if (colAmtHits[c] >= Math.Max(1, sampleRows / 3))
                     {
                         if (best < 0 || colAmtHits[c] > colAmtHits[best]) best = c;
@@ -408,7 +463,7 @@ public static partial class ReconciliationService
             if (refCol < 0)
             {
                 int best = Enumerable.Range(0, colCount)
-                    .Where(c => c != dateCol && c != amtCol && c != debitCol && c != creditCol)
+                    .Where(c => c != dateCol && c != partyCol && c != amtCol && c != debitCol && c != creditCol)
                     .OrderByDescending(c => colCodeHits[c])
                     .FirstOrDefault(-1);
                 if (best >= 0 && colCodeHits[best] >= Math.Max(1, sampleRows / 2)) refCol = best;
@@ -416,24 +471,55 @@ public static partial class ReconciliationService
             if (descCol < 0)
             {
                 int best = Enumerable.Range(0, colCount)
-                    .Where(c => c != dateCol && c != amtCol && c != debitCol && c != creditCol && c != refCol)
+                    .Where(c => c != dateCol && c != partyCol && c != amtCol && c != debitCol && c != creditCol && c != refCol)
                     .OrderByDescending(c => colTextScore[c])
                     .FirstOrDefault(-1);
                 if (best >= 0 && colTextScore[best] > 0) descCol = best;
             }
         }
 
+        // Day-first unless the column itself proves otherwise: some value only works month-first and none only day-first.
+        bool monthFirst = false;
+        if (dateCol >= 0)
+        {
+            var dateTexts = matrix.Skip(startRow).Where(x => dateCol < x.Count).Select(x => x[dateCol].Trim()).ToList();
+            monthFirst = dateTexts.Any(d => !TryParseDate(d, out _) && TryParseDate(d, out _, monthFirst: true))
+                      && !dateTexts.Any(d => TryParseDate(d, out _) && !TryParseDate(d, out _, monthFirst: true));
+        }
+
+        // Further amount columns, so that a wrong tax figure beside a correct taxable value is seen.
+        var otherAmountCols = new List<(int Col, string Label)>();
+        if (hasHeader)
+        {
+            for (int c = 0; c < colCount; c++)
+            {
+                if (c == partyCol || c == refCol || c == dateCol || c == descCol || c == amtCol || c == debitCol || c == creditCol) continue;
+                string label = NormalizeAmountHeading(matrix[headerRow][c]);
+                if (label.Length > 0 && otherAmountCols.All(o => o.Label != label)) otherAmountCols.Add((c, label));
+            }
+        }
+
+        string amountLabel = hasHeader && amtCol >= 0 && debitCol < 0 && creditCol < 0 ? NormalizeAmountHeading(matrix[headerRow][amtCol]) : "";
+
         for (int r = startRow; r < matrix.Count; r++)
         {
             List<string> row = matrix[r];
             string joined = string.Join(" ", row.Where(s => !string.IsNullOrWhiteSpace(s))).Trim();
-            if (joined.Length < 2 || SummaryRowRegex().IsMatch(joined)) continue;
+            if (joined.Length < 2) continue;
+            string loc = pdfPageIndex.HasValue
+                ? $"{sourcePrefix} R{r + 1}"
+                : (excelRowNumbers is not null && r < excelRowNumbers.Count ? $"{sourcePrefix}!R{excelRowNumbers[r]}" : $"{sourcePrefix} {r + 1}");
 
             // Skip repeated table headers on multi-page PDFs
             if (hasHeader && r > headerRow && row.SequenceEqual(matrix[headerRow])) continue;
 
             string refKey = refCol >= 0 && refCol < row.Count ? row[refCol].Trim() : string.Empty;
-            DateTime? dt = (dateCol >= 0 && dateCol < row.Count && TryParseDate(row[dateCol], out DateTime parsedDt)) ? parsedDt : null;
+            DateTime? dt = (dateCol >= 0 && dateCol < row.Count && TryParseDate(row[dateCol], out DateTime parsedDt, monthFirst)) ? parsedDt : null;
+            if (IsSummaryRow(joined, refKey, dt is not null))
+            {
+                excluded?.Add(new ReconcileExcludedRow(loc, joined, "Total or balance line"));
+                continue;
+            }
 
             decimal? amt = null;
             if (debitCol >= 0 || creditCol >= 0)
@@ -453,8 +539,8 @@ public static partial class ReconciliationService
                 var otherParts = new List<string>();
                 for (int c = 0; c < row.Count; c++)
                 {
-                    if (c == dateCol || c == amtCol || c == debitCol || c == creditCol || c == refCol) continue;
-                    if (!string.IsNullOrWhiteSpace(row[c])) otherParts.Add(row[c].Trim());
+                    if (c == dateCol || c == amtCol || c == debitCol || c == creditCol || c == refCol || c == partyCol) continue;
+                    if (row[c].Any(char.IsLetterOrDigit)) otherParts.Add(row[c].Trim()); // "—" is an empty cell
                 }
                 desc = string.Join(" — ", otherParts);
             }
@@ -465,14 +551,18 @@ public static partial class ReconciliationService
             }
 
             if (string.IsNullOrWhiteSpace(refKey) && string.IsNullOrWhiteSpace(desc) && amt is null)
+            {
+                excluded?.Add(new ReconcileExcludedRow(loc, joined, "No reference, description or amount"));
                 continue;
+            }
 
-            string loc = pdfPageIndex.HasValue
-                ? $"{sourcePrefix} R{r + 1}"
-                : (excelRowNumbers is not null && r < excelRowNumbers.Count ? $"{sourcePrefix}!R{excelRowNumbers[r]}" : $"{sourcePrefix} {r + 1}");
             PdfRect? rect = rowRects is not null && r < rowRects.Count ? rowRects[r] : null;
 
-            output.Add(new ReconcileRecord(nextIdx++, refKey, dt, desc, amt, loc, pdfPageIndex, rect));
+            Dictionary<string, decimal>? others = null;
+            foreach (var (c, label) in otherAmountCols)
+                if (c < row.Count && TryParseAmount(row[c], out decimal ov)) (others ??= new(StringComparer.Ordinal))[label] = Math.Round(ov, 2);
+
+            output.Add(new ReconcileRecord(nextIdx++, refKey, dt, desc, amt, loc, pdfPageIndex, rect) { OtherAmounts = others, AmountLabel = amountLabel, PartyId = partyCol >= 0 && partyCol < row.Count ? Regex.Replace(row[partyCol], @"\s", "").ToUpperInvariant() : "" });
         }
     }
 
@@ -516,242 +606,6 @@ public static partial class ReconciliationService
     }
 
     // =======================================================================
-    // 3. Deterministic + Fuzzy Bipartite Reconciliation Engine
-    // =======================================================================
-
-    public static ReconciliationResult Reconcile(
-        string sourceALabel,
-        IReadOnlyList<ReconcileRecord> recordsA,
-        string sourceBLabel,
-        IReadOnlyList<ReconcileRecord> recordsB,
-        ReconcileOptions? options = null)
-    {
-        var sw = Stopwatch.StartNew();
-        ReconcileOptions opt = options ?? new ReconcileOptions();
-        var listA = recordsA.ToList();
-        var listB = recordsB.ToList();
-
-        string[] normRefA = listA.Select(r => NormalizeReferenceKey(r.ReferenceKey)).ToArray();
-        string[] normRefB = listB.Select(r => NormalizeReferenceKey(r.ReferenceKey)).ToArray();
-        HashSet<string>[] tokA = listA.Select(r => TokenizeForFuzzy(r.Description)).ToArray();
-        HashSet<string>[] tokB = listB.Select(r => TokenizeForFuzzy(r.Description)).ToArray();
-
-        // Build all plausible candidate pairs (aIdx, bIdx) with deterministic priority score
-        var candidates = new List<(int A, int B, double Score, ReconcileMatchStatus Status, string Key, decimal Variance, string Reason)>();
-
-        // Index B by normalized reference key for O(1) lookup on large ledgers
-        var refIndexB = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        for (int j = 0; j < listB.Count; j++)
-        {
-            if (normRefB[j].Length >= 2)
-            {
-                if (!refIndexB.TryGetValue(normRefB[j], out var bucket))
-                    refIndexB[normRefB[j]] = bucket = [];
-                bucket.Add(j);
-            }
-        }
-
-        var scoredPairs = new HashSet<long>();
-        void ConsiderPair(int i, int j)
-        {
-            long pairKey = ((long)i << 32) | (uint)j;
-            if (!scoredPairs.Add(pairKey)) return;
-
-            ReconcileRecord a = listA[i];
-            ReconcileRecord b = listB[j];
-
-            bool refMatch = opt.MatchByReference && normRefA[i].Length >= 2 && normRefA[i] == normRefB[j];
-
-            decimal amtA = a.Amount ?? 0m;
-            decimal amtB = b.Amount ?? 0m;
-            bool bothHaveAmt = a.Amount.HasValue && b.Amount.HasValue;
-            decimal effB = (opt.IgnoreSignOnMatch && bothHaveAmt && Math.Sign(amtA) != Math.Sign(amtB) && Math.Abs(Math.Abs(amtA) - Math.Abs(amtB)) <= opt.AmountTolerance)
-                ? -amtB : amtB;
-            decimal variance = bothHaveAmt ? Math.Round(amtA - effB, 2) : (a.Amount ?? 0m) - (b.Amount ?? 0m);
-            decimal absDiff = Math.Abs(variance);
-            bool amtExact = bothHaveAmt && absDiff <= 0.005m;
-            bool amtWithinTol = bothHaveAmt && absDiff <= opt.AmountTolerance;
-
-            int? dateDiffDays = (a.Date.HasValue && b.Date.HasValue)
-                ? Math.Abs((a.Date.Value.Date - b.Date.Value.Date).Days)
-                : null;
-            bool dateExact = !dateDiffDays.HasValue || dateDiffDays.Value == 0;
-            bool dateWithinTol = !dateDiffDays.HasValue || dateDiffDays.Value <= opt.DateToleranceDays;
-
-            double textSim = ComputeTextSimilarity(a.Description, b.Description, tokA[i], tokB[j]);
-
-            // 1. Exact Reference Key Match (highest priority)
-            if (refMatch)
-            {
-                string keyLabel = !string.IsNullOrWhiteSpace(a.ReferenceKey) ? a.ReferenceKey : b.ReferenceKey;
-                if (bothHaveAmt)
-                {
-                    if (amtExact && (!opt.MatchByDate || dateExact))
-                        candidates.Add((i, j, 1.00, ReconcileMatchStatus.ExactMatch, keyLabel, 0m, "Exact reference, amount & date match"));
-                    else if (amtWithinTol && (!opt.MatchByDate || dateWithinTol))
-                    {
-                        var reasons = new List<string>();
-                        if (!amtExact) reasons.Add($"amount diff {variance:+#,##0.00;-#,##0.00}");
-                        if (dateDiffDays is > 0) reasons.Add($"date drift {dateDiffDays}d");
-                        if (reasons.Count == 0) reasons.Add("matched within tolerance");
-                        candidates.Add((i, j, 0.94 - Math.Min(0.06, (double)absDiff * 0.005), ReconcileMatchStatus.ToleranceMatch, keyLabel, variance, $"Ref match ({string.Join(", ", reasons)})"));
-                    }
-                    else
-                    {
-                        var reasons = new List<string>();
-                        if (!amtWithinTol) reasons.Add($"amount variance {variance:+#,##0.00;-#,##0.00}");
-                        if (opt.MatchByDate && !dateWithinTol) reasons.Add($"date drift {dateDiffDays}d");
-                        candidates.Add((i, j, 0.85, ReconcileMatchStatus.ValueMismatch, keyLabel, variance, $"Same ref, {string.Join(" & ", reasons)}"));
-                    }
-                }
-                else
-                {
-                    ReconcileMatchStatus st = textSim >= 0.92 && dateExact ? ReconcileMatchStatus.ExactMatch : ReconcileMatchStatus.ToleranceMatch;
-                    candidates.Add((i, j, st == ReconcileMatchStatus.ExactMatch ? 0.98 : 0.90, st, keyLabel, variance, st == ReconcileMatchStatus.ExactMatch ? "Exact reference & text match" : $"Ref match ({Math.Round(textSim * 100)}% text sim)"));
-                }
-                return;
-            }
-
-            // 2. Non-Ref Matching (Amount + Date + Fuzzy Description)
-            if (bothHaveAmt && opt.MatchByAmount && amtWithinTol)
-            {
-                if (opt.MatchByDate && dateDiffDays.HasValue && dateDiffDays.Value > opt.DateToleranceDays * 2 + 7)
-                    return;
-
-                bool descPass = !opt.MatchByDescription || textSim >= opt.MinTextSimilarity || (string.IsNullOrWhiteSpace(a.Description) && string.IsNullOrWhiteSpace(b.Description));
-                if (descPass && (!opt.MatchByDate || dateWithinTol))
-                {
-                    string keyLabel = FirstNonEmpty(a.ReferenceKey, b.ReferenceKey, ShortDescKey(a.Description));
-                    if (amtExact && dateExact && textSim >= 0.92)
-                    {
-                        candidates.Add((i, j, 0.96, ReconcileMatchStatus.ExactMatch, keyLabel, 0m, "Exact amount, date & description match"));
-                    }
-                    else
-                    {
-                        double score = 0.72 + (amtExact ? 0.10 : 0.04) + (dateExact ? 0.06 : 0.02) + textSim * 0.08;
-                        var reasons = new List<string>();
-                        if (!amtExact) reasons.Add($"amt diff {variance:+#,##0.00;-#,##0.00}");
-                        if (dateDiffDays is > 0) reasons.Add($"date drift {dateDiffDays}d");
-                        if (textSim < 0.95) reasons.Add($"text {Math.Round(textSim * 100)}%");
-                        candidates.Add((i, j, Math.Min(0.93, score), ReconcileMatchStatus.ToleranceMatch, keyLabel, variance, $"Fuzzy match ({string.Join(", ", reasons)})"));
-                    }
-                    return;
-                }
-            }
-
-            // 3. Strong Description Match with Amount Mismatch (catches changed figures on named line items!)
-            if (opt.MatchByDescription && textSim >= Math.Max(0.76, opt.MinTextSimilarity) && (!opt.MatchByDate || dateWithinTol))
-            {
-                string keyLabel = FirstNonEmpty(a.ReferenceKey, b.ReferenceKey, ShortDescKey(a.Description));
-                if (!bothHaveAmt)
-                {
-                    ReconcileMatchStatus st = textSim >= 0.96 && dateExact ? ReconcileMatchStatus.ExactMatch : ReconcileMatchStatus.ToleranceMatch;
-                    candidates.Add((i, j, 0.70 + textSim * 0.22, st, keyLabel, variance, st == ReconcileMatchStatus.ExactMatch ? "Exact text match" : $"Fuzzy text match ({Math.Round(textSim * 100)}%)"));
-                }
-                else if (!amtWithinTol)
-                {
-                    candidates.Add((i, j, 0.62 + textSim * 0.18, ReconcileMatchStatus.ValueMismatch, keyLabel, variance, $"Description matched ({Math.Round(textSim * 100)}%), amount variance {variance:+#,##0.00;-#,##0.00}"));
-                }
-            }
-        }
-
-        // First score all exact-reference pairs cleanly
-        for (int i = 0; i < listA.Count; i++)
-        {
-            if (normRefA[i].Length >= 2 && refIndexB.TryGetValue(normRefA[i], out var hits))
-                foreach (int j in hits) ConsiderPair(i, j);
-        }
-
-        // Guard O(N*M) scan for very large ledgers (>2500 rows): bucket by rounded amount + ref when large
-        if ((long)listA.Count * listB.Count <= 400_000)
-        {
-            for (int i = 0; i < listA.Count; i++)
-                for (int j = 0; j < listB.Count; j++)
-                    ConsiderPair(i, j);
-        }
-        else
-        {
-            decimal bucketStep = Math.Max(1m, opt.AmountTolerance);
-            var amtBucketsB = new Dictionary<long, List<int>>();
-            for (int j = 0; j < listB.Count; j++)
-            {
-                if (!listB[j].Amount.HasValue) continue;
-                long bk = (long)Math.Round(Math.Abs(listB[j].Amount!.Value) / bucketStep);
-                if (!amtBucketsB.TryGetValue(bk, out var bl)) amtBucketsB[bk] = bl = [];
-                bl.Add(j);
-            }
-            for (int i = 0; i < listA.Count; i++)
-            {
-                if (!listA[i].Amount.HasValue) continue;
-                long bk = (long)Math.Round(Math.Abs(listA[i].Amount!.Value) / bucketStep);
-                for (long d = -1; d <= 1; d++)
-                    if (amtBucketsB.TryGetValue(bk + d, out var bl))
-                        foreach (int j in bl) ConsiderPair(i, j);
-            }
-        }
-
-        // Greedy 1-to-1 assignment by descending score
-        candidates.Sort((x, y) => y.Score.CompareTo(x.Score));
-        var usedA = new bool[listA.Count];
-        var usedB = new bool[listB.Count];
-        var rows = new List<ReconcileMatchRow>(Math.Max(listA.Count, listB.Count));
-
-        foreach (var c in candidates)
-        {
-            if (usedA[c.A] || usedB[c.B]) continue;
-            usedA[c.A] = true;
-            usedB[c.B] = true;
-            rows.Add(new ReconcileMatchRow(c.Status, c.Score, c.Key, listA[c.A], listB[c.B], c.Variance, c.Reason));
-        }
-
-        for (int i = 0; i < listA.Count; i++)
-        {
-            if (usedA[i]) continue;
-            ReconcileRecord a = listA[i];
-            decimal v = a.Amount ?? 0m;
-            rows.Add(new ReconcileMatchRow(ReconcileMatchStatus.OnlyInA, 0.0, FirstNonEmpty(a.ReferenceKey, ShortDescKey(a.Description)), a, null, v, $"Present in {sourceALabel}, missing in {sourceBLabel}"));
-        }
-        for (int j = 0; j < listB.Count; j++)
-        {
-            if (usedB[j]) continue;
-            ReconcileRecord b = listB[j];
-            decimal v = -(b.Amount ?? 0m);
-            rows.Add(new ReconcileMatchRow(ReconcileMatchStatus.OnlyInB, 0.0, FirstNonEmpty(b.ReferenceKey, ShortDescKey(b.Description)), null, b, v, $"Present in {sourceBLabel}, missing in {sourceALabel}"));
-        }
-
-        // Sort exceptions first (ValueMismatch -> OnlyInA -> OnlyInB -> ToleranceMatch -> ExactMatch)
-        static int StatusOrder(ReconcileMatchStatus s) => s switch
-        {
-            ReconcileMatchStatus.ValueMismatch => 0,
-            ReconcileMatchStatus.OnlyInA => 1,
-            ReconcileMatchStatus.OnlyInB => 2,
-            ReconcileMatchStatus.ToleranceMatch => 3,
-            _ => 4
-        };
-        rows.Sort((x, y) =>
-        {
-            int cmp = StatusOrder(x.Status).CompareTo(StatusOrder(y.Status));
-            if (cmp != 0) return cmp;
-            int varCmp = Math.Abs(y.Variance).CompareTo(Math.Abs(x.Variance));
-            if (varCmp != 0) return varCmp;
-            return (x.ItemA?.RecordIndex ?? int.MaxValue).CompareTo(y.ItemA?.RecordIndex ?? int.MaxValue);
-        });
-
-        int exact = rows.Count(r => r.Status == ReconcileMatchStatus.ExactMatch);
-        int tol = rows.Count(r => r.Status == ReconcileMatchStatus.ToleranceMatch);
-        int mis = rows.Count(r => r.Status == ReconcileMatchStatus.ValueMismatch);
-        int onlyA = rows.Count(r => r.Status == ReconcileMatchStatus.OnlyInA);
-        int onlyB = rows.Count(r => r.Status == ReconcileMatchStatus.OnlyInB);
-        decimal totA = listA.Sum(r => r.Amount ?? 0m);
-        decimal totB = listB.Sum(r => r.Amount ?? 0m);
-        decimal netVar = Math.Round(totA - totB, 2);
-
-        sw.Stop();
-        AppLogger.Action("Reconcile", $"Reconciled '{sourceALabel}' ({listA.Count}) vs '{sourceBLabel}' ({listB.Count}): {exact} exact, {tol} tol, {mis} mismatch, {onlyA} only-A, {onlyB} only-B in {sw.ElapsedMilliseconds}ms");
-        return new ReconciliationResult(sourceALabel, sourceBLabel, listA, listB, rows, exact, tol, mis, onlyA, onlyB, totA, totB, netVar, sw.ElapsedMilliseconds);
-    }
-
-    // =======================================================================
     // 4. OpenXML-Validated Excel Reconciliation Workbook Export (.xlsx)
     // =======================================================================
 
@@ -783,17 +637,18 @@ public static partial class ReconciliationService
                 BuildDetailSheet(wbPart, sheets, 2U, "Reconciliation", result.Rows, result.SourceALabel, result.SourceBLabel);
                 var exceptions = result.Rows.Where(r => r.IsException).ToList();
                 BuildDetailSheet(wbPart, sheets, 3U, "Exceptions_Only", exceptions, result.SourceALabel, result.SourceBLabel);
+                if (result.ExcludedA.Count + result.ExcludedB.Count > 0) BuildExcludedSheet(wbPart, sheets, 4U, result);
 
                 workbook.Append(new S.CalculationProperties { CalculationId = 191029U, FullCalculationOnLoad = true });
                 workbook.Save();
             }
 
-            File.Move(tmp, outputXlsxPath, overwrite: true);
+            SafeFile.CommitTempFile(tmp, outputXlsxPath);
             AppLogger.Action("Reconcile", $"Exported Excel reconciliation report '{outputXlsxPath}' ({result.Rows.Count} rows) in {sw.ElapsedMilliseconds}ms");
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ }
+            SafeFile.TryDelete(tmp, "Reconcile");
         }
     }
 
@@ -877,58 +732,63 @@ public static partial class ReconciliationService
 
         uint r = 1;
         sd.Append(MakeRow(r++, [MakeStrCell(0, 1, "KoraKagaz — Document Reconciliation Summary", 1), MakeStrCell(1, 1, "", 1), MakeStrCell(2, 1, "", 1)]));
-        sd.Append(MakeRow(r++, [MakeStrCell(0, 2, "Source A", 2), MakeStrCell(1, 2, res.SourceALabel, 0), MakeStrCell(2, 2, $"{res.RecordsA.Count} record(s)", 0)]));
-        sd.Append(MakeRow(r++, [MakeStrCell(0, 3, "Source B", 2), MakeStrCell(1, 3, res.SourceBLabel, 0), MakeStrCell(2, 3, $"{res.RecordsB.Count} record(s)", 0)]));
+        sd.Append(MakeRow(r++, [MakeStrCell(0, 2, "Source A", 2), MakeStrCell(1, 2, res.SourceALabel, 0), MakeStrCell(2, 2, $"{Words.N(res.RecordsA.Count, "record")}", 0)]));
+        sd.Append(MakeRow(r++, [MakeStrCell(0, 3, "Source B", 2), MakeStrCell(1, 3, res.SourceBLabel, 0), MakeStrCell(2, 3, $"{Words.N(res.RecordsB.Count, "record")}", 0)]));
         r++; // blank row 4
 
         sd.Append(MakeRow(r++, [MakeStrCell(0, 5, "Reconciliation Status", 2), MakeStrCell(1, 5, "Row Count", 2), MakeStrCell(2, 5, "Notes", 2)]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 6, "Exact Match", 7),
-            hasRows ? MakeFormulaCell(1, 6, $"COUNTIF({statusRange},\"Exact Match\")", res.ExactCount, 4) : MakeNumCell(1, 6, 0, 4),
+            MakeStrCell(0, 6, "Matched", 7),
+            hasRows ? MakeFormulaCell(1, 6, $"COUNTIF({statusRange},\"Matched\")", res.ExactCount, 4) : MakeNumCell(1, 6, 0, 4),
             MakeStrCell(2, 6, "Matched on reference/amount/date", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 7, "Tolerance Match", 8),
-            hasRows ? MakeFormulaCell(1, 7, $"COUNTIF({statusRange},\"Tolerance Match\")", res.ToleranceCount, 4) : MakeNumCell(1, 7, 0, 4),
+            MakeStrCell(0, 7, "Small difference", 8),
+            hasRows ? MakeFormulaCell(1, 7, $"COUNTIF({statusRange},\"Small difference\")", res.ToleranceCount, 4) : MakeNumCell(1, 7, 0, 4),
             MakeStrCell(2, 7, "Matched within configured rounding / date / fuzzy tolerances", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 8, "Value Mismatch", 9),
-            hasRows ? MakeFormulaCell(1, 8, $"COUNTIF({statusRange},\"Value Mismatch\")", res.MismatchCount, 4) : MakeNumCell(1, 8, 0, 4),
+            MakeStrCell(0, 8, "Different amount", 9),
+            hasRows ? MakeFormulaCell(1, 8, $"COUNTIF({statusRange},\"Different amount\")", res.MismatchCount, 4) : MakeNumCell(1, 8, 0, 4),
             MakeStrCell(2, 8, "Same reference/description with amount or date discrepancy", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 9, "Only in Source A", 10),
-            hasRows ? MakeFormulaCell(1, 9, $"COUNTIF({statusRange},\"Only in Source A\")", res.OnlyInACount, 4) : MakeNumCell(1, 9, 0, 4),
-            MakeStrCell(2, 9, $"Missing in {res.SourceBLabel}", 0)
+            MakeStrCell(0, 9, "To review", 9),
+            hasRows ? MakeFormulaCell(1, 9, $"COUNTIF({statusRange},\"To review\")", res.NeedsReviewCount, 4) : MakeNumCell(1, 9, 0, 4),
+            MakeStrCell(2, 9, "Two equally good partners, or only the document number differs", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 10, "Only in Source B", 10),
-            hasRows ? MakeFormulaCell(1, 10, $"COUNTIF({statusRange},\"Only in Source B\")", res.OnlyInBCount, 4) : MakeNumCell(1, 10, 0, 4),
-            MakeStrCell(2, 10, $"Missing in {res.SourceALabel}", 0)
+            MakeStrCell(0, 10, "Only in A", 10),
+            hasRows ? MakeFormulaCell(1, 10, $"COUNTIF({statusRange},\"Only in A\")", res.OnlyInACount, 4) : MakeNumCell(1, 10, 0, 4),
+            MakeStrCell(2, 10, $"Missing in {res.SourceBLabel}", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 11, "Total Reconciled Rows", 5),
-            MakeFormulaCell(1, 11, "SUM(B6:B10)", res.Rows.Count, 4),
-            MakeStrCell(2, 11, $"{res.ExceptionCount} exception(s) require review", 5)
+            MakeStrCell(0, 11, "Only in B", 10),
+            hasRows ? MakeFormulaCell(1, 11, $"COUNTIF({statusRange},\"Only in B\")", res.OnlyInBCount, 4) : MakeNumCell(1, 11, 0, 4),
+            MakeStrCell(2, 11, $"Missing in {res.SourceALabel}", 0)
+        ]));
+        sd.Append(MakeRow(r++, [
+            MakeStrCell(0, 12, "Total Reconciled Rows", 5),
+            MakeFormulaCell(1, 12, "SUM(B6:B11)", res.Rows.Count, 4),
+            MakeStrCell(2, 12, $"{Words.N(res.ExceptionCount, "exception")} require review", 5)
         ]));
 
-        r++; // blank row 12
-        sd.Append(MakeRow(r++, [MakeStrCell(0, 13, "Financial Control Totals", 2), MakeStrCell(1, 13, "Amount", 2), MakeStrCell(2, 13, "Formula Basis", 2)]));
+        r++; // blank row 13
+        sd.Append(MakeRow(r++, [MakeStrCell(0, 14, "Financial Control Totals", 2), MakeStrCell(1, 14, "Amount", 2), MakeStrCell(2, 14, "Formula Basis", 2)]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 14, $"Total Value — {res.SourceALabel}", 0),
-            hasRows ? MakeFormulaCell(1, 14, $"SUM({amtARange})", (double)res.TotalAmountA, 3) : MakeNumCell(1, 14, 0, 3),
-            MakeStrCell(2, 14, "Sum of Source A amounts", 0)
+            MakeStrCell(0, 15, $"Total Value — {res.SourceALabel}", 0),
+            hasRows ? MakeFormulaCell(1, 15, $"SUM({amtARange})", (double)res.TotalAmountA, 3) : MakeNumCell(1, 15, 0, 3),
+            MakeStrCell(2, 15, "Sum of Source A amounts", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 15, $"Total Value — {res.SourceBLabel}", 0),
-            hasRows ? MakeFormulaCell(1, 15, $"SUM({amtBRange})", (double)res.TotalAmountB, 3) : MakeNumCell(1, 15, 0, 3),
-            MakeStrCell(2, 15, "Sum of Source B amounts", 0)
+            MakeStrCell(0, 16, $"Total Value — {res.SourceBLabel}", 0),
+            hasRows ? MakeFormulaCell(1, 16, $"SUM({amtBRange})", (double)res.TotalAmountB, 3) : MakeNumCell(1, 16, 0, 3),
+            MakeStrCell(2, 16, "Sum of Source B amounts", 0)
         ]));
         sd.Append(MakeRow(r++, [
-            MakeStrCell(0, 16, "Net Variance (Source A − Source B)", 5),
-            MakeFormulaCell(1, 16, "B14-B15", (double)res.NetVariance, 6),
-            MakeStrCell(2, 16, "Live formula check against Reconciliation sheet", 5)
+            MakeStrCell(0, 17, "Net Variance (Source A − Source B)", 5),
+            MakeFormulaCell(1, 17, "B15-B16", (double)res.NetVariance, 6),
+            MakeStrCell(2, 17, "Live formula check against Reconciliation sheet", 5)
         ]));
 
         var ws = new S.Worksheet();
@@ -966,7 +826,7 @@ public static partial class ReconciliationService
             {
                 ReconcileMatchStatus.ExactMatch => 7U,
                 ReconcileMatchStatus.ToleranceMatch => 8U,
-                ReconcileMatchStatus.ValueMismatch => 9U,
+                ReconcileMatchStatus.ValueMismatch or ReconcileMatchStatus.NeedsReview => 9U,
                 _ => 10U
             };
             double valA = (double)(row.ItemA?.Amount ?? 0m);
@@ -999,7 +859,7 @@ public static partial class ReconciliationService
             [
                 MakeStrCell(0, r, "TOTAL", 5),
                 MakeStrCell(1, r, "", 5),
-                MakeStrCell(2, r, $"{rows.Count} row(s)", 5),
+                MakeStrCell(2, r, $"{Words.N(rows.Count, "row")}", 5),
                 MakeStrCell(3, r, "", 5),
                 MakeStrCell(4, r, "", 5),
                 MakeFormulaCell(5, r, $"SUM(F2:F{lastR})", sumA, 6),
@@ -1029,6 +889,29 @@ public static partial class ReconciliationService
         wsPart.Worksheet = ws;
         wsPart.Worksheet.Save();
         sheets.Append(new S.Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = sheetId, Name = name });
+    }
+
+    private static void BuildExcludedSheet(WorkbookPart wbPart, S.Sheets sheets, uint sheetId, ReconciliationResult result)
+    {
+        WorksheetPart wsPart = wbPart.AddNewPart<WorksheetPart>();
+        var sd = new S.SheetData();
+        string[] headers = ["Source", "Location", "Row text", "Why it was not compared"];
+        sd.Append(MakeRow(1, headers.Select((h, c) => MakeStrCell(c, 1, h, 2))));
+        uint r = 2;
+        foreach (var (label, row) in result.ExcludedA.Select(x => (result.SourceALabel, x)).Concat(result.ExcludedB.Select(x => (result.SourceBLabel, x))))
+        {
+            sd.Append(MakeRow(r, [MakeStrCell(0, r, label, 0), MakeStrCell(1, r, row.Locator, 0), MakeStrCell(2, r, row.Text, 0), MakeStrCell(3, r, row.Reason, 0)]));
+            r++;
+        }
+        var ws = new S.Worksheet();
+        ws.Append(new S.Columns(
+            new S.Column { Min = 1U, Max = 2U, Width = 24, CustomWidth = true },
+            new S.Column { Min = 3U, Max = 3U, Width = 70, CustomWidth = true },
+            new S.Column { Min = 4U, Max = 4U, Width = 36, CustomWidth = true }));
+        ws.Append(sd);
+        wsPart.Worksheet = ws;
+        wsPart.Worksheet.Save();
+        sheets.Append(new S.Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = sheetId, Name = "Rows_Not_Compared" });
     }
 
     private static S.Row MakeRow(uint rowIndex, IEnumerable<S.Cell> cells)
@@ -1090,7 +973,7 @@ public static partial class ReconciliationService
 
     private static HashSet<string> TokenizeForFuzzy(string? text)
     {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var set = new HashSet<string>(StringComparer.Ordinal); // the words are in lower case
         if (string.IsNullOrWhiteSpace(text)) return set;
         foreach (Match m in Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]+"))
         {
@@ -1101,16 +984,29 @@ public static partial class ReconciliationService
         return set;
     }
 
-    internal static double ComputeTextSimilarity(string a, string b, HashSet<string> tokA, HashSet<string> tokB)
-    {
-        if (string.IsNullOrWhiteSpace(a) && string.IsNullOrWhiteSpace(b)) return 1.0;
-        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return 0.0;
+    /// <summary>Lower case, without punctuation and double spaces.</summary>
+    private static string PlainText(string text) => Regex.Replace(text.ToLowerInvariant(), @"[^\p{L}\p{N}]+", " ").Trim();
 
-        string na = Regex.Replace(a.Trim().ToLowerInvariant(), @"[^\p{L}\p{N}\s]+", " ");
-        string nb = Regex.Replace(b.Trim().ToLowerInvariant(), @"[^\p{L}\p{N}\s]+", " ");
-        na = Regex.Replace(na, @"\s+", " ").Trim();
-        nb = Regex.Replace(nb, @"\s+", " ").Trim();
-        if (na == nb) return 1.0;
+    /// <summary>The same letters, with spaces in other places, as scans often have it. Between digits a space counts: 12 3 is not 1 23.</summary>
+    internal static bool SameButForSpaces(string a, string b)
+    {
+        int i = 0, j = 0;
+        while (true)
+        {
+            bool gapA = i < a.Length && a[i] == ' ', gapB = j < b.Length && b[j] == ' ';
+            if (gapA) i++;
+            if (gapB) j++;
+            if (i >= a.Length || j >= b.Length) return i >= a.Length && j >= b.Length && a.Length > 0 && b.Length > 0;
+            if (a[i] != b[j] || gapA != gapB && i > 0 && j > 0 && char.IsDigit(a[i]) && char.IsDigit(a[i - (gapA ? 2 : 1)])) return false;
+            i++; j++;
+        }
+    }
+
+    /// <summary>0 to 1 for two texts prepared by <see cref="PlainText"/>. A result below <paramref name="floor"/> may be too high, but never above the floor.</summary>
+    private static double ComputeTextSimilarity(string na, string nb, HashSet<string> tokA, HashSet<string> tokB, double floor)
+    {
+        if (na == nb || SameButForSpaces(na, nb)) return 1.0;
+        if (na.Length == 0 || nb.Length == 0) return 0.0;
 
         double jaccard = 0.0;
         if (tokA.Count > 0 && tokB.Count > 0)
@@ -1118,37 +1014,60 @@ public static partial class ReconciliationService
             int inter = 0;
             foreach (string t in tokA)
             {
-                if (tokB.Contains(t)) inter++;
-                else if (t.Length >= 4 && tokB.Any(tb => tb.Length >= 4 && (tb.StartsWith(t, StringComparison.Ordinal) || t.StartsWith(tb, StringComparison.Ordinal))))
-                    inter++;
+                if (tokB.Contains(t)) { inter++; continue; }
+                if (t.Length < 4) continue;
+                foreach (string o in tokB)
+                    if (o.Length >= 4 && (o.StartsWith(t, StringComparison.Ordinal) || t.StartsWith(o, StringComparison.Ordinal))) { inter++; break; }
             }
-            int union = Math.Max(1, tokA.Count + tokB.Count - inter);
-            jaccard = Math.Min(1.0, (double)inter / union);
+            jaccard = Math.Min(1.0, (double)inter / Math.Max(1, tokA.Count + tokB.Count - inter));
         }
 
+        // Letter by letter, but only as far as the result can still reach the floor.
         int maxLen = Math.Max(na.Length, nb.Length);
-        double levSim = maxLen == 0 ? 1.0 : 1.0 - (double)LevenshteinDistance(na, nb, maxLen) / maxLen;
-        return Math.Clamp(jaccard * 0.58 + levSim * 0.42, 0.0, 1.0);
+        int cap = floor <= 0 ? maxLen : (int)Math.Floor((1.0 - (floor - jaccard * 0.58) / 0.42) * maxLen + 1e-9) + 1;
+        if (cap <= 0 || maxLen - Math.Min(na.Length, nb.Length) >= cap && cap < maxLen)
+            return maxLen >= 40 && IsSameLongText(na, nb) ? ScannedAlike : Math.Min(floor * 0.999, jaccard * 0.58 + 0.42);
+        cap = Math.Min(cap, maxLen);
+        double levSim = 1.0 - (double)LevenshteinDistance(na, nb, cap) / maxLen, result = Math.Clamp(jaccard * 0.58 + levSim * 0.42, 0.0, 1.0);
+        return result < ScannedAlike && maxLen >= 40 && IsSameLongText(na, nb) ? ScannedAlike : result;
     }
 
+    private const double ScannedAlike = 0.91; // enough to be the same row, not enough to be called exact
+
+    /// <summary>A long text as a scan gives it: a few wrong letters and lost spaces, but every digit the same.</summary>
+    private static bool IsSameLongText(string a, string b)
+    {
+        if (Math.Abs(a.Length - b.Length) > a.Length / 5) return false;
+        string x = a.Replace(" ", ""), y = b.Replace(" ", "");
+        int most = Math.Max(x.Length, y.Length) / 25;
+        return Math.Abs(x.Length - y.Length) <= most && x.Where(char.IsDigit).SequenceEqual(y.Where(char.IsDigit))
+            && LevenshteinDistance(x, y, Math.Min(most, 4) + 1) <= Math.Min(most, 4);
+    }
+
+    /// <summary>Number of changed letters among the first 120, or <paramref name="cap"/> as soon as it is at least that.</summary>
     private static int LevenshteinDistance(string s, string t, int cap)
     {
-        int n = Math.Min(s.Length, 120);
-        int m = Math.Min(t.Length, 120);
-        if (n == 0) return m;
-        if (m == 0) return n;
-        int[] prev = new int[m + 1];
-        int[] curr = new int[m + 1];
+        ReadOnlySpan<char> a = s.AsSpan(0, Math.Min(s.Length, 120)), b = t.AsSpan(0, Math.Min(t.Length, 120));
+        int same = a.CommonPrefixLength(b);
+        a = a[same..]; b = b[same..];
+        while (a.Length > 0 && b.Length > 0 && a[^1] == b[^1]) { a = a[..^1]; b = b[..^1]; }
+        int n = a.Length, m = b.Length;
+        if (n == 0 || m == 0 || Math.Abs(n - m) >= cap) return Math.Min(cap, Math.Max(n, m));
+        Span<int> prev = stackalloc int[m + 1], curr = stackalloc int[m + 1];
         for (int j = 0; j <= m; j++) prev[j] = j;
         for (int i = 1; i <= n; i++)
         {
-            curr[0] = i;
-            for (int j = 1; j <= m; j++)
+            int from = Math.Max(1, i - cap), to = Math.Min(m, i + cap), least = curr[0] = i;
+            if (from > 1) curr[from - 1] = cap;
+            for (int j = from; j <= to; j++)
             {
-                int cost = s[i - 1] == t[j - 1] ? 0 : 1;
-                curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                int v = Math.Min(Math.Min(curr[j - 1], prev[j]) + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+                curr[j] = v;
+                if (v < least) least = v;
             }
-            (prev, curr) = (curr, prev);
+            if (to < m) curr[to + 1] = cap;
+            if (least >= cap) return cap;
+            Span<int> swap = prev; prev = curr; curr = swap;
         }
         return Math.Min(cap, prev[m]);
     }
@@ -1171,14 +1090,14 @@ public static partial class ReconciliationService
         if (s.EndsWith("Cr", StringComparison.OrdinalIgnoreCase) || s.EndsWith("Cr.", StringComparison.OrdinalIgnoreCase))
         {
             negative = true;
-            s = Regex.Replace(s, @"\s*Cr\.?$", "", RegexOptions.IgnoreCase).Trim();
+            s = Regex.Replace(s, @"\s*Cr\.?$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim();
         }
         else if (s.EndsWith("Dr", StringComparison.OrdinalIgnoreCase) || s.EndsWith("Dr.", StringComparison.OrdinalIgnoreCase))
         {
-            s = Regex.Replace(s, @"\s*Dr\.?$", "", RegexOptions.IgnoreCase).Trim();
+            s = Regex.Replace(s, @"\s*Dr\.?$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim();
         }
 
-        s = Regex.Replace(s, @"^(?:INR|Rs\.?|₹|\$|€|£)\s*", "", RegexOptions.IgnoreCase).Trim();
+        s = Regex.Replace(s, @"^(?:INR|Rs\.?|₹|\$|€|£)\s*", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim();
         s = s.Replace(",", "").Replace(" ", "");
         if (s.Length == 0 || !decimal.TryParse(s, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out decimal parsed))
             return false;
@@ -1187,13 +1106,46 @@ public static partial class ReconciliationService
         return true;
     }
 
-    internal static bool TryParseDate(string? raw, out DateTime date)
+    private static bool IsDateInAnyOrder(string raw) => TryParseDate(raw, out _) || TryParseDate(raw, out _, monthFirst: true);
+
+    /// <summary>One spelling per kind of amount column; empty when the column is not an amount worth comparing.</summary>
+    private static string NormalizeAmountHeading(string heading)
+    {
+        string h = Regex.Replace(heading.ToLowerInvariant(), @"[^a-z0-9]+", " ").Trim();
+        if (h.Length == 0 || Regex.IsMatch(h, @"\b(?:rate|qty|quantity|balance|period|month|year|date|no|number|type|code|pos|gstin|pan)\b")) return string.Empty;
+        if (Regex.IsMatch(h, @"\b(?:igst|integrated)\b")) return "IGST";
+        if (Regex.IsMatch(h, @"\b(?:cgst|central)\b")) return "CGST";
+        if (Regex.IsMatch(h, @"\b(?:sgst|utgst|state)\b")) return "SGST";
+        if (Regex.IsMatch(h, @"\bcess\b")) return "Cess";
+        if (Regex.IsMatch(h, @"\btds\b|\btax deducted\b")) return "TDS";
+        if (Regex.IsMatch(h, @"\btcs\b")) return "TCS";
+        if (Regex.IsMatch(h, @"\btaxable\b")) return "Taxable value";
+        if (Regex.IsMatch(h, @"^(?:total|(?:gross|grand) total|(?:total )?(?:invoice|bill|document|total) (?:value|amount|amt|total))(?: rs| inr)?$")) return "Total";
+        return IsAmountHeader(h) || Regex.IsMatch(h, @"\b(?:tax|gst)\b") ? h : string.Empty;
+    }
+
+    private static List<string> OtherAmountDifferences(ReconcileRecord a, ReconcileRecord b, decimal tolerance)
+    {
+        var found = new List<string>();
+        if (a.OtherAmounts is null || b.OtherAmounts is null) return found;
+        foreach (var (label, valueA) in a.OtherAmounts)
+            if (b.OtherAmounts.TryGetValue(label, out decimal valueB) && Math.Abs(valueA - valueB) > tolerance)
+                found.Add($"{label} differs by {valueA - valueB:+#,##0.00;-#,##0.00}");
+        if (found.Count > 1)
+        {
+            decimal Tax(ReconcileRecord r) => new[] { "IGST", "CGST", "SGST" }.Sum(k => r.OtherAmounts!.GetValueOrDefault(k));
+            if (Math.Abs(Tax(a) - Tax(b)) <= tolerance) found.Add("same tax in total, IGST against CGST and SGST");
+        }
+        return found;
+    }
+
+    internal static bool TryParseDate(string? raw, out DateTime date, bool monthFirst = false)
     {
         date = default;
         if (string.IsNullOrWhiteSpace(raw)) return false;
         string s = OcrRedactionBridge.NormalizeUnicodeDigits(raw.Trim());
         if (s.Length < 6 || s.Length > 24) return false;
-        if (DateTime.TryParseExact(s, SupportedDateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime dt) && dt.Year is >= 1950 and <= 2100)
+        if (DateTime.TryParseExact(s, monthFirst ? [.. MonthFirstDateFormats, .. SupportedDateFormats.Where(f => !f.StartsWith("dd/MM", StringComparison.Ordinal) && !f.StartsWith("d/M", StringComparison.Ordinal) && !f.StartsWith("dd-MM-", StringComparison.Ordinal) && !f.StartsWith("d-M-", StringComparison.Ordinal))] : SupportedDateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime dt) && dt.Year is >= 1950 and <= 2100)
         {
             date = dt.Date;
             return true;
@@ -1201,12 +1153,30 @@ public static partial class ReconciliationService
         return false;
     }
 
-    private static bool IsRefHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:inv|invoice|voucher|vch|ref|reference|bill\s*no|doc\s*no|po\s*no|utr|chq|cheque|gstin|pan|ack|id|code|clause|item\s*no)\b");
-    private static bool IsDateHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:date|dt|dated|posting|txn\s*date|value\s*date)\b");
-    private static bool IsDescHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:particular|desc|description|narration|party|vendor|supplier|customer|client|ledger|account|head|name|detail|remarks)\b");
-    private static bool IsDebitHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:debit|dr|withdrawal|outflow|paid)\b");
-    private static bool IsCreditHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:credit|cr|deposit|inflow|received)\b");
-    private static bool IsAmountHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:amount|amt|total|value|net|gross|taxable|balance|inr|rs|fy\s*\d{2,4})\b");
+    private static bool IsRefHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:inv|invoice|voucher|vch|ref|reference|bill\s*no|doc\s*no|po\s*no|utr|chq|cheque|ack|id|code|clause|item\s*no)\b", RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"\b(?:gstin|gst\s*(?:no|number|in)|uin|pan|tan)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PartyIdHeaderRegex();
+
+    [GeneratedRegex(@"\b(?:inv|invoice|bill|doc|document|challan)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DocumentWordRegex();
+
+    [GeneratedRegex(@"\b(?:date|dt|dated|type|name|period|rate|place|status|no|number|count|qty|quantity)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NotAnAmountRegex();
+
+    /// <summary>How surely a heading names the document's number. The supplier's invoice number comes before our own voucher number.</summary>
+    private static int ReferenceHeaderRank(string h)
+    {
+        if (h.Length == 0 || IsDateHeader(h) || PartyIdHeaderRegex().IsMatch(h) || Regex.IsMatch(h, @"(?i)\b(?:type|name|value|amount|amt|total|rate|status|period)\b")) return 0;
+        bool number = Regex.IsMatch(h, @"(?i)\b(?:no|nos|num|number|id)\b|#");
+        if (DocumentWordRegex().IsMatch(h)) return number ? 5 : 3;
+        return !IsRefHeader(h) ? 0 : number || Regex.IsMatch(h, @"(?i)\b(?:ref|reference|utr|chq|cheque|voucher|vch)\b") ? 4 : 2;
+    }
+
+    private static bool IsDateHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:date|dt|dated|posting|txn\s*date|value\s*date)\b", RegexOptions.CultureInvariant);
+    private static bool IsDescHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:particular|desc|description|narration|party|vendor|supplier|customer|client|ledger|account|head|name|detail|remarks)\b", RegexOptions.CultureInvariant);
+    private static bool IsDebitHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:debit|dr|withdrawal|outflow|paid)\b", RegexOptions.CultureInvariant);
+    private static bool IsCreditHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:credit|cr|deposit|inflow|received)\b", RegexOptions.CultureInvariant);
+    private static bool IsAmountHeader(string h) => Regex.IsMatch(h, @"(?i)\b(?:amount|amt|total|value|net|gross|taxable|balance|inr|rs|fy\s*\d{2,4})\b", RegexOptions.CultureInvariant);
 
     private static string FirstNonEmpty(params string?[] vals) => vals.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim() ?? string.Empty;
     private static string ShortDescKey(string? d) => string.IsNullOrWhiteSpace(d) ? "" : (d.Length <= 24 ? d : d[..24] + "…");
@@ -1235,7 +1205,7 @@ public static partial class ReconciliationService
             foreach (S.NumberingFormat nf in styles.NumberingFormats.Elements<S.NumberingFormat>())
             {
                 string code = nf.FormatCode?.Value ?? string.Empty;
-                if (nf.NumberFormatId?.Value is uint nid && Regex.IsMatch(code, @"(?i)[dmy]"))
+                if (nf.NumberFormatId?.Value is uint nid && Regex.IsMatch(code, @"(?i)[dmy]", RegexOptions.CultureInvariant))
                     customDateIds.Add(nid);
             }
         }

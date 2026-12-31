@@ -33,16 +33,43 @@ if not "%RC%"=="0" (
     exit /b %RC%
 )
 
+set "SETUP=%~dp0dist\installer\KoraKagaz_Setup_2.3.0_x64.exe"
+if defined KORAKAGAZ_SIGN_THUMBPRINT (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%SETUP%" -Thumbprint "%KORAKAGAZ_SIGN_THUMBPRINT%"
+    if errorlevel 1 exit /b 1
+) else (
+    echo Not signed: KORAKAGAZ_SIGN_THUMBPRINT is not set.
+)
+echo [OK] Installer ready: %SETUP%
+exit /b 0
+
+:no_iscc
+
+echo.
+echo ============================================================================
+echo  Compiling Windows Installer with Inno Setup 6...
+echo ============================================================================
+"%ISCC%" "%~dp0KoraKagaz_Setup.iss"
+set "RC=%errorlevel%"
+echo.
+if not "%RC%"=="0" (
+    echo [ERROR] Inno Setup failed with exit code %RC%.
+    pause
+    exit /b %RC%
+)
+
 echo.
 echo ============================================================================
 echo  Digitally signing Windows Installer (SmartestYeoman / Contributor: Gemini)...
 echo ============================================================================
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%~dp0dist\installer\KoraKagaz_Setup_2.2.0_x64.exe" -ExportCerPath "%~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer"
+if not defined KORAKAGAZ_SIGN_THUMBPRINT goto :unsigned
+set "PSModulePath="
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%~dp0dist\installer\KoraKagaz_Setup_2.3.0_x64.exe" -ExportCerPath "%~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer"
 set "RC=%errorlevel%"
 echo.
 if "%RC%"=="0" (
     echo [SUCCESS] Signed Installer ready:
-    echo           %~dp0dist\installer\KoraKagaz_Setup_2.2.0_x64.exe
+    echo           %~dp0dist\installer\KoraKagaz_Setup_2.3.0_x64.exe
     echo [INFO]    Public cert exported to:
     echo           %~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer
 ) else (

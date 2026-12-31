@@ -1,7 +1,6 @@
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -41,6 +40,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     private readonly bool _hasVisualSource;
 
     private readonly DataGrid _grid;
+    internal int RowsShown => _grid.Items.Count;
     private readonly CheckBox _chkHeader;
     private readonly CheckBox _chkAlignNumeric;
     private readonly TextBlock _statusText;
@@ -52,14 +52,23 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     private Slider? _rowTolSlider;
     private TextBlock? _rowTolLabel;
     private Image? _cropImage;
+    private BitmapSource? _cropBmp;
     private Canvas? _splitterCanvas;
     private Border? _rulerStrip;
+    private Border? _rowRulerStrip;
+    private double _previewZoomScale = 0.0; // 0 = Fit, 1.0 = 100%, 1.5 = 150%
+    private Button? _btnPreviewZoom;
 
-    // Visual split state (interior X coordinates in visual PDF points)
+    // Visual split state (interior X & Y coordinates in visual PDF points)
     private List<double> _customSplitsVisualX = [];
+    private List<double> _customSplitsVisualY = [];
+    private bool _rowSplitsCustomized;
     private double _visRegL;
     private double _visRegR;
-    private int _draggingSplitIdx = -1;
+    private double _visRegB;
+    private double _visRegT;
+    private int _draggingColSplitIdx = -1;
+    private int _draggingRowSplitIdx = -1;
     private bool _suppressReextract;
     private CancellationTokenSource? _reextractCts;
 
@@ -70,7 +79,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     private Button? _btnUndo;
     private Button? _btnRedo;
 
-    private sealed record GridSnapshot(List<string[]> Rows, List<string> ColHeaders, bool HasHeader, bool[] NumericCols, List<double> CustomSplits);
+    private sealed record GridSnapshot(List<string[]> Rows, List<string> ColHeaders, bool HasHeader, bool[] NumericCols, List<double> CustomSplitsX, List<double> CustomSplitsY, bool RowSplitsCustomized);
 
     public string? LastActionToast { get; private set; }
     public TableSnipResult? EditedResult { get; private set; }
@@ -91,19 +100,23 @@ public sealed class TableSnipPreviewDialog : FluentWindow
 
         _visRegL = snip.VisualRegionLeft;
         _visRegR = snip.VisualRegionRight > snip.VisualRegionLeft ? snip.VisualRegionRight : snip.VisualRegionLeft + 100.0;
+        _visRegB = snip.VisualRegionBottom;
+        _visRegT = snip.VisualRegionTop > snip.VisualRegionBottom ? snip.VisualRegionTop : snip.VisualRegionBottom + 100.0;
         if (snip.DetectedColumnSplitsX is { Length: > 0 })
             _customSplitsVisualX = [.. snip.DetectedColumnSplitsX];
+        if (snip.DetectedRowSplitsY is { Length: > 0 })
+            _customSplitsVisualY = [.. snip.DetectedRowSplitsY];
 
-        double winW = _hasVisualSource ? 1020 : 820;
-        double winH = _hasVisualSource ? 740 : 580;
-        Grid body = DialogChrome.CreateShell(this, $"Table Snip Studio — Page {pageNumber}", winW, winH, resizable: true);
+        double winW = _hasVisualSource ? 1080 : 840;
+        double winH = _hasVisualSource ? 690 : 600;
+        Grid body = DialogChrome.CreateShell(this, $"Table — Page {pageNumber}", winW, winH, resizable: true, iconKey: "table");
 
         if (_hasVisualSource)
         {
-            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(235), MinHeight = 140, MaxHeight = 420 }); // Visual splitter pane
-            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(8) });                                      // GridSplitter
-            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 200 }); // Editable grid pane
-            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });                                       // Sticky action bar
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.05, GridUnitType.Star), MinHeight = 210 }); // Large resizable visual preview pane
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(8) });                                        // GridSplitter
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star), MinHeight = 210 });  // Editable grid pane
+            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });                                         // Sticky action bar
         }
         else
         {
@@ -119,7 +132,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
-        _metaPillText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazAccentBrush");
+        _metaPillText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
         var metaPill = new Border
         {
             CornerRadius = new CornerRadius(10),
@@ -128,8 +141,8 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             VerticalAlignment = VerticalAlignment.Center,
             Child = _metaPillText
         };
-        metaPill.SetResourceReference(Border.BackgroundProperty, "KoraKagazAccentSoftBgBrush");
-        metaPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazAccentSoftBorderBrush");
+        metaPill.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceElevBrush");
+        metaPill.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
 
         _chkHeader = new CheckBox
         {
@@ -138,7 +151,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Margin = new Thickness(0, 0, 12, 0),
             VerticalAlignment = VerticalAlignment.Center,
             FontSize = 11.5,
-            ToolTip = "Style row 1 as bold shaded header in Word & Excel"
+            ToolTip = "The first row is bold in Word and Excel"
         };
         _chkAlignNumeric = new CheckBox
         {
@@ -147,7 +160,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Margin = new Thickness(0, 0, 8, 0),
             VerticalAlignment = VerticalAlignment.Center,
             FontSize = 11.5,
-            ToolTip = "Right-align numeric columns when pasting/exporting to Word"
+            ToolTip = "Columns of numbers stand at the right"
         };
 
         if (_hasVisualSource)
@@ -175,7 +188,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             optWrap.Children.Add(_chkAlignNumeric);
             Border topCard = DialogChrome.SectionCard(
                 $"Extracted Table (Page {pageNumber})",
-                "Edit cells, rows, and columns freely below, then copy or export to Word, Excel, or CSV.",
+                "Correct what is needed, then copy or save.",
                 optWrap,
                 headerRight: metaPill);
             Grid.SetRow(topCard, 0);
@@ -199,14 +212,17 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             CanUserSortColumns = false,
             IsReadOnly = false,
             SelectionMode = DataGridSelectionMode.Extended,
-            SelectionUnit = DataGridSelectionUnit.Cell,
-            HeadersVisibility = DataGridHeadersVisibility.Column,
+            SelectionUnit = DataGridSelectionUnit.CellOrRowHeader,
+            HeadersVisibility = DataGridHeadersVisibility.All,
+            RowHeaderWidth = 34,
             GridLinesVisibility = DataGridGridLinesVisibility.All,
             FontSize = 12,
             RowHeight = double.NaN,
             MinRowHeight = 26,
             Margin = new Thickness(0, 6, 0, 0)
         };
+        _grid.LoadingRow += (_, e) => e.Row.Header = (e.Row.GetIndex() + 1).ToString(CultureInfo.InvariantCulture);
+        _grid.ContextMenu = BuildGridContextMenu();
         _grid.AutoGeneratingColumn += (_, e) =>
         {
             if (e.Column is DataGridTextColumn textCol)
@@ -228,8 +244,8 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         gridHost.Children.Add(_grid);
 
         Border gridCard = DialogChrome.SectionCard(
-            "Editable Table Grid",
-            "Double-click any cell to edit • Use the toolbar above to add, delete, merge, split, or reorder rows & columns",
+            "The table",
+            "Double-click a cell to change it",
             gridHost,
             margin: new Thickness(0, 0, 0, 2));
         Grid.SetRow(gridCard, _hasVisualSource ? 2 : 1);
@@ -238,19 +254,21 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         // Sticky Action Bar
         _statusText = new TextBlock
         {
-            Text = "Ready — drag red dividers above or edit cells directly",
+            Text = "Ready",
             FontSize = 11.5,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazTextSecondaryBrush");
 
-        var closeBtn = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(10, 6, 10, 6) };
-        var saveCsvBtn = new Button { Content = "Save .csv", Padding = new Thickness(10, 6, 10, 6), ToolTip = "Export UTF-8 CSV file" };
-        var saveXlsxBtn = new Button { Content = "Save .xlsx", Padding = new Thickness(10, 6, 10, 6), ToolTip = "Export formatted Excel workbook with typed numbers" };
-        var saveDocxBtn = new Button { Content = "Save .docx", Padding = new Thickness(10, 6, 10, 6), ToolTip = "Export formatted Word table" };
-        var copyExcelBtn = new Button { Content = "Copy Excel (TSV)", Padding = new Thickness(11, 6, 11, 6), ToolTip = "Copy plain tab-separated cells for Excel" };
-        var copyWordBtn = new Button { Content = "Copy Word Table", Padding = new Thickness(13, 6, 13, 6), FontWeight = FontWeights.SemiBold, IsDefault = true, ToolTip = "Copy styled HTML + TSV table for Word & Excel" };
+        var closeBtn = new Button { Content = "Close", IsCancel = true, Style = DialogChrome.ButtonLook("AtelierBtn") };
+        var saveCsvBtn = new Button { Content = "Save as CSV", ToolTip = "Plain table file (.csv)", Style = DialogChrome.ButtonLook("AtelierBtn") };
+        var saveXlsxBtn = new Button { Content = "Save as Excel", ToolTip = "Excel file with real numbers (.xlsx)", Style = DialogChrome.ButtonLook("AtelierBtn") };
+        var saveDocxBtn = new Button { Content = "Save as Word", ToolTip = "Word file (.docx)", Style = DialogChrome.ButtonLook("AtelierBtn") };
+        var copyExcelBtn = new Button { Content = "Copy for Excel", ToolTip = "Copies the cells without colours and lines", Style = DialogChrome.ButtonLook("AtelierBtn") };
+        var copyWordBtn = new Button { Content = "Copy for Word", IsDefault = true, ToolTip = "Copies the table with its look", Style = DialogChrome.ButtonLook("AtelierBtn") };
+        if (Application.Current?.TryFindResource("AtelierPrimaryBtn") is Style cwStyle)
+            copyWordBtn.Style = cwStyle;
 
         saveCsvBtn.Click += (_, _) => SaveAsCsv();
         saveXlsxBtn.Click += (_, _) => SaveAsExcelXlsx();
@@ -267,12 +285,12 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         // Keyboard shortcuts for Undo / Redo inside the Studio
         PreviewKeyDown += (_, e) =>
         {
-            if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z && Keyboard.FocusedElement is not System.Windows.Controls.TextBox)
+            if (e.KeyboardDevice.Modifiers == ModifierKeys.Control && e.Key == Key.Z && Keyboard.FocusedElement is not System.Windows.Controls.TextBox)
             {
                 Undo();
                 e.Handled = true;
             }
-            else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Y && Keyboard.FocusedElement is not System.Windows.Controls.TextBox)
+            else if (e.KeyboardDevice.Modifiers == ModifierKeys.Control && e.Key == Key.Y && Keyboard.FocusedElement is not System.Windows.Controls.TextBox)
             {
                 Redo();
                 e.Handled = true;
@@ -281,7 +299,8 @@ public sealed class TableSnipPreviewDialog : FluentWindow
 
         Closed += (_, _) =>
         {
-            try { EditedResult = BuildEditedResult(); } catch { }
+            try { EditedResult = BuildEditedResult(); }
+            catch (Exception ex) { AppLogger.Warn("TableSnip", "Could not capture edited table state on close", ex.Message); }
             _reextractCts?.Cancel();
             _reextractCts?.Dispose();
         };
@@ -296,7 +315,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         // Row 0: Live Re-Extract Controls
         var ctrlBar = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 6) };
 
-        var modeLbl = new TextBlock { Text = "Mode:", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
+        var modeLbl = new TextBlock { Text = "Find table by", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
         _modeCombo = new ComboBox
         {
             Width = 136,
@@ -304,11 +323,11 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Margin = new Thickness(0, 0, 10, 0),
             SelectedIndex = 0
         };
-        _modeCombo.Items.Add("Auto Detect");
-        _modeCombo.Items.Add("Borderless");
-        _modeCombo.Items.Add("Vector Grid");
-        _modeCombo.Items.Add("Force OCR (220)");
-        _modeCombo.Items.Add("Force OCR (300)");
+        _modeCombo.Items.Add("Automatic");
+        _modeCombo.Items.Add("Spaces");
+        _modeCombo.Items.Add("Lines");
+        _modeCombo.Items.Add("Reading the picture");
+        _modeCombo.Items.Add("Reading the picture, finer");
         _modeCombo.SelectionChanged += (_, _) => { if (!_suppressReextract) _ = ReextractAsync(useCustomSplits: false); };
 
         _chkMergeWrapped = new CheckBox
@@ -321,7 +340,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         };
         _chkMergeWrapped.Click += (_, _) => { if (!_suppressReextract) _ = ReextractAsync(useCustomSplits: _customSplitsVisualX.Count > 0); };
 
-        _rowTolLabel = new TextBlock { Text = "Row tol: 1.0x", FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
+        _rowTolLabel = new TextBlock { Text = "Row height: 1.0x", FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
         _rowTolSlider = new Slider
         {
             Minimum = 0.6,
@@ -332,71 +351,115 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Width = 82,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 10, 0),
-            ToolTip = "Adjust vertical line grouping tolerance (lower = separate tight rows, higher = merge skewed rows)"
+            ToolTip = "Lower keeps close rows apart, higher joins crooked rows"
         };
         _rowTolSlider.ValueChanged += (_, _) =>
         {
-            if (_rowTolLabel is not null) _rowTolLabel.Text = $"Row tol: {_rowTolSlider.Value:0.0}x";
+            if (_rowTolLabel is not null) _rowTolLabel.Text = $"Row height: {_rowTolSlider.Value:0.0}x";
+            // With the mouse it waits until the knob is let go, with the arrow keys every step counts
+            if (!_suppressReextract && !_rowTolSlider.IsMouseCaptureWithin) _ = ReextractAsync(useCustomSplits: _customSplitsVisualX.Count > 0);
         };
         _rowTolSlider.PreviewMouseUp += (_, _) => { if (!_suppressReextract) _ = ReextractAsync(useCustomSplits: _customSplitsVisualX.Count > 0); };
 
-        var btnAddSplit = MakeToolBtn("+ Add Split", "Insert a new vertical column divider in the widest column", () => AddSplitAtWidestGap());
-        var btnAutoSplits = MakeToolBtn("Auto Splits", "Reset dividers to automatic column detection", () =>
+        var btnAddColSplit = MakeToolBtn("+ Column Line", "Adds a line between columns, in the widest one", () => AddSplitAtWidestGap());
+        var btnAddRowSplit = MakeToolBtn("+ Row Line", "Adds a line between rows, in the tallest one", () => AddRowSplitAtWidestGap());
+        var btnAutoSplits = MakeToolBtn("Automatic Lines", "Puts all lines back to where they were found", () =>
         {
             _customSplitsVisualX.Clear();
+            _customSplitsVisualY.Clear();
+            _rowSplitsCustomized = false;
             _ = ReextractAsync(useCustomSplits: false);
         });
+        _btnPreviewZoom = MakeToolBtn("Zoom: Fit", "Fit, 100% or 150%", CyclePreviewZoom);
+        var btnResetTop = MakeToolBtn("Start Again", "Undoes everything you changed here", ResetToInitial);
 
         ctrlBar.Children.Add(modeLbl);
         ctrlBar.Children.Add(_modeCombo);
         ctrlBar.Children.Add(_chkMergeWrapped);
         ctrlBar.Children.Add(_rowTolLabel);
         ctrlBar.Children.Add(_rowTolSlider);
-        ctrlBar.Children.Add(btnAddSplit);
+        ctrlBar.Children.Add(btnAddColSplit);
+        ctrlBar.Children.Add(btnAddRowSplit);
         ctrlBar.Children.Add(btnAutoSplits);
+        ctrlBar.Children.Add(_btnPreviewZoom);
+        ctrlBar.Children.Add(btnResetTop);
         ctrlBar.Children.Add(_chkHeader);
         ctrlBar.Children.Add(_chkAlignNumeric);
 
         Grid.SetRow(ctrlBar, 0);
         container.Children.Add(ctrlBar);
 
-        // Row 1: Cropped PDF Preview + Interactive Ruler + Draggable Crimson Column Dividers
-        BitmapSource? cropBmp = TryRenderCroppedRegionBitmap();
+        // Row 1: Large Zoomable Cropped PDF Preview + Top Col Ruler + Left Row Ruler + Draggable Crimson Col & Blue Row Dividers
+        _cropBmp = TryRenderCroppedRegionBitmap();
 
         var visualHost = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
-        visualHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(18) }); // Clickable ruler strip
+        visualHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(18) }); // Clickable top col ruler strip
         visualHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        visualHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) }); // Clickable left row ruler strip
+        visualHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var cornerBox = new Border { Width = 18, Height = 18, BorderThickness = new Thickness(1, 1, 0, 0) };
+        cornerBox.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceElevBrush");
+        cornerBox.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        Grid.SetRow(cornerBox, 0);
+        Grid.SetColumn(cornerBox, 0);
+        visualHost.Children.Add(cornerBox);
 
         _rulerStrip = new Border
         {
             Height = 18,
             Cursor = Cursors.Cross,
             BorderThickness = new Thickness(1, 1, 1, 0),
-            ToolTip = "Click anywhere on this ruler to add a vertical column split • Drag red lines to move • Right-click line to remove"
+            ToolTip = "Click anywhere on this top ruler to add a red vertical column split • Drag lines to move • Right-click line to remove"
         };
-        _rulerStrip.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceAltBrush");
+        _rulerStrip.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceElevBrush");
         _rulerStrip.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         _rulerStrip.Child = new TextBlock
         {
-            Text = "Click ruler to add column split  •  Drag red lines to adjust  •  Right-click line to remove",
+            Text = "Click at the top or left edge to add a line  •  Right-click a line to remove it",
             FontSize = 10,
-            Opacity = 0.72,
+            Opacity = 0.76,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false
         };
         _rulerStrip.MouseLeftButtonDown += RulerStrip_MouseLeftButtonDown;
         Grid.SetRow(_rulerStrip, 0);
+        Grid.SetColumn(_rulerStrip, 1);
         visualHost.Children.Add(_rulerStrip);
+
+        _rowRulerStrip = new Border
+        {
+            Width = 18,
+            Cursor = Cursors.Cross,
+            BorderThickness = new Thickness(1, 1, 0, 1),
+            ToolTip = "Click anywhere on this left ruler to add a blue horizontal row split • Drag lines to move • Right-click line to remove"
+        };
+        _rowRulerStrip.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceElevBrush");
+        _rowRulerStrip.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
+        _rowRulerStrip.Child = new TextBlock
+        {
+            Text = "R",
+            FontSize = 9.5,
+            FontWeight = FontWeights.SemiBold,
+            Opacity = 0.65,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        _rowRulerStrip.MouseLeftButtonDown += RowRulerStrip_MouseLeftButtonDown;
+        Grid.SetRow(_rowRulerStrip, 1);
+        Grid.SetColumn(_rowRulerStrip, 0);
+        visualHost.Children.Add(_rowRulerStrip);
 
         var imgOverlayGrid = new Grid();
         _cropImage = new Image
         {
-            Source = cropBmp,
+            Source = _cropBmp,
             Stretch = Stretch.Uniform,
             SnapsToDevicePixels = true
         };
@@ -414,14 +477,22 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         imgOverlayGrid.Children.Add(_splitterCanvas);
 
         Grid.SetRow(imgOverlayGrid, 1);
+        Grid.SetColumn(imgOverlayGrid, 1);
         visualHost.Children.Add(imgOverlayGrid);
+
+        var previewScroller = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = visualHost
+        };
 
         var previewBorder = new Border
         {
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(6),
             Padding = new Thickness(4),
-            Child = visualHost
+            Child = previewScroller
         };
         previewBorder.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         previewBorder.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
@@ -430,8 +501,8 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         container.Children.Add(previewBorder);
 
         return DialogChrome.SectionCard(
-            $"Visual Column Splitter (Page {pageNumber})",
-            "Drag red dividers to fix column boundaries live, or switch extraction mode if a scanned/rotated table needs OCR.",
+            $"Rows and columns (page {pageNumber})",
+            "Drag the red lines for columns and the blue lines for rows.",
             container,
             headerRight: metaPill,
             margin: new Thickness(0, 0, 0, 2));
@@ -442,21 +513,21 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         var bar = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
 
         bar.Children.Add(MakeToolBtn("+ Row", "Insert blank row below selection", AddRow));
-        bar.Children.Add(MakeToolBtn("Del Row(s)", "Delete selected row(s)", DeleteSelectedRows));
+        bar.Children.Add(MakeToolBtn("Delete Rows", "Delete the selected rows", DeleteSelectedRows));
         bar.Children.Add(MakeToolBtn("Merge Rows", "Merge 2+ selected rows into one (joins wrapped lines)", MergeSelectedRows));
-        bar.Children.Add(MakeToolBtn("Split Lines", "Expand multi-line cells (with line breaks) in selected row(s) into separate rows", SplitMultiLineRows));
-        bar.Children.Add(MakeToolBtn("Promote Header", "Move selected row to top as Header Row", PromoteSelectedRowToHeader));
-        bar.Children.Add(MakeToolBtn("Row ↑", "Move selected row up", () => MoveSelectedRow(-1)));
-        bar.Children.Add(MakeToolBtn("Row ↓", "Move selected row down", () => MoveSelectedRow(1)));
-        bar.Children.Add(MakeToolBtn("Clean Empty", "Remove completely blank rows & trim cell whitespace", CleanEmptyRowsAndTrim));
+        bar.Children.Add(MakeToolBtn("Split Lines", "Expand multi-line cells (with line breaks) in the selected rows into separate rows", SplitMultiLineRows));
+        bar.Children.Add(MakeToolBtn("Use as Header", "Move selected row to top as Header Row", PromoteSelectedRowToHeader));
+        bar.Children.Add(MakeToolBtn("Row ↑", "Move selected row up", () => MoveSelectedRow(-1)).OnlyWhen(() => CanMoveRow(-1)));
+        bar.Children.Add(MakeToolBtn("Row ↓", "Move selected row down", () => MoveSelectedRow(1)).OnlyWhen(() => CanMoveRow(1)));
+        bar.Children.Add(MakeToolBtn("Remove Empty", "Remove completely blank rows & trim cell whitespace", CleanEmptyRowsAndTrim));
 
         bar.Children.Add(MakeSeparator());
 
-        bar.Children.Add(MakeToolBtn("+ Col", "Insert blank column after active column", AddColumn));
-        bar.Children.Add(MakeToolBtn("Del Col", "Delete active column", DeleteActiveColumn));
+        bar.Children.Add(MakeToolBtn("+ Column", "Insert blank column after active column", AddColumn));
+        bar.Children.Add(MakeToolBtn("Delete Column", "Delete active column", DeleteActiveColumn));
         bar.Children.Add(MakeToolBtn("Merge ←", "Merge active column into left neighbor", () => MergeActiveColumn(-1)));
         bar.Children.Add(MakeToolBtn("Merge →", "Merge active column into right neighbor", () => MergeActiveColumn(1)));
-        bar.Children.Add(MakeToolBtn("Split Col", "Split active column on delimiter (space / tab / comma / pipe)", SplitActiveColumn));
+        bar.Children.Add(MakeToolBtn("Split Column", "Split active column on delimiter (space / tab / comma / pipe)", SplitActiveColumn));
         bar.Children.Add(MakeToolBtn("Col ←", "Move active column left", () => MoveActiveColumn(-1)));
         bar.Children.Add(MakeToolBtn("Col →", "Move active column right", () => MoveActiveColumn(1)));
 
@@ -478,7 +549,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Padding = new Thickness(6, 4, 6, 4),
             Child = bar
         };
-        wrapBorder.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceAltBrush");
+        wrapBorder.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceElevBrush");
         wrapBorder.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
         return wrapBorder;
     }
@@ -541,6 +612,59 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         }
     }
 
+    private void CyclePreviewZoom()
+    {
+        if (_cropImage is null || _cropBmp is null) return;
+        _previewZoomScale = _previewZoomScale switch
+        {
+            <= 0.01 => 1.0,
+            < 1.3 => 1.5,
+            _ => 0.0
+        };
+        if (_previewZoomScale <= 0.01)
+        {
+            _cropImage.Width = double.NaN;
+            _cropImage.Height = double.NaN;
+            _cropImage.Stretch = Stretch.Uniform;
+            if (_btnPreviewZoom is not null) _btnPreviewZoom.Content = "Zoom: Fit";
+        }
+        else
+        {
+            _cropImage.Width = _cropBmp.PixelWidth * _previewZoomScale;
+            _cropImage.Height = _cropBmp.PixelHeight * _previewZoomScale;
+            _cropImage.Stretch = Stretch.Fill;
+            if (_btnPreviewZoom is not null) _btnPreviewZoom.Content = $"Zoom: {(int)(_previewZoomScale * 100)}%";
+        }
+        RedrawSplitterOverlay();
+    }
+
+    private ContextMenu BuildGridContextMenu()
+    {
+        var menu = new ContextMenu();
+        System.Windows.Controls.MenuItem Add(string text, Action action)
+        {
+            var mi = new System.Windows.Controls.MenuItem { Header = text };
+            mi.Click += (_, _) => action();
+            menu.Items.Add(mi);
+            return mi;
+        }
+        Add("Insert Row Below", AddRow);
+        Add("Merge Selected Rows", MergeSelectedRows);
+        Add("Split Multi-Line Rows", SplitMultiLineRows);
+        Add("Promote Row to Header", PromoteSelectedRowToHeader);
+        var up = Add("Move Row Up", () => MoveSelectedRow(-1));
+        var down = Add("Move Row Down", () => MoveSelectedRow(1));
+        menu.Opened += (_, _) => (up.IsEnabled, down.IsEnabled) = (CanMoveRow(-1), CanMoveRow(1));
+        Add("Delete Selected Rows", DeleteSelectedRows);
+        menu.Items.Add(new Separator());
+        Add("Insert Column After", AddColumn);
+        Add("Merge Column Left", () => MergeActiveColumn(-1));
+        Add("Merge Column Right", () => MergeActiveColumn(1));
+        Add("Split Column", SplitActiveColumn);
+        Add("Delete Active Column", DeleteActiveColumn);
+        return menu;
+    }
+
     private void RedrawSplitterOverlay()
     {
         if (_splitterCanvas is null || _cropImage is null) return;
@@ -550,13 +674,17 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         if (imgW < 10 || imgH < 10) return;
 
         if (_rulerStrip is not null) _rulerStrip.Width = imgW;
+        if (_rowRulerStrip is not null) _rowRulerStrip.Height = imgH;
         _splitterCanvas.Width = imgW;
         _splitterCanvas.Height = imgH;
 
         double spanW = Math.Max(1.0, _visRegR - _visRegL);
-        var lineBrush = new SolidColorBrush(Color.FromRgb(220, 38, 38)); // Crisp crimson
+        double spanH = Math.Max(1.0, _visRegT - _visRegB);
+        var colBrush = new SolidColorBrush(Color.FromRgb(220, 38, 38)); // Crimson for columns
+        var rowBrush = new SolidColorBrush(Color.FromRgb(37, 99, 235)); // Royal blue for rows
         var hitBrush = Brushes.Transparent;
 
+        // 1. Vertical column dividers (Crimson)
         for (int i = 0; i < _customSplitsVisualX.Count; i++)
         {
             double xVis = _customSplitsVisualX[i];
@@ -565,50 +693,35 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             double xPx = norm * imgW;
             int splitIdx = i;
 
-            // Visible crimson vertical line
             var line = new Line
             {
-                X1 = xPx,
-                X2 = xPx,
-                Y1 = 0,
-                Y2 = imgH,
-                Stroke = lineBrush,
-                StrokeThickness = 1.6,
-                StrokeDashArray = [4, 2],
-                IsHitTestVisible = false
+                X1 = xPx, X2 = xPx, Y1 = 0, Y2 = imgH,
+                Stroke = colBrush, StrokeThickness = 1.6, StrokeDashArray = [4, 2], IsHitTestVisible = false
             };
             _splitterCanvas.Children.Add(line);
 
-            // Top triangular/pill drag handle
             var handle = new Border
             {
-                Width = 10,
-                Height = 10,
-                CornerRadius = new CornerRadius(5),
-                Background = lineBrush,
-                BorderBrush = Brushes.White,
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.SizeWE,
-                ToolTip = "Drag left/right to move column divider • Right-click to remove"
+                Width = 10, Height = 10, CornerRadius = new CornerRadius(5),
+                Background = colBrush, BorderBrush = Brushes.White, BorderThickness = new Thickness(1),
+                Cursor = Cursors.SizeWE, ToolTip = "Drag left/right to move column divider • Right-click to remove"
             };
             Canvas.SetLeft(handle, xPx - 5);
             Canvas.SetTop(handle, -5);
 
-            // Wide invisible hit target along full height for effortless dragging
             var hitZone = new Rectangle
             {
-                Width = 12,
-                Height = imgH + 6,
-                Fill = hitBrush,
-                Cursor = Cursors.SizeWE,
-                ToolTip = "Drag to move column split • Right-click to remove"
+                Width = 12, Height = imgH + 6, Fill = hitBrush,
+                Cursor = Cursors.SizeWE, ToolTip = "Drag to move column split • Right-click to remove"
             };
             Canvas.SetLeft(hitZone, xPx - 6);
             Canvas.SetTop(hitZone, -4);
 
             void OnDown(object s, MouseButtonEventArgs e)
             {
-                _draggingSplitIdx = splitIdx;
+                PushUndoSnapshot();
+                _draggingColSplitIdx = splitIdx;
+                _draggingRowSplitIdx = -1;
                 _splitterCanvas.CaptureMouse();
                 e.Handled = true;
             }
@@ -619,7 +732,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
                     PushUndoSnapshot();
                     _customSplitsVisualX.RemoveAt(splitIdx);
                     RedrawSplitterOverlay();
-                    _ = ReextractAsync(useCustomSplits: _customSplitsVisualX.Count > 0);
+                    _ = ReextractAsync(useCustomSplits: _customSplitsVisualX.Count > 0 || _rowSplitsCustomized);
                 }
                 e.Handled = true;
             }
@@ -628,6 +741,71 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             handle.MouseRightButtonDown += OnRight;
             hitZone.MouseLeftButtonDown += OnDown;
             hitZone.MouseRightButtonDown += OnRight;
+
+            _splitterCanvas.Children.Add(hitZone);
+            _splitterCanvas.Children.Add(handle);
+        }
+
+        // 2. Horizontal row dividers (Royal Blue)
+        for (int i = 0; i < _customSplitsVisualY.Count; i++)
+        {
+            double yVis = _customSplitsVisualY[i];
+            // Visual PDF Y is bottom-up (_visRegT = top, _visRegB = bottom)
+            double normTop = (_visRegT - yVis) / spanH;
+            if (normTop <= 0.01 || normTop >= 0.99) continue;
+            double yPx = normTop * imgH;
+            int splitIdx = i;
+
+            var line = new Line
+            {
+                X1 = 0, X2 = imgW, Y1 = yPx, Y2 = yPx,
+                Stroke = rowBrush, StrokeThickness = 1.5, StrokeDashArray = [4, 2], IsHitTestVisible = false
+            };
+            _splitterCanvas.Children.Add(line);
+
+            var handle = new Border
+            {
+                Width = 10, Height = 10, CornerRadius = new CornerRadius(5),
+                Background = rowBrush, BorderBrush = Brushes.White, BorderThickness = new Thickness(1),
+                Cursor = Cursors.SizeNS, ToolTip = "Drag up/down to move row divider • Right-click to remove"
+            };
+            Canvas.SetLeft(handle, -5);
+            Canvas.SetTop(handle, yPx - 5);
+
+            var hitZone = new Rectangle
+            {
+                Width = imgW + 6, Height = 10, Fill = hitBrush,
+                Cursor = Cursors.SizeNS, ToolTip = "Drag to move row split • Right-click to remove"
+            };
+            Canvas.SetLeft(hitZone, -4);
+            Canvas.SetTop(hitZone, yPx - 5);
+
+            void OnRowDown(object s, MouseButtonEventArgs e)
+            {
+                PushUndoSnapshot();
+                _draggingRowSplitIdx = splitIdx;
+                _draggingColSplitIdx = -1;
+                _rowSplitsCustomized = true;
+                _splitterCanvas.CaptureMouse();
+                e.Handled = true;
+            }
+            void OnRowRight(object s, MouseButtonEventArgs e)
+            {
+                if (splitIdx >= 0 && splitIdx < _customSplitsVisualY.Count)
+                {
+                    PushUndoSnapshot();
+                    _customSplitsVisualY.RemoveAt(splitIdx);
+                    _rowSplitsCustomized = _customSplitsVisualY.Count > 0;
+                    RedrawSplitterOverlay();
+                    _ = ReextractAsync(useCustomSplits: _customSplitsVisualX.Count > 0 || _rowSplitsCustomized);
+                }
+                e.Handled = true;
+            }
+
+            handle.MouseLeftButtonDown += OnRowDown;
+            handle.MouseRightButtonDown += OnRowRight;
+            hitZone.MouseLeftButtonDown += OnRowDown;
+            hitZone.MouseRightButtonDown += OnRowRight;
 
             _splitterCanvas.Children.Add(hitZone);
             _splitterCanvas.Children.Add(handle);
@@ -648,22 +826,74 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         _ = ReextractAsync(useCustomSplits: true);
     }
 
+    private void RowRulerStrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_cropImage is null || _cropImage.ActualHeight < 10) return;
+        double yPx = e.GetPosition(_cropImage).Y;
+        double normTop = Math.Clamp(yPx / _cropImage.ActualHeight, 0.03, 0.97);
+        double yVis = _visRegT - normTop * Math.Max(1.0, _visRegT - _visRegB);
+
+        PushUndoSnapshot();
+        _customSplitsVisualY.Add(yVis);
+        _customSplitsVisualY.Sort((a, b) => b.CompareTo(a));
+        _rowSplitsCustomized = true;
+        RedrawSplitterOverlay();
+        _ = ReextractAsync(useCustomSplits: true);
+    }
+
     private void SplitterCanvas_MouseMove(object sender, MouseEventArgs e)
     {
-        if (_draggingSplitIdx < 0 || _draggingSplitIdx >= _customSplitsVisualX.Count || _cropImage is null || _cropImage.ActualWidth < 10)
-            return;
-        double xPx = e.GetPosition(_cropImage).X;
-        double norm = Math.Clamp(xPx / _cropImage.ActualWidth, 0.02, 0.98);
-        _customSplitsVisualX[_draggingSplitIdx] = _visRegL + norm * Math.Max(1.0, _visRegR - _visRegL);
-        RedrawSplitterOverlay();
+        if (_cropImage is null) return;
+        if (_draggingColSplitIdx >= 0 && _draggingColSplitIdx < _customSplitsVisualX.Count && _cropImage.ActualWidth >= 10)
+        {
+            double xPx = e.GetPosition(_cropImage).X;
+            double norm = Math.Clamp(xPx / _cropImage.ActualWidth, 0.02, 0.98);
+            _customSplitsVisualX[_draggingColSplitIdx] = _visRegL + norm * Math.Max(1.0, _visRegR - _visRegL);
+            RedrawSplitterOverlay();
+        }
+        else if (_draggingRowSplitIdx >= 0 && _draggingRowSplitIdx < _customSplitsVisualY.Count && _cropImage.ActualHeight >= 10)
+        {
+            double yPx = e.GetPosition(_cropImage).Y;
+            double normTop = Math.Clamp(yPx / _cropImage.ActualHeight, 0.02, 0.98);
+            _customSplitsVisualY[_draggingRowSplitIdx] = _visRegT - normTop * Math.Max(1.0, _visRegT - _visRegB);
+            RedrawSplitterOverlay();
+        }
     }
 
     private void SplitterCanvas_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (_draggingSplitIdx < 0) return;
-        _draggingSplitIdx = -1;
+        if (_draggingColSplitIdx < 0 && _draggingRowSplitIdx < 0) return;
+        _draggingColSplitIdx = -1;
+        _draggingRowSplitIdx = -1;
         _splitterCanvas?.ReleaseMouseCapture();
         _customSplitsVisualX.Sort();
+        _customSplitsVisualY.Sort((a, b) => b.CompareTo(a));
+        RedrawSplitterOverlay();
+        _ = ReextractAsync(useCustomSplits: true);
+    }
+
+    private void AddRowSplitAtWidestGap()
+    {
+        double spanH = Math.Max(1.0, _visRegT - _visRegB);
+        var pts = new List<double> { _visRegT };
+        pts.AddRange(_customSplitsVisualY.OrderByDescending(y => y));
+        pts.Add(_visRegB);
+
+        double bestGap = 0;
+        double bestMid = _visRegT - spanH * 0.5;
+        for (int i = 0; i < pts.Count - 1; i++)
+        {
+            double g = pts[i] - pts[i + 1];
+            if (g > bestGap)
+            {
+                bestGap = g;
+                bestMid = (pts[i] + pts[i + 1]) * 0.5;
+            }
+        }
+        PushUndoSnapshot();
+        _customSplitsVisualY.Add(bestMid);
+        _customSplitsVisualY.Sort((a, b) => b.CompareTo(a));
+        _rowSplitsCustomized = true;
         RedrawSplitterOverlay();
         _ = ReextractAsync(useCustomSplits: true);
     }
@@ -713,8 +943,11 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         int ocrDpi = (_modeCombo?.SelectedIndex ?? 0) == 4 ? 300 : 220;
         bool mergeWrapped = _chkMergeWrapped?.IsChecked ?? true;
         double rowTol = _rowTolSlider?.Value ?? 1.0;
-        double[]? splits = useCustomSplits && _customSplitsVisualX.Count > 0
+        double[]? colSplits = useCustomSplits && _customSplitsVisualX.Count > 0
             ? [.. _customSplitsVisualX.OrderBy(x => x)]
+            : null;
+        double[]? rowSplits = useCustomSplits && _rowSplitsCustomized && _customSplitsVisualY.Count > 0
+            ? [.. _customSplitsVisualY.OrderByDescending(y => y)]
             : null;
 
         _statusText.Text = mode == TableSnipExtractionMode.ForceOcr
@@ -723,7 +956,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
 
         try
         {
-            var opts = new TableSnipOptions(mode, UseOcrForScanned: true, MergeWrappedRows: mergeWrapped, RowToleranceScale: rowTol, OcrDpi: ocrDpi, CustomColumnSplitsVisualX: splits);
+            var opts = new TableSnipOptions(mode, UseOcrForScanned: true, MergeWrappedRows: mergeWrapped, RowToleranceScale: rowTol, OcrDpi: ocrDpi, CustomColumnSplitsVisualX: colSplits, CustomRowSplitsVisualY: rowSplits);
             TableSnipResult updated = await PdfConverterService.ExtractRegionTableAsync(_engine, _pageIndex, _pdfRect, opts, ct);
             if (ct.IsCancellationRequested) return;
 
@@ -733,11 +966,24 @@ public sealed class TableSnipPreviewDialog : FluentWindow
                 _visRegL = updated.VisualRegionLeft;
                 _visRegR = updated.VisualRegionRight;
             }
+            if (updated.VisualRegionTop > updated.VisualRegionBottom)
+            {
+                _visRegB = updated.VisualRegionBottom;
+                _visRegT = updated.VisualRegionTop;
+            }
             if (!useCustomSplits)
             {
                 _customSplitsVisualX = updated.DetectedColumnSplitsX is { Length: > 0 }
                     ? [.. updated.DetectedColumnSplitsX]
                     : [];
+                _customSplitsVisualY = updated.DetectedRowSplitsY is { Length: > 0 }
+                    ? [.. updated.DetectedRowSplitsY]
+                    : [];
+                _rowSplitsCustomized = false;
+            }
+            else if (!_rowSplitsCustomized && updated.DetectedRowSplitsY is { Length: > 0 })
+            {
+                _customSplitsVisualY = [.. updated.DetectedRowSplitsY];
             }
 
             _suppressReextract = true;
@@ -746,13 +992,13 @@ public sealed class TableSnipPreviewDialog : FluentWindow
 
             LoadSnipIntoGrid(updated, resetHeaders: true);
             RedrawSplitterOverlay();
-            _statusText.Text = $"Updated: {updated.RowCount} rows × {updated.ColCount} cols ({updated.DetectionMode})";
+            _statusText.Text = $"Updated: {updated.RowCount} rows × {updated.ColCount} columns";
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
         catch (Exception ex)
         {
             AppLogger.Warn("Convert", "Snip studio re-extract failed", ex.Message);
-            _statusText.Text = $"Re-extract failed: {ex.Message}";
+            _statusText.Text = $"Re-extract failed: {ex.Plain()}";
         }
     }
 
@@ -796,7 +1042,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         }
 
         _grid.ItemsSource = dt.DefaultView;
-        _metaPillText.Text = $"{rows.Count} rows × {cols} cols • {_currentSnip.DetectionMode}";
+        _metaPillText.Text = $"{rows.Count} rows × {cols} columns";
     }
 
     private List<string[]> ReadCurrentRows()
@@ -855,7 +1101,9 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             [.. _colHeaders],
             _chkHeader.IsChecked == true,
             (bool[])_currentSnip.NumericColumns.Clone(),
-            [.. _customSplitsVisualX]));
+            [.. _customSplitsVisualX],
+            [.. _customSplitsVisualY],
+            _rowSplitsCustomized));
         _redoStack.Clear();
         UpdateUndoRedoButtons();
     }
@@ -870,7 +1118,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     {
         if (_undoStack.Count == 0) return;
         var curRows = ReadCurrentRows().Select(r => (string[])r.Clone()).ToList();
-        _redoStack.Push(new GridSnapshot(curRows, [.. _colHeaders], _chkHeader.IsChecked == true, (bool[])_currentSnip.NumericColumns.Clone(), [.. _customSplitsVisualX]));
+        _redoStack.Push(new GridSnapshot(curRows, [.. _colHeaders], _chkHeader.IsChecked == true, (bool[])_currentSnip.NumericColumns.Clone(), [.. _customSplitsVisualX], [.. _customSplitsVisualY], _rowSplitsCustomized));
         GridSnapshot snap = _undoStack.Pop();
         ApplySnapshot(snap);
         _statusText.Text = "Undid last change";
@@ -880,7 +1128,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     {
         if (_redoStack.Count == 0) return;
         var curRows = ReadCurrentRows().Select(r => (string[])r.Clone()).ToList();
-        _undoStack.Push(new GridSnapshot(curRows, [.. _colHeaders], _chkHeader.IsChecked == true, (bool[])_currentSnip.NumericColumns.Clone(), [.. _customSplitsVisualX]));
+        _undoStack.Push(new GridSnapshot(curRows, [.. _colHeaders], _chkHeader.IsChecked == true, (bool[])_currentSnip.NumericColumns.Clone(), [.. _customSplitsVisualX], [.. _customSplitsVisualY], _rowSplitsCustomized));
         GridSnapshot snap = _redoStack.Pop();
         ApplySnapshot(snap);
         _statusText.Text = "Redid change";
@@ -890,7 +1138,9 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     {
         _colHeaders = [.. snap.ColHeaders];
         _chkHeader.IsChecked = snap.HasHeader;
-        _customSplitsVisualX = [.. snap.CustomSplits];
+        _customSplitsVisualX = [.. snap.CustomSplitsX];
+        _customSplitsVisualY = [.. snap.CustomSplitsY];
+        _rowSplitsCustomized = snap.RowSplitsCustomized;
         _currentSnip = _currentSnip with { Rows = snap.Rows, RowCount = snap.Rows.Count, ColCount = _colHeaders.Count, NumericColumns = snap.NumericCols };
         BindRowsToGrid(snap.Rows, _colHeaders);
         RedrawSplitterOverlay();
@@ -900,12 +1150,26 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     private void ResetToInitial()
     {
         PushUndoSnapshot();
-        _currentSnip = _initialSnip;
-        _customSplitsVisualX = _initialSnip.DetectedColumnSplitsX is { Length: > 0 } ? [.. _initialSnip.DetectedColumnSplitsX] : [];
-        _chkHeader.IsChecked = _initialSnip.HasHeaderRow;
+        _suppressReextract = true;
+        try
+        {
+            _currentSnip = _initialSnip;
+            _customSplitsVisualX = _initialSnip.DetectedColumnSplitsX is { Length: > 0 } ? [.. _initialSnip.DetectedColumnSplitsX] : [];
+            _customSplitsVisualY = _initialSnip.DetectedRowSplitsY is { Length: > 0 } ? [.. _initialSnip.DetectedRowSplitsY] : [];
+            _rowSplitsCustomized = false;
+            _chkHeader.IsChecked = _initialSnip.HasHeaderRow;
+            if (_modeCombo is not null) _modeCombo.SelectedIndex = 0;
+            if (_chkMergeWrapped is not null) _chkMergeWrapped.IsChecked = true;
+            if (_rowTolSlider is not null) _rowTolSlider.Value = 1.0;
+            if (_rowTolLabel is not null) _rowTolLabel.Text = "Row height: 1.0x";
+        }
+        finally
+        {
+            _suppressReextract = false;
+        }
         LoadSnipIntoGrid(_initialSnip, resetHeaders: true);
         RedrawSplitterOverlay();
-        _statusText.Text = "Reset to original auto-detected table";
+        _statusText.Text = "Reset to original auto-detected table & layout";
     }
 
     // --- Row Actions ---
@@ -931,7 +1195,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         for (int i = sel.Count - 1; i >= 0; i--)
             rows.RemoveAt(sel[i]);
         BindRowsToGrid(rows, _colHeaders);
-        _statusText.Text = $"Deleted {sel.Count} row(s)";
+        _statusText.Text = $"Deleted {Words.N(sel.Count, "row")}";
     }
 
     private void MergeSelectedRows()
@@ -1005,12 +1269,12 @@ public sealed class TableSnipPreviewDialog : FluentWindow
 
         if (expandedCount == 0)
         {
-            _statusText.Text = "No multi-line cells found in selected row(s)";
+            _statusText.Text = "No multi-line cells found in the selected rows";
             return;
         }
         PushUndoSnapshot();
         BindRowsToGrid(newRows, _colHeaders);
-        _statusText.Text = $"Expanded {expandedCount} multi-line row(s) into {newRows.Count} total rows";
+        _statusText.Text = $"Expanded {Words.N(expandedCount, "multi-line row")} into {newRows.Count} total rows";
     }
 
     private void PromoteSelectedRowToHeader()
@@ -1031,6 +1295,22 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         _statusText.Text = "Promoted selected row to Header Row";
     }
 
+    /// <summary>Selects a row, or one cell of it, after the table was filled again.</summary>
+    internal void SelectCell(int row, int? column)
+    {
+        _grid.UpdateLayout();
+        if (row >= _grid.Items.Count) return;
+        _grid.UnselectAllCells();
+        if (column is not { } c) { _grid.SelectedIndex = row; return; }
+        if (_grid.Columns.FirstOrDefault(x => x.DisplayIndex == c) is not { } at) return;
+        var cell = new DataGridCellInfo(_grid.Items[row], at);
+        _grid.CurrentCell = cell;
+        _grid.SelectedCells.Add(cell);
+    }
+
+    private bool CanMoveRow(int delta)
+        => _grid?.ItemsSource is DataView { Table: { } all } && GetSelectedRowIndices() is [var row] && row + delta >= 0 && row + delta < all.Rows.Count;
+
     private void MoveSelectedRow(int delta)
     {
         var rows = ReadCurrentRows();
@@ -1038,10 +1318,11 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         if (sel.Count != 1) { _statusText.Text = "Select a single row to move"; return; }
         int idx = sel[0];
         int dest = idx + delta;
-        if (dest < 0 || dest >= rows.Count) return;
+        if (dest < 0 || dest >= rows.Count) { _statusText.Text = delta < 0 ? "This is the first row already" : "This is the last row already"; return; }
         PushUndoSnapshot();
         (rows[idx], rows[dest]) = (rows[dest], rows[idx]);
         BindRowsToGrid(rows, _colHeaders);
+        SelectCell(dest, null); // so that pressing again moves the same row on
         _statusText.Text = $"Moved row {idx + 1} to {dest + 1}";
     }
 
@@ -1059,7 +1340,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         }
         if (cleaned.Count == 0) cleaned.Add(new string[Math.Max(1, _colHeaders.Count)]);
         BindRowsToGrid(cleaned, _colHeaders);
-        _statusText.Text = removed > 0 ? $"Removed {removed} empty row(s) and trimmed cells" : "Trimmed whitespace across all cells";
+        _statusText.Text = removed > 0 ? $"Removed {Words.N(removed, "empty row")} and trimmed cells" : "Trimmed whitespace across all cells";
     }
 
     // --- Column Actions ---
@@ -1153,7 +1434,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     {
         int colIdx = GetActiveColumnIndex();
         int dest = colIdx + delta;
-        if (dest < 0 || dest >= _colHeaders.Count) return;
+        if (dest < 0 || dest >= _colHeaders.Count) { _statusText.Text = delta < 0 ? "This is the first column already" : "This is the last column already"; return; }
         var rows = ReadCurrentRows();
         PushUndoSnapshot();
         (_colHeaders[colIdx], _colHeaders[dest]) = (_colHeaders[dest], _colHeaders[colIdx]);
@@ -1162,6 +1443,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             (rows[r][colIdx], rows[r][dest]) = (rows[r][dest], rows[r][colIdx]);
         }
         BindRowsToGrid(rows, _colHeaders);
+        SelectCell(0, dest);
         _statusText.Text = $"Moved column {colIdx + 1} to {dest + 1}";
     }
 
@@ -1256,12 +1538,12 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             LastActionToast = $"Saved table to {Path.GetFileName(sfd.FileName)}";
             _statusText.Text = $"Saved: {Path.GetFileName(sfd.FileName)}";
             if (MessageBox.Show(this, $"Saved formatted Word table to:\n{sfd.FileName}\n\nOpen it now?", "Table Saved", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
-                Process.Start(new ProcessStartInfo(sfd.FileName) { UseShellExecute = true });
+                Outside.Start(new ProcessStartInfo(sfd.FileName) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
             AppLogger.Error("Convert", "SaveAsWordDocx failed", ex);
-            MessageBox.Show(this, $"Could not save Word file: {ex.Message}", "Table Snip Studio", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Could not save Word file: {ex.Plain()}", "Table", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -1283,12 +1565,12 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             LastActionToast = $"Saved Excel workbook to {Path.GetFileName(sfd.FileName)}";
             _statusText.Text = $"Saved: {Path.GetFileName(sfd.FileName)}";
             if (MessageBox.Show(this, $"Saved Excel workbook to:\n{sfd.FileName}\n\nOpen it now?", "Table Saved", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
-                Process.Start(new ProcessStartInfo(sfd.FileName) { UseShellExecute = true });
+                Outside.Start(new ProcessStartInfo(sfd.FileName) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
             AppLogger.Error("Convert", "SaveAsExcelXlsx failed", ex);
-            MessageBox.Show(this, $"Could not save Excel file: {ex.Message}", "Table Snip Studio", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Could not save Excel file: {ex.Plain()}", "Table", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -1313,10 +1595,10 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         catch (Exception ex)
         {
             AppLogger.Error("Convert", "SaveAsCsv failed", ex);
-            MessageBox.Show(this, $"Could not save CSV file: {ex.Message}", "Table Snip Studio", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Could not save CSV file: {ex.Plain()}", "Table", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
     private static string FormatMetaText(TableSnipResult snip)
-        => $"{snip.RowCount} rows × {snip.ColCount} cols • {snip.DetectionMode}";
+        => $"{snip.RowCount} rows × {snip.ColCount} columns";
 }

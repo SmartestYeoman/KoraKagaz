@@ -49,7 +49,8 @@ public sealed record PdfPageLinkInfo(
     bool IsExternalUrl,
     string TargetLabel,
     string? Url = null,
-    int TargetPageIndex = -1);
+    int TargetPageIndex = -1,
+    double TargetY = double.NaN);
 
 public enum PdfAnnotKind
 {
@@ -101,7 +102,9 @@ public sealed record CompressionPreview(
     long EstimatedTotalBytes,
     string Summary,
     string OriginalCaption,
-    string CompressedCaption);
+    string CompressedCaption,
+    byte[]? CompressedPdfBytes = null,
+    bool IsExactResult = true);
 
 public sealed record HeaderFooterOptions(
     string HeaderLeft,
@@ -119,7 +122,17 @@ public sealed record HeaderFooterOptions(
     float FontSizePt = 9.5f,
     double MarginPt = 24.0,
     Color? TextColor = null,
-    string SourceFileName = "");
+    string SourceFileName = "",
+    int TotalPages = 0)
+{
+    /// <summary>The same options for a PDF that has only this page of the document, for a preview. Null when the page is not chosen.</summary>
+    public HeaderFooterOptions? ForPageAlone(int page, int totalPages)
+    {
+        List<int> chosen = [.. PageIndices.Distinct().Order()];
+        int at = chosen.IndexOf(page);
+        return at < 0 ? null : this with { PageIndices = [0], StartPageNumber = StartPageNumber + at, BatesStart = BatesStart + at, TotalPages = totalPages };
+    }
+}
 
 public sealed record WatermarkOptions(
     string Text,
@@ -141,6 +154,8 @@ public static partial class PdfOperations
             return Enumerable.Range(0, totalPages).ToList();
         }
 
+        // As typed on an Indian keyboard, or copied from a text: Hindi and other digits, long dashes
+        expression = string.Concat(expression.Select(c => char.IsDigit(c) ? (char)('0' + (int)char.GetNumericValue(c)) : c is '\u2010' or '\u2011' or '\u2012' or '\u2013' or '\u2014' or '\u2212' ? '-' : c));
         var indices = new List<int>();
         foreach (string rawPart in expression.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries))
         {
@@ -174,15 +189,23 @@ public static partial class PdfOperations
         }
 
         if (indices.Count == 0)
-            throw new FormatException("No valid page numbers found in range.");
+            throw new FormatException("Write the pages like 1-3, 5.");
         return indices;
+    }
+
+    /// <summary>The same for a box somebody is typing in: null while it makes no sense, with the reason.</summary>
+    public static List<int>? TryParsePageRanges(string? expression, int totalPages, out string reason)
+    {
+        try { reason = ""; return ParsePageRanges(expression, totalPages); }
+        catch (FormatException ex) { reason = ex.Message; return null; }
     }
 
     public static List<(string Label, List<int> Pages)> ParseRangeGroups(string expression, int totalPages)
     {
         if (totalPages <= 0) return [];
         var groups = new List<(string, List<int>)>();
-        foreach (string raw in expression.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries))
+        // "1-3, 5; 6-8" makes two files, "1-3, 5" without a semicolon also two
+        foreach (string raw in expression.Split(expression.Contains(';') ? ';' : ',', StringSplitOptions.RemoveEmptyEntries))
         {
             string token = raw.Trim();
             if (token.Length == 0) continue;
@@ -204,7 +227,7 @@ public static partial class PdfOperations
         if (!int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out int page) ||
             page < 1 || page > totalPages)
         {
-            throw new FormatException($"Invalid page number '{token}' (document has {totalPages} pages).");
+            throw new FormatException(int.TryParse(token, out _) ? $"There is no page {token}. The file has {(totalPages == 1 ? "1 page" : $"{totalPages} pages")}." : $"'{token}' is not a page number. Write it like 1-3, 5.");
         }
         return page;
     }
@@ -216,7 +239,7 @@ public static partial class PdfOperations
     private sealed class PdfiumDocHandle : IDisposable
     {
         public IntPtr Doc { get; private set; }
-        private IntPtr _mem;
+        private SafeHGlobalBuffer? _mem;
         public int PageCount { get; }
 
         public PdfiumDocHandle(byte[] data, string? password)
@@ -224,18 +247,22 @@ public static partial class PdfOperations
             if (data.Length == 0)
                 throw new InvalidDataException("PDF file is empty.");
 
-            _mem = Marshal.AllocHGlobal(data.Length);
+            Load(QpdfPageTree.ForEditing(data, password), password);
+            PageCount = PdfiumNative.FPDF_GetPageCount(Doc);
+        }
+
+        private void Load(byte[] data, string? password)
+        {
+            _mem = SafeHGlobalBuffer.FromBytes(data);
             try
             {
-                Marshal.Copy(data, 0, _mem, data.Length);
-                Doc = PdfiumNative.FPDF_LoadMemDocument(_mem, data.Length, password);
+                Doc = PdfiumNative.FPDF_LoadMemDocument(_mem.Pointer, data.Length, password);
                 if (Doc == IntPtr.Zero)
                 {
                     uint err = PdfiumNative.FPDF_GetLastError();
                     if (err == 4) throw new PdfPasswordRequiredException();
                     throw new InvalidDataException($"PDFium could not load PDF (error {err}).");
                 }
-                PageCount = PdfiumNative.FPDF_GetPageCount(Doc);
             }
             catch
             {
@@ -244,18 +271,18 @@ public static partial class PdfOperations
             }
         }
 
+        ~PdfiumDocHandle()
+        {
+            if (Doc != IntPtr.Zero && PdfiumLifetime.IsInitialized)
+                lock (PdfiumNative.SyncRoot) { if (Doc != IntPtr.Zero) { PdfiumNative.FPDF_CloseDocument(Doc); Doc = IntPtr.Zero; } }
+            _mem?.Dispose(); _mem = null;
+        }
+
         public void Dispose()
         {
-            if (Doc != IntPtr.Zero)
-            {
-                PdfiumNative.FPDF_CloseDocument(Doc);
-                Doc = IntPtr.Zero;
-            }
-            if (_mem != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(_mem);
-                _mem = IntPtr.Zero;
-            }
+            if (Doc != IntPtr.Zero) { PdfiumNative.FPDF_CloseDocument(Doc); Doc = IntPtr.Zero; }
+            if (_mem is not null) { _mem.Dispose(); _mem = null; }
+            GC.SuppressFinalize(this);
         }
     }
 
@@ -282,6 +309,44 @@ public static partial class PdfOperations
         return ms.ToArray();
     }
 
+    /// <summary>The chosen pages with everything that belongs to them. PDFium's plain page copy is only the way out for damaged structures.</summary>
+    private static byte[] ComposePages(byte[] pdfBytes, string? password, IReadOnlyList<int> pages, bool keepAttachments, byte[]? prepared = null, CancellationToken ct = default)
+    {
+        try
+        {
+            byte[] result = PdfComposer.Compose([prepared ?? PdfComposer.Prepare(pdfBytes, password)], [.. pages.Select(p => new PagePick(0, p))], keepAttachments, ct);
+            VerifyComposed(result, pages.Count);
+            return result;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppLogger.Warn("Organize", "Pages were copied without bookmarks, links and form data because the document structure is unusual", ex.Message);
+            lock (PdfiumNative.SyncRoot)
+            {
+                using var src = new PdfiumDocHandle(pdfBytes, password);
+                return ImportPagesToCleanPdfLocked(src.Doc, [.. pages]);
+            }
+        }
+    }
+
+    private static byte[]? TryPrepare(byte[] pdfBytes, string? password)
+    {
+        try { return PdfComposer.Prepare(pdfBytes, password); }
+        catch (InvalidDataException) { return null; /* ComposePages reports it and takes the plain copy */ }
+    }
+
+    private static void VerifyComposed(byte[] pdf, int pages)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var check = new PdfiumDocHandle(pdf, null);
+            if (check.PageCount != pages) throw new InvalidDataException($"Expected {pages} pages, got {check.PageCount}.");
+            IntPtr first = PdfiumNative.FPDF_LoadPage(check.Doc, 0);
+            if (first == IntPtr.Zero) throw new InvalidDataException("The first page does not load.");
+            PdfiumNative.FPDF_ClosePage(first);
+        }
+    }
+
     private static byte[] ImportPagesToCleanPdfLocked(IntPtr srcDoc, int[] pageIndices)
     {
         IntPtr dest = PdfiumNative.FPDF_CreateNewDocument();
@@ -304,23 +369,24 @@ public static partial class PdfOperations
     // Organize Pages (100% Native Lossless Vector via PDFium)
     // -----------------------------------------------------------------------
 
-    public static byte[] ReorderPages(byte[] pdfBytes, string? password, int fromIndex, int toIndex)
+    public static byte[] ReorderPages(byte[] pdfBytes, string? password, int fromIndex, int toIndex) => MovePages(pdfBytes, password, [fromIndex], fromIndex, toIndex);
+
+    /// <summary>Moves pages together to the place of another one: before it, or after it when they come from the front. <paramref name="fromIndex"/> is the page that was pulled.</summary>
+    public static byte[] MovePages(byte[] pdfBytes, string? password, IReadOnlyCollection<int> pages, int fromIndex, int toIndex)
     {
         var sw = Stopwatch.StartNew();
         lock (PdfiumNative.SyncRoot)
         {
             using var src = new PdfiumDocHandle(pdfBytes, password);
             int count = src.PageCount;
-            if (fromIndex < 0 || fromIndex >= count || toIndex < 0 || toIndex >= count || fromIndex == toIndex)
+            if (fromIndex < 0 || fromIndex >= count || toIndex < 0 || toIndex >= count || pages.Contains(toIndex) || pages.Any(p => p < 0 || p >= count))
                 return pdfBytes;
 
-            var order = Enumerable.Range(0, count).ToList();
-            int moved = order[fromIndex];
-            order.RemoveAt(fromIndex);
-            order.Insert(toIndex, moved);
+            List<int> moved = [.. pages.Distinct().Order()], order = [.. Enumerable.Range(0, count).Except(moved)];
+            order.InsertRange(order.IndexOf(toIndex) + (fromIndex < toIndex ? 1 : 0), moved);
 
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, [.. order]);
-            AppLogger.Action("Organize", $"Reordered page {fromIndex + 1} -> {toIndex + 1} (vector) in {sw.ElapsedMilliseconds}ms");
+            byte[] result = ComposePages(pdfBytes, password, order, keepAttachments: true);
+            AppLogger.Action("Organize", $"Moved {moved.Count} page(s) from {fromIndex + 1} -> {toIndex + 1} (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
     }
@@ -367,7 +433,7 @@ public static partial class PdfOperations
                 throw new ArgumentOutOfRangeException(nameof(pageIndex));
 
             int[] keep = Enumerable.Range(0, src.PageCount).Where(i => i != pageIndex).ToArray();
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, keep);
+            byte[] result = ComposePages(pdfBytes, password, keep, keepAttachments: true);
             AppLogger.Action("Organize", $"Deleted page {pageIndex + 1} (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
@@ -418,7 +484,7 @@ public static partial class PdfOperations
             if (keep.Length == 0)
                 throw new InvalidOperationException("Cannot delete all pages in a PDF. Keep at least 1 page.");
             if (keep.Length == src.PageCount) return pdfBytes;
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, keep);
+            byte[] result = ComposePages(pdfBytes, password, keep, keepAttachments: true);
             AppLogger.Action("Organize", $"Deleted {src.PageCount - keep.Length} page(s) (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
@@ -440,7 +506,7 @@ public static partial class PdfOperations
                 if (toDup.Contains(i)) { order.Add(i); added++; }
             }
             if (added == 0) return pdfBytes;
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, [.. order]);
+            byte[] result = ComposePages(pdfBytes, password, order, keepAttachments: true);
             AppLogger.Action("Organize", $"Duplicated {added} page(s) (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
@@ -474,8 +540,8 @@ public static partial class PdfOperations
             IntPtr blankPage = PdfiumNative.FPDFPage_New(src.Doc, clampedIdx, w, h);
             if (blankPage == IntPtr.Zero)
                 throw new InvalidOperationException("PDFium failed to create a blank page.");
-            PdfiumNative.FPDFPage_GenerateContent(blankPage);
-            PdfiumNative.FPDF_ClosePage(blankPage);
+            try { PdfiumNative.FPDFPage_GenerateContent(blankPage); }
+            finally { PdfiumNative.FPDF_ClosePage(blankPage); }
 
             byte[] result = SavePdfiumDocLocked(src.Doc);
             AppLogger.Action("Organize", $"Inserted blank page at index {clampedIdx} ({w:0.#}x{h:0.#} pt, vector) in {sw.ElapsedMilliseconds}ms");
@@ -491,7 +557,7 @@ public static partial class PdfOperations
             using var src = new PdfiumDocHandle(pdfBytes, password);
             if (src.PageCount < 2) return pdfBytes;
             int[] rev = Enumerable.Range(0, src.PageCount).Reverse().ToArray();
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, rev);
+            byte[] result = ComposePages(pdfBytes, password, rev, keepAttachments: true);
             AppLogger.Action("Organize", $"Reversed {src.PageCount} pages (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
@@ -560,7 +626,7 @@ public static partial class PdfOperations
             if (valid.Length == 0)
                 throw new InvalidOperationException("No valid pages were extracted.");
 
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, valid);
+            byte[] result = ComposePages(pdfBytes, password, valid, keepAttachments: false);
             AppLogger.Action("Organize", $"Extracted {valid.Length} page(s) (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
@@ -572,41 +638,20 @@ public static partial class PdfOperations
 
     public static byte[] Merge(IReadOnlyList<MergeSource> sources, CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
         if (sources.Count == 0)
             throw new ArgumentException("Add at least one PDF to merge.");
-
-        lock (PdfiumNative.SyncRoot)
+        var plan = new List<MergePageSpec>();
+        for (int i = 0; i < sources.Count; i++)
         {
-            IntPtr dest = PdfiumNative.FPDF_CreateNewDocument();
-            if (dest == IntPtr.Zero)
-                throw new InvalidOperationException("PDFium failed to create merged document.");
-            try
+            ct.ThrowIfCancellationRequested();
+            lock (PdfiumNative.SyncRoot)
             {
-                int cursor = 0;
-                foreach (MergeSource item in sources)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    using var src = new PdfiumDocHandle(item.Bytes, item.Password);
-                    int[] indices = [.. ParsePageRanges(item.PageRange, src.PageCount)];
-                    if (indices.Length == 0) continue;
-                    if (!PdfiumNative.FPDF_ImportPagesByIndex(dest, src.Doc, indices, (uint)indices.Length, cursor))
-                        throw new InvalidOperationException($"Failed to import pages from '{item.DisplayName}'.");
-                    cursor += indices.Length;
-                }
-
-                if (cursor == 0)
-                    throw new InvalidOperationException("Merged document has no pages.");
-
-                byte[] result = SavePdfiumDocLocked(dest);
-                AppLogger.Action("Merge", $"Merged {sources.Count} file(s) -> {cursor} pages ({result.Length / 1024} KB, vector) in {sw.ElapsedMilliseconds}ms");
-                return result;
-            }
-            finally
-            {
-                PdfiumNative.FPDF_CloseDocument(dest);
+                using var src = new PdfiumDocHandle(sources[i].Bytes, sources[i].Password);
+                foreach (int p in ParsePageRanges(sources[i].PageRange, src.PageCount)) plan.Add(new MergePageSpec(i, p));
             }
         }
+        if (plan.Count == 0) throw new InvalidOperationException("Merged document has no pages.");
+        return MergePages(sources, plan, null, ct);
     }
 
     /// <summary>Merges an explicit per-page plan (cross-file page order + optional 90° rotations) 100% vector via PDFium.</summary>
@@ -619,6 +664,27 @@ public static partial class PdfOperations
         var sw = Stopwatch.StartNew();
         if (sources.Count == 0 || pagePlan.Count == 0)
             throw new ArgumentException("Select at least one page to merge.");
+
+        try
+        {
+            progress?.Report((0, pagePlan.Count, $"Reading {Words.N(sources.Count, "file")}..."));
+            var prepared = new byte[sources.Count][];
+            foreach (int s in pagePlan.Select(p => p.SourceIndex).Where(s => s >= 0 && s < sources.Count).Distinct())
+            {
+                ct.ThrowIfCancellationRequested();
+                prepared[s] = PdfComposer.Prepare(sources[s].Bytes, sources[s].Password);
+            }
+            progress?.Report((pagePlan.Count / 2, pagePlan.Count, $"Merging {pagePlan.Count} pages..."));
+            byte[] composed = PdfComposer.Compose(prepared, [.. pagePlan.Select(p => new PagePick(p.SourceIndex, p.PageIndex, p.RotationDeltaDegrees))], keepAttachments: true, ct);
+            VerifyComposed(composed, pagePlan.Count);
+            progress?.Report((pagePlan.Count, pagePlan.Count, "Merged"));
+            AppLogger.Action("Merge", $"Merged {pagePlan.Count} pages from {sources.Count} file(s) ({composed.Length / 1024} KB) in {sw.ElapsedMilliseconds}ms");
+            return composed;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppLogger.Warn("Merge", "Pages were copied without bookmarks, links and form data because a document structure is unusual", ex.Message);
+        }
 
         lock (PdfiumNative.SyncRoot)
         {
@@ -681,7 +747,7 @@ public static partial class PdfOperations
         }
     }
 
-    public static List<SplitPart> SplitByRanges(byte[] pdfBytes, string? password, string rangeExpression)
+    public static List<SplitPart> SplitByRanges(byte[] pdfBytes, string? password, string rangeExpression, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         lock (PdfiumNative.SyncRoot)
@@ -689,10 +755,12 @@ public static partial class PdfOperations
             using var src = new PdfiumDocHandle(pdfBytes, password);
             var groups = ParseRangeGroups(rangeExpression, src.PageCount);
             var parts = new List<SplitPart>(groups.Count);
+            byte[]? prepared = TryPrepare(pdfBytes, password);
 
             foreach ((string label, List<int> pages) in groups)
             {
-                byte[] chunk = ImportPagesToCleanPdfLocked(src.Doc, [.. pages]);
+                ct.ThrowIfCancellationRequested();
+                byte[] chunk = ComposePages(pdfBytes, password, pages, keepAttachments: false, prepared, ct);
                 parts.Add(new SplitPart(label, chunk, pages.Count));
             }
             AppLogger.Action("Split", $"SplitByRanges('{rangeExpression}') -> {parts.Count} part(s) (vector) in {sw.ElapsedMilliseconds}ms");
@@ -700,7 +768,7 @@ public static partial class PdfOperations
         }
     }
 
-    public static List<SplitPart> SplitEveryNPages(byte[] pdfBytes, string? password, int pagesPerChunk)
+    public static List<SplitPart> SplitEveryNPages(byte[] pdfBytes, string? password, int pagesPerChunk, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         if (pagesPerChunk < 1)
@@ -710,12 +778,14 @@ public static partial class PdfOperations
         {
             using var src = new PdfiumDocHandle(pdfBytes, password);
             var parts = new List<SplitPart>();
+            byte[]? prepared = TryPrepare(pdfBytes, password);
             for (int start = 0; start < src.PageCount; start += pagesPerChunk)
             {
+                ct.ThrowIfCancellationRequested();
                 int end = Math.Min(src.PageCount - 1, start + pagesPerChunk - 1);
                 int count = end - start + 1;
                 int[] slice = Enumerable.Range(start, count).ToArray();
-                parts.Add(new SplitPart($"p{start + 1}-{end + 1}", ImportPagesToCleanPdfLocked(src.Doc, slice), count));
+                parts.Add(new SplitPart($"p{start + 1}-{end + 1}", ComposePages(pdfBytes, password, slice, keepAttachments: false, prepared, ct), count));
             }
             AppLogger.Action("Split", $"SplitEveryNPages({pagesPerChunk}) -> {parts.Count} part(s) (vector) in {sw.ElapsedMilliseconds}ms");
             return parts;
@@ -735,8 +805,9 @@ public static partial class PdfOperations
             var parts = new List<SplitPart>();
             int cursor = 0;
 
+            byte[]? prepared = TryPrepare(pdfBytes, password);
             byte[] BuildSlice(int from, int toInclusive)
-                => ImportPagesToCleanPdfLocked(src.Doc, Enumerable.Range(from, toInclusive - from + 1).ToArray());
+                => ComposePages(pdfBytes, password, [.. Enumerable.Range(from, toInclusive - from + 1)], keepAttachments: false, prepared, ct);
 
             while (cursor < total)
             {
@@ -800,8 +871,9 @@ public static partial class PdfOperations
                 return (enc, perms);
             }
         }
-        catch
+        catch (Exception ex)
         {
+            AppLogger.Warn("Security", "Could not read encryption state; treating the PDF as unprotected", ex.Message);
             return (false, 0xFFFFFFFFu);
         }
     }
@@ -814,84 +886,74 @@ public static partial class PdfOperations
         return Protect(unprotectedBytes, null, password, password, allowPrint, allowCopy, allowModify);
     }
 
-    public static CompressResult CompressLossless(byte[] pdfBytes, string? password)
+    public static CompressResult CompressLossless(byte[] pdfBytes, string? password, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         byte[] best = pdfBytes;
         string winner = "Original";
         var (inputEncrypted, _) = InspectPdfSecurity(pdfBytes, password);
 
+        // Pass 0: complete fonts are cut down to the letters in use, proven page by page. Often the largest part of a typed file.
+        if (!inputEncrypted && PdfFontReducer.TryReduce(best, ct) is { } reduced && reduced.LongLength < best.LongLength)
+        {
+            best = reduced;
+            winner = "Fonts reduced";
+        }
+        ct.ThrowIfCancellationRequested();
+        if (!inputEncrypted && PdfInlinePictures.TryLift(best, ct) is { } lifted && lifted.LongLength < best.LongLength * 1.1 + 4096) best = lifted; // packed further down
+        ct.ThrowIfCancellationRequested();
+
         // Pass 1: Native QPDF 11.9 structural compaction (PDF 1.5+ Object Streams, XRef Streams,
         // Flate stream compression, and unreferenced object GC — preserves AcroForms, bookmarks, links, XFA & encryption).
-        byte[]? qpdfBest = QpdfNativeOptimizer.TryOptimizeLossless(pdfBytes, password);
+        byte[]? qpdfBest = QpdfNativeOptimizer.TryOptimizeLossless(best, password);
         if (qpdfBest is { Length: > 100 } && qpdfBest.LongLength < best.LongLength)
         {
             best = qpdfBest;
             winner = "QPDF ObjStm";
         }
+        ct.ThrowIfCancellationRequested();
 
-        // Pass 2: PDFium page-import cleanup (drops dead font subsets / unreferenced cross-page resources)
-        // followed by QPDF compaction. Skipped for interactive forms (FPDF_ImportPagesByIndex drops /AcroForm)
-        // AND skipped for encrypted PDFs so lossless compression never strips passwords/permissions.
+        // Pass 2: Universal Lossless Resource Stream Deduplication (collapses duplicate per-page watermarks,
+        // /SMask alpha masks, embedded fonts, /ICCBased profiles & read-only Form XObjects across pages,
+        // then compacts via QPDF). Skipped for encrypted PDFs so lossless compression never strips passwords/permissions.
         if (!inputEncrypted)
         {
-            try
+            PdfStreamDeduplicator.DeduplicationResult? dedup = PdfStreamDeduplicator.TryDeduplicateAndRecompressLossless(best, password, ct);
+            if (dedup is { Bytes.Length: > 100 } && dedup.Bytes.LongLength < best.LongLength)
             {
-                bool hasForms = false;
-                bool hasBookmarks = false;
-                byte[]? pdfiumCompact = null;
-                lock (PdfiumNative.SyncRoot)
-                {
-                    using var src = new PdfiumDocHandle(pdfBytes, password);
-                    hasForms = PdfiumNative.FPDF_GetFormType(src.Doc) > 0;
-                    hasBookmarks = PdfiumNative.FPDFBookmark_GetFirstChild(src.Doc, IntPtr.Zero) != IntPtr.Zero;
-                    if (!hasForms)
-                    {
-                        int[] all = Enumerable.Range(0, src.PageCount).ToArray();
-                        pdfiumCompact = ImportPagesToCleanPdfLocked(src.Doc, all);
-                    }
-                }
-                if (pdfiumCompact is { Length: > 100 })
-                {
-                    if (hasBookmarks)
-                    {
-                        using var bmEng = PdfEngine.OpenBytes(pdfBytes, "bm_src.pdf", "bm_src.pdf", password);
-                        List<BookmarkItem> origBms = bmEng.GetBookmarks();
-                        if (origBms.Count > 0)
-                        {
-                            using var modCompact = OpenSharpWithFallback(pdfiumCompact, null, PdfDocumentOpenMode.Modify);
-                            modCompact.Outlines.Clear();
-                            CopyBookmarkTree(modCompact.Outlines, origBms, modCompact);
-                            pdfiumCompact = SaveSharpToBytes(modCompact);
-                        }
-                    }
-                    byte[]? pdfiumPlusQpdf = QpdfNativeOptimizer.TryOptimizeLossless(pdfiumCompact, null);
-                    if (pdfiumPlusQpdf is { Length: > 100 } && pdfiumPlusQpdf.LongLength < pdfiumCompact.LongLength)
-                        pdfiumCompact = pdfiumPlusQpdf;
-
-                    if (pdfiumCompact.Length > 100 && pdfiumCompact.LongLength < best.LongLength)
-                    {
-                        best = pdfiumCompact;
-                        winner = "PDFium+QPDF";
-                    }
-                }
+                best = dedup.Bytes;
+                winner = $"Dedup+MaxFlate+QPDF ({dedup.DuplicatesMerged} merged, {dedup.StreamsRecompressed} streams)";
             }
-            catch (Exception ex) { AppLogger.Warn("Compress", "PDFium lossless import fallback", ex.Message); }
+            ct.ThrowIfCancellationRequested();
         }
 
+        best = WithAllPages(best, pdfBytes, password);
         AppLogger.Action("Compress", $"Lossless [{winner}]: {pdfBytes.LongLength / 1024} KB -> {best.LongLength / 1024} KB in {sw.ElapsedMilliseconds}ms");
         return new CompressResult(best, pdfBytes.LongLength, best.LongLength);
     }
 
+    /// <summary>A smaller file is worthless when pages are gone. That can happen when a damaged file is written anew.</summary>
+    private static byte[] WithAllPages(byte[] smaller, byte[] original, string? password)
+    {
+        if (ReferenceEquals(smaller, original)) return original;
+        try
+        {
+            using PdfEngine now = PdfEngine.OpenBytes(smaller, "c.pdf", "c.pdf", password), before = PdfEngine.OpenBytes(original, "o.pdf", "o.pdf", password);
+            if (now.PageCount == before.PageCount) return smaller;
+        }
+        catch (InvalidDataException) { /* The smaller file cannot be opened */ }
+        AppLogger.Warn("Compress", "The original was kept", "the smaller file did not have all pages");
+        return original;
+    }
+
     /// <summary>
-    /// Smart Hybrid Compressor (PDFium Placed-DPI Image Optimizer + QPDF Structural Compactor):
-    /// preserves vector text, tables, bookmarks, links, and AcroForms 100% sharp while optimizing
-    /// embedded images across all PDF color spaces (/ICCBased, /Indexed, CMYK, /JPXDecode, /FlateDecode)
-    /// according to their actual placed size on the page. Falls back to per-page rasterization ONLY on
-    /// genuinely image-only scanned PDFs AND strictly guarantees CompressedBytes &lt;= OriginalBytes.
+    /// Smart Hybrid Compressor (Lossless Stream Dedup + Direct XObject Image Optimizer + PDFium Exotic Fallback + QPDF):
+    /// preserves vector text, tables, bookmarks, links, and AcroForms 100% sharp while deduplicating repeated
+    /// watermarks/resources and optimizing embedded images across all PDF color spaces.
+    /// Strictly guarantees CompressedBytes &lt;= OriginalBytes.
     /// </summary>
-    public static CompressResult CompressSmart(byte[] pdfBytes, string? password, int targetDpi, int jpegQuality, CancellationToken ct = default)
-        => CompressSmartCore(pdfBytes, password, targetDpi, jpegQuality, skipLosslessPrepass: false, ct);
+    public static CompressResult CompressSmart(byte[] pdfBytes, string? password, int targetDpi, int jpegQuality, CancellationToken ct = default, IProgress<string>? progress = null)
+        => CompressSmartCore(pdfBytes, password, targetDpi, jpegQuality, skipLosslessPrepass: false, progress, ct);
 
     private static CompressResult CompressSmartCore(
         byte[] pdfBytes,
@@ -899,10 +961,12 @@ public static partial class PdfOperations
         int targetDpi,
         int jpegQuality,
         bool skipLosslessPrepass,
-        CancellationToken ct)
+        IProgress<string>? progress,
+        CancellationToken ct,
+        bool pagesAsPictures = true)
     {
         var sw = Stopwatch.StartNew();
-        int dpi = Math.Clamp(targetDpi, 72, 300);
+        int dpi = Math.Clamp(targetDpi, 72, 600);
         int quality = Math.Clamp(jpegQuality, 35, 95);
 
         byte[] best = pdfBytes;
@@ -911,33 +975,64 @@ public static partial class PdfOperations
 
         if (!skipLosslessPrepass)
         {
-            CompressResult lossless = CompressLossless(pdfBytes, password);
+            progress?.Report("Deduplicating shared streams & compacting structure...");
+            CompressResult lossless = CompressLossless(pdfBytes, password, ct);
             if (lossless.Bytes.LongLength < best.LongLength)
             {
                 best = lossless.Bytes;
-                winner = "Lossless QPDF";
+                winner = "Lossless Dedup+QPDF";
             }
             ct.ThrowIfCancellationRequested();
         }
 
-        // Primary image optimizer: PDFium placed-DPI-aware in-place optimizer + QPDF compaction
+        // Primary image optimizer: direct indirect XObject replacement (handles full-page scans AND
+        // shared/Form-XObject images in place with zero dangling streams & smooth per-image progress).
         long beforeImgBytes = best.LongLength;
-        PdfiumImageOptimizer.OptimizationStats? pdfiumImg =
-            PdfiumImageOptimizer.TryOptimizeImagesInPlace(best, password, dpi, quality, ct);
-        bool pdfiumAlreadyShrankImages = false;
-        if (pdfiumImg is { Bytes.Length: > 100 } && pdfiumImg.Bytes.LongLength < best.LongLength)
+        bool needPdfiumExoticPass = true;
+        bool alreadyShrankImages = false;
+
+        if (!inputEncrypted || !string.IsNullOrEmpty(password))
         {
-            best = pdfiumImg.Bytes;
-            winner = $"PDFium+QPDF ({dpi} DPI Q{quality}, {pdfiumImg.ImagesOptimized} imgs)";
-            pdfiumAlreadyShrankImages = pdfiumImg.ImagesOptimized > 0 && best.LongLength <= (long)(beforeImgBytes * 0.90);
+            PdfStreamDeduplicator.DirectImageOptResult? directImg =
+                PdfStreamDeduplicator.TryOptimizeImagesInPlace(best, password, dpi, quality, progress, ct);
+            if (directImg is not null)
+            {
+                if (directImg.Bytes.LongLength > 100 && directImg.Bytes.LongLength < best.LongLength)
+                {
+                    byte[] cand = directImg.Bytes;
+                    if (inputEncrypted && !string.IsNullOrEmpty(password))
+                        cand = ReapplyEncryptionWithPermissions(cand, password, inputPerms);
+                    if (cand.LongLength < best.LongLength)
+                    {
+                        best = cand;
+                        winner = $"DirectXObj+QPDF ({dpi} DPI Q{quality}, {directImg.ImagesOptimized} imgs)";
+                        alreadyShrankImages = directImg.ImagesOptimized > 0 && best.LongLength <= (long)(beforeImgBytes * 0.90);
+                    }
+                }
+                needPdfiumExoticPass = directImg.SkippedExoticCount > 0;
+            }
         }
         ct.ThrowIfCancellationRequested();
 
-        // Skip redundant full-page rasterization if PDFium in-place already optimized the embedded images,
+        // Secondary image optimizer: PDFium placed-DPI-aware pass for exotic color spaces (/ICCBased, /Indexed, CMYK, /JPXDecode)
+        if (needPdfiumExoticPass)
+        {
+            PdfiumImageOptimizer.OptimizationStats? pdfiumImg =
+                PdfiumImageOptimizer.TryOptimizeImagesInPlace(best, password, dpi, quality, ct, progress);
+            if (pdfiumImg is { Bytes.Length: > 100 } && pdfiumImg.Bytes.LongLength < best.LongLength)
+            {
+                best = pdfiumImg.Bytes;
+                winner = $"PDFium+QPDF ({dpi} DPI Q{quality}, {pdfiumImg.ImagesOptimized} imgs)";
+                alreadyShrankImages = alreadyShrankImages || (pdfiumImg.ImagesOptimized > 0 && best.LongLength <= (long)(beforeImgBytes * 0.90));
+            }
+            ct.ThrowIfCancellationRequested();
+        }
+
+        // Skip redundant full-page rasterization if in-place image optimization already shrank the embedded images,
         // or if the PDF is owner-restricted without a known open password (never strip encryption silently).
         bool canRasterizeSafely = !inputEncrypted || !string.IsNullOrEmpty(password);
         bool mostlyScanned = false;
-        if (!pdfiumAlreadyShrankImages && canRasterizeSafely)
+        if (pagesAsPictures && dpi <= 300 && !alreadyShrankImages && canRasterizeSafely)
         {
             try
             {
@@ -946,16 +1041,8 @@ public static partial class PdfOperations
                 // Never rasterize interactive AcroForm/XFA PDFs (e.g. ITR / Form 15G / 1042-S) even if static text is sparse
                 if (total > 0 && !probeEng.HasInteractiveForm && !probeEng.HasXfaForm)
                 {
-                    int scanPages = 0;
-                    int sampleStep = total > 24 ? Math.Max(1, total / 16) : 1;
-                    int sampled = 0;
-                    for (int p = 0; p < total; p += sampleStep)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        sampled++;
-                        if (probeEng.GetPageText(p).Trim().Length < 35) scanPages++;
-                    }
-                    mostlyScanned = sampled > 0 && (double)scanPages / sampled >= 0.55;
+                    // A page becomes a picture only when nothing in the file can be read or searched: one typed line would be lost.
+                    mostlyScanned = HasNoText(probeEng, ct);
                 }
             }
             catch (OperationCanceledException) { throw; }
@@ -973,8 +1060,8 @@ public static partial class PdfOperations
                     rasterBytes = qRaster;
                 if (inputEncrypted && !string.IsNullOrEmpty(password))
                     rasterBytes = ReapplyEncryptionWithPermissions(rasterBytes, password, inputPerms);
-                // Prefer raster over in-place ONLY when it delivers meaningful extra savings (>= 6%)
-                if (rasterBytes.LongLength < (long)(best.LongLength * 0.94))
+                // A picture of the page is softer than the scan itself. For a few percent nobody wants that; to reach a size limit every bit counts
+                if (rasterBytes.LongLength < (long)(best.LongLength * (skipLosslessPrepass ? 0.94 : 0.75)))
                 {
                     best = rasterBytes;
                     winner = $"Scan Raster+QPDF ({dpi} DPI Q{quality})";
@@ -985,7 +1072,18 @@ public static partial class PdfOperations
         }
 
         AppLogger.Action("Compress", $"Smart [{winner}]: {pdfBytes.LongLength / 1024} KB -> {best.LongLength / 1024} KB in {sw.ElapsedMilliseconds}ms");
+        best = WithAllPages(best, pdfBytes, password);
         return new CompressResult(best, pdfBytes.LongLength, best.LongLength);
+    }
+
+    private static bool HasNoText(PdfEngine engine, CancellationToken ct)
+    {
+        for (int p = 0; p < engine.PageCount; p++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!string.IsNullOrWhiteSpace(engine.GetPageText(p))) return false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -1007,9 +1105,9 @@ public static partial class PdfOperations
         long cap = Math.Max(64L * 1024, targetMaxBytes);
         int floorDpi = Math.Clamp(minReadableDpi, 72, 220);
 
-        // Step 1: Lossless QPDF + PDFium structural pass
-        progress?.Report("Optimizing PDF structure losslessly...");
-        CompressResult lossless = CompressLossless(pdfBytes, password);
+        // Step 1: Lossless QPDF + stream deduplication + PDFium structural pass
+        progress?.Report("Deduplicating streams & optimizing structure losslessly...");
+        CompressResult lossless = CompressLossless(pdfBytes, password, ct);
         byte[] bestOverall = lossless.Bytes.LongLength < origLen ? lossless.Bytes : pdfBytes;
         int bestDpi = 0;
         int bestQuality = 100;
@@ -1024,6 +1122,11 @@ public static partial class PdfOperations
         // Step 2: Ordered quality-to-size ladder (index 0 = highest quality, last = smallest readable)
         var rawLadder = new (int Dpi, int Q)[]
         {
+            (600, 92),
+            (400, 90),
+            (300, 90),
+            (300, 82),
+            (260, 84),
             (220, 86),
             (180, 82),
             (150, 78),
@@ -1050,11 +1153,13 @@ public static partial class PdfOperations
         double reqRatio = (double)cap / Math.Max(1, cleanBase.LongLength);
         int lo = 0;
         int hi = ladder.Count - 1;
-        int firstProbe = reqRatio >= 0.65 ? Math.Min(1, hi)
-                       : reqRatio >= 0.35 ? Math.Min(2, hi)
-                       : reqRatio >= 0.18 ? Math.Min(4, hi)
-                       : Math.Min(5, hi);
+        int firstProbe = reqRatio >= 0.65 ? Math.Min(4, hi)
+                       : reqRatio >= 0.35 ? Math.Min(6, hi)
+                       : reqRatio >= 0.18 ? Math.Min(8, hi)
+                       : Math.Min(10, hi);
 
+        // First only the pictures inside the pages. Whole pages as pictures are softer, so that comes only when nothing else fits.
+        bool pagesAsPictures = false;
         var evaluated = new Dictionary<int, byte[]>();
         byte[] EvalTier(int idx)
         {
@@ -1062,7 +1167,7 @@ public static partial class PdfOperations
             var (dpi, q) = ladder[idx];
             ct.ThrowIfCancellationRequested();
             progress?.Report($"Fitting under {FormatSizeShort(cap)} — testing {dpi} DPI (Q{q})...");
-            CompressResult r = CompressSmartCore(cleanBase, password, dpi, q, skipLosslessPrepass: true, ct);
+            CompressResult r = CompressSmartCore(cleanBase, password, dpi, q, skipLosslessPrepass: true, progress: null, ct, pagesAsPictures);
             evaluated[idx] = r.Bytes;
             if (r.Bytes.LongLength < bestOverall.LongLength)
             {
@@ -1074,6 +1179,7 @@ public static partial class PdfOperations
             return r.Bytes;
         }
 
+    Search:
         int mid = firstProbe;
         int maxIterations = 5;
         for (int iter = 0; iter < maxIterations && lo <= hi; iter++)
@@ -1103,9 +1209,42 @@ public static partial class PdfOperations
             }
         }
 
+        if (bestFitBytes is null && !pagesAsPictures && MayBecomePictures())
+        {
+            pagesAsPictures = true;
+            evaluated.Clear();
+            (lo, hi) = (0, ladder.Count - 1);
+            goto Search;
+        }
+
+        bool MayBecomePictures()
+        {
+            using var eng = PdfEngine.OpenBytes(cleanBase, "chk.pdf", "chk.pdf", password);
+            return !eng.HasInteractiveForm && !eng.HasXfaForm && HasNoText(eng, ct);
+        }
+
         if (bestFitBytes is not null && bestFitIdx >= 0)
         {
             var (winDpi, winQ) = ladder[bestFitIdx];
+            // Far below the limit: quality was given away. Go halfway to the next better step, twice at most.
+            if (bestFitIdx > 0 && ladder[bestFitIdx - 1].Dpi >= winDpi)
+            {
+                (int hiDpi, int hiQ) = ladder[bestFitIdx - 1];
+                (int loDpi, int loQ) = (winDpi, winQ);
+                for (int i = 0; i < 2 && bestFitBytes.LongLength < cap * 0.88; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int midDpi = (loDpi + hiDpi) / 2, midQ = (loQ + hiQ + 1) / 2;
+                    progress?.Report($"Using the space left — testing {midDpi} DPI (Q{midQ})...");
+                    byte[] finer = CompressSmartCore(cleanBase, password, midDpi, midQ, skipLosslessPrepass: true, progress: null, ct, pagesAsPictures).Bytes;
+                    if (finer.LongLength <= cap)
+                    {
+                        if (finer.LongLength > bestFitBytes.LongLength) (bestFitBytes, winDpi, winQ) = (finer, midDpi, midQ);
+                        (loDpi, loQ) = (midDpi, midQ);
+                    }
+                    else (hiDpi, hiQ) = (midDpi, midQ);
+                }
+            }
             string strat = $"Smart Hybrid ({winDpi} DPI, Q{winQ})";
             AppLogger.Action("CompressTarget", $"Met {FormatSizeShort(cap)} cap [{strat}]: {FormatSizeShort(origLen)} -> {FormatSizeShort(bestFitBytes.LongLength)} in {sw.ElapsedMilliseconds}ms");
             return new TargetCompressResult(bestFitBytes, origLen, bestFitBytes.LongLength, true, winDpi, winQ, strat);
@@ -1120,9 +1259,13 @@ public static partial class PdfOperations
             try
             {
                 using var eng = PdfEngine.OpenBytes(cleanBase, "chk.pdf", "chk.pdf", password);
-                hasForms = eng.HasInteractiveForm || eng.HasXfaForm;
+                hasForms = eng.HasInteractiveForm || eng.HasXfaForm || !HasNoText(eng, ct);
             }
-            catch { }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("CompressTarget", "Could not probe interactive form status before raster fallback", ex.Message);
+            }
 
             if (!hasForms)
             {
@@ -1199,8 +1342,49 @@ public static partial class PdfOperations
         return ms.ToArray();
     }
 
-    public static CompressionPreview EstimateCompressionPreview(PdfEngine engine, int pageIndex, CompressPreset preset, double targetSizeMb = 5.0)
+    public static CompressionPreview RenderCompressionPreviewFromCachedBytes(
+        PdfEngine engine,
+        int pageIndex,
+        byte[]? compressedPdfBytes,
+        long estimatedTotalBytes,
+        string summary,
+        string compressedCaption,
+        bool isExactResult = true,
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        int pIdx = Math.Clamp(pageIndex, 0, Math.Max(0, engine.PageCount - 1));
+        PdfPageSize sz = engine.PageSizes[pIdx];
+        (int origW, int origH) = ComputeUniformPixelSize(sz.WidthPt, sz.HeightPt, 240.0, minPx: 240, maxPx: 2600);
+        BitmapSource origFull = engine.RenderPage(pIdx, origW, origH, rotationSteps: 0, dpi: 240, forPrint: true, lcdText: false);
+        BitmapSource origLoupe = CropLoupeDetail(origFull);
+        long origTotal = engine.FileLength;
+        string origCap = $"Now, about {FormatSizeShort(origTotal / Math.Max(1, engine.PageCount))} per page";
+
+        BitmapSource compFull = origFull;
+        BitmapSource compLoupe = origLoupe;
+        if (compressedPdfBytes is { Length: > 64 } && !ReferenceEquals(compressedPdfBytes, engine.RawBytes))
+        {
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                using var compEng = PdfEngine.OpenBytes(compressedPdfBytes, "preview_cached.pdf", "preview_cached.pdf", engine.OpenedPassword);
+                if (pIdx < compEng.PageCount)
+                {
+                    compFull = compEng.RenderPage(pIdx, origW, origH, rotationSteps: 0, dpi: 240, forPrint: true, lcdText: false);
+                    compLoupe = CropLoupeDetail(compFull);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { AppLogger.Warn("Compress", "Cached preview page render fallback", ex.Message); }
+        }
+
+        return new CompressionPreview(origFull, compFull, origLoupe, compLoupe, estimatedTotalBytes, summary, origCap, compressedCaption, compressedPdfBytes, isExactResult);
+    }
+
+    public static CompressionPreview EstimateCompressionPreview(PdfEngine engine, int pageIndex, CompressPreset preset, double targetSizeMb = 5.0, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
         int pIdx = Math.Clamp(pageIndex, 0, Math.Max(0, engine.PageCount - 1));
         PdfPageSize sz = engine.PageSizes[pIdx];
 
@@ -1210,26 +1394,32 @@ public static partial class PdfOperations
 
         long origTotal = engine.FileLength;
         long avgOrigPerPg = origTotal / Math.Max(1, engine.PageCount);
-        string origCap = $"Original (~{FormatSizeShort(avgOrigPerPg)}/pg)";
+        string origCap = $"Now, about {FormatSizeShort(avgOrigPerPg)} per page";
+        const long ExactPreviewByteCap = 25_000_000;
 
         if (preset == CompressPreset.Lossless)
         {
+            PdfCompressionProfile profile = PdfStreamDeduplicator.AnalyzeProfile(engine);
             long estBytes;
-            if (origTotal <= 6_000_000)
+            byte[]? losslessBytes = null;
+            bool exact = false;
+            if (origTotal <= ExactPreviewByteCap)
             {
-                CompressResult lossless = CompressLossless(engine.RawBytes, engine.OpenedPassword);
+                CompressResult lossless = CompressLossless(engine.RawBytes, engine.OpenedPassword, ct);
                 estBytes = lossless.CompressedBytes;
+                losslessBytes = lossless.Bytes;
+                exact = true;
             }
             else
             {
-                estBytes = (long)(origTotal * 0.90);
+                estBytes = Math.Max(64 * 1024, origTotal - profile.DuplicateWasteBytes);
             }
             double pct = origTotal > 0 ? Math.Max(0, (1.0 - (double)estBytes / origTotal) * 100.0) : 0;
             long avgCompPerPg = estBytes / Math.Max(1, engine.PageCount);
             string sum = pct < 0.5
-                ? $"Already well-optimized ({FormatSizeShort(origTotal)}) • 100% lossless vector sharp"
-                : $"Estimated: ~{FormatSizeShort(estBytes)} ({pct:0.#}% smaller) • 100% lossless (QPDF)";
-            return new CompressionPreview(origFull, origFull, origLoupe, origLoupe, estBytes, sum, origCap, $"Lossless (~{FormatSizeShort(avgCompPerPg)}/pg)");
+                ? $"Already as small as it gets without loss: {FormatSizeShort(origTotal)}"
+                : $"{(exact ? "" : "About ")}{FormatSizeShort(estBytes)}, {pct:0.#}% smaller, and nothing looks different";
+            return new CompressionPreview(origFull, origFull, origLoupe, origLoupe, estBytes, sum, origCap, $"After, about {FormatSizeShort(avgCompPerPg)} per page", losslessBytes, exact);
         }
 
         if (preset == CompressPreset.TargetSizeMb)
@@ -1237,24 +1427,68 @@ public static partial class PdfOperations
             long targetBytes = Math.Max(64L * 1024, (long)Math.Round(Math.Max(0.1, targetSizeMb) * 1024.0 * 1024.0));
             if (origTotal <= targetBytes)
             {
-                string alreadyFit = $"Already under {FormatSizeShort(targetBytes)} ({FormatSizeShort(origTotal)}) — lossless compaction will be applied.";
-                return new CompressionPreview(origFull, origFull, origLoupe, origLoupe, origTotal, alreadyFit, origCap, "Already fits target");
+                long estUnder = origTotal;
+                byte[]? underBytes = null;
+                if (origTotal <= ExactPreviewByteCap)
+                {
+                    CompressResult lossless = CompressLossless(engine.RawBytes, engine.OpenedPassword, ct);
+                    estUnder = lossless.CompressedBytes;
+                    underBytes = lossless.Bytes;
+                }
+                string alreadyFit = $"Already below {FormatSizeShort(targetBytes)}. Without any loss it becomes {FormatSizeShort(estUnder)}";
+                return new CompressionPreview(origFull, origFull, origLoupe, origLoupe, estUnder, alreadyFit, origCap, $"After, {FormatSizeShort(estUnder)} in total", underBytes, origTotal <= ExactPreviewByteCap);
+            }
+
+            if (origTotal <= ExactPreviewByteCap)
+            {
+                ct.ThrowIfCancellationRequested();
+                TargetCompressResult tr = CompressToTargetSize(engine.RawBytes, engine.OpenedPassword, targetBytes, minReadableDpi: 96, allowRasterFallback: true, progress: null, ct: ct);
+                BitmapSource compFullT = origFull;
+                BitmapSource compLoupeT = origLoupe;
+                try
+                {
+                    if (!ReferenceEquals(tr.Bytes, engine.RawBytes))
+                    {
+                        using var compEng = PdfEngine.OpenBytes(tr.Bytes, "preview_target.pdf", "preview_target.pdf", engine.OpenedPassword);
+                        if (pIdx < compEng.PageCount)
+                        {
+                            compFullT = compEng.RenderPage(pIdx, origW, origH, rotationSteps: 0, dpi: 240, forPrint: true, lcdText: false);
+                            compLoupeT = CropLoupeDetail(compFullT);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { AppLogger.Warn("Compress", "Target preview re-render fallback", ex.Message); }
+
+                double savedPctT = origTotal > 0 ? Math.Max(0, (1.0 - (double)tr.CompressedBytes / origTotal) * 100.0) : 0;
+                long avgTargetPerPg = tr.CompressedBytes / Math.Max(1, engine.PageCount);
+                string sumT = tr.MetTarget
+                    ? $"Fits: {FormatSizeShort(tr.CompressedBytes)}, {savedPctT:0.#}% smaller"
+                    : $"{FormatSizeShort(targetBytes)} is not possible with readable pages. The smallest is {FormatSizeShort(tr.CompressedBytes)}, {savedPctT:0.#}% smaller";
+                string capT = tr.AppliedDpi > 0
+                    ? $"After, {tr.AppliedDpi} DPI, about {FormatSizeShort(avgTargetPerPg)} per page"
+                    : $"After, about {FormatSizeShort(avgTargetPerPg)} per page";
+                return new CompressionPreview(origFull, compFullT, origLoupe, compLoupeT, tr.CompressedBytes, sumT, origCap, capT, tr.Bytes, IsExactResult: true);
             }
 
             double ratio = (double)targetBytes / Math.Max(1, origTotal);
             int estDpi = ratio >= 0.55 ? 180 : ratio >= 0.30 ? 150 : ratio >= 0.16 ? 125 : 100;
             int estQ = ratio >= 0.55 ? 80 : ratio >= 0.30 ? 72 : ratio >= 0.16 ? 60 : 48;
-            string sum = $"Target: <= {FormatSizeShort(targetBytes)} (from {FormatSizeShort(origTotal)}) • Solver will auto-tune quality (~{estDpi} DPI) to keep 1 sharp PDF.";
-            return new CompressionPreview(origFull, origFull, origLoupe, origLoupe, targetBytes, sum, origCap, $"Target <= {FormatSizeShort(targetBytes)}");
+            (int tPxW, int tPxH) = ComputeUniformPixelSize(sz.WidthPt, sz.HeightPt, estDpi, minPx: 64, maxPx: 3400);
+            BitmapSource tSample = engine.RenderPage(pIdx, tPxW, tPxH, rotationSteps: 0, dpi: estDpi, forPrint: true, lcdText: false);
+            byte[] tJpeg = EncodeJpeg(tSample, estQ);
+            BitmapSource tDecoded = DecodeFrozenBitmap(tJpeg);
+            string sum = $"From {FormatSizeShort(origTotal)} to at most {FormatSizeShort(targetBytes)}, pictures at about {estDpi} DPI";
+            return new CompressionPreview(origFull, tDecoded, origLoupe, CropLoupeDetail(tDecoded), targetBytes, sum, origCap, $"After, about {estDpi} DPI", CompressedPdfBytes: null, IsExactResult: false);
         }
 
         int dpi = preset == CompressPreset.Smallest110Dpi ? 110 : 150;
         int quality = preset == CompressPreset.Smallest110Dpi ? 60 : 72;
 
-        bool pageHasVectorText = engine.GetPageText(pIdx).Trim().Length >= 35;
-        if (origTotal <= 4_000_000)
+        if (origTotal <= ExactPreviewByteCap)
         {
-            CompressResult smartPreview = CompressSmart(engine.RawBytes, engine.OpenedPassword, dpi, quality);
+            ct.ThrowIfCancellationRequested();
+            CompressResult smartPreview = CompressSmart(engine.RawBytes, engine.OpenedPassword, dpi, quality, ct);
             long estTotal = smartPreview.CompressedBytes;
             double savedPct = origTotal > 0 ? Math.Max(0, (1.0 - (double)estTotal / origTotal) * 100.0) : 0;
             BitmapSource compFull = origFull;
@@ -1271,23 +1505,15 @@ public static partial class PdfOperations
                     }
                 }
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex) { AppLogger.Warn("Compress", "Smart preview re-render fallback", ex.Message); }
 
             long avgCompPerPg = estTotal / Math.Max(1, engine.PageCount);
-            string modeNote = pageHasVectorText ? "Vector text preserved • Oversized images optimized" : $"{dpi} DPI Smart Q{quality}";
             string summary = savedPct < 0.5
-                ? $"Already optimal: {FormatSizeShort(estTotal)} (never bloated) • {modeNote}"
-                : $"Exact result: {FormatSizeShort(estTotal)} ({savedPct:0.#}% smaller) • {modeNote}";
-            string compCap = $"Smart ({FormatSizeShort(avgCompPerPg)}/pg)";
-            return new CompressionPreview(origFull, compFull, origLoupe, compLoupe, estTotal, summary, origCap, compCap);
-        }
-
-        if (pageHasVectorText)
-        {
-            long estTotal = (long)(origTotal * (preset == CompressPreset.Smallest110Dpi ? 0.65 : 0.78));
-            double savedPct = origTotal > 0 ? Math.Max(0, (1.0 - (double)estTotal / origTotal) * 100.0) : 0;
-            string summary = $"Estimated: ~{FormatSizeShort(estTotal)} ({savedPct:0.#}% smaller) • Vector text preserved, images downsampled to {dpi} DPI";
-            return new CompressionPreview(origFull, origFull, origLoupe, origLoupe, estTotal, summary, origCap, $"Smart Vector ({dpi} DPI images)");
+                ? $"Already small: it stays at {FormatSizeShort(estTotal)}"
+                : $"{FormatSizeShort(estTotal)}, {savedPct:0.#}% smaller";
+            string compCap = $"After, {dpi} DPI, about {FormatSizeShort(avgCompPerPg)} per page";
+            return new CompressionPreview(origFull, compFull, origLoupe, compLoupe, estTotal, summary, origCap, compCap, smartPreview.Bytes, IsExactResult: true);
         }
 
         var sampleIndices = new List<int> { pIdx };
@@ -1309,6 +1535,7 @@ public static partial class PdfOperations
         long totalSampleJpegBytes = 0;
         foreach (int sIdx in sampleIndices)
         {
+            ct.ThrowIfCancellationRequested();
             PdfPageSize ssz = engine.PageSizes[sIdx];
             (int pxW, int pxH) = ComputeUniformPixelSize(ssz.WidthPt, ssz.HeightPt, dpi, minPx: 64, maxPx: 3400);
             BitmapSource targetFull = engine.RenderPage(sIdx, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: true, lcdText: false);
@@ -1318,13 +1545,7 @@ public static partial class PdfOperations
             if (sIdx == pIdx)
             {
                 pageCompBytes = jpegBytes.LongLength;
-                using var ms = new MemoryStream(jpegBytes);
-                var decoded = new BitmapImage();
-                decoded.BeginInit();
-                decoded.CacheOption = BitmapCacheOption.OnLoad;
-                decoded.StreamSource = ms;
-                decoded.EndInit();
-                decoded.Freeze();
+                BitmapSource decoded = DecodeFrozenBitmap(jpegBytes);
                 compFullLarge = decoded;
                 compLoupeLarge = CropLoupeDetail(decoded);
             }
@@ -1333,10 +1554,21 @@ public static partial class PdfOperations
         double avgPageBytes = (double)totalSampleJpegBytes / sampleIndices.Count;
         long estLarge = Math.Min(origTotal, (long)Math.Round(avgPageBytes * Math.Max(1, engine.PageCount)) + 1200L * Math.Max(1, engine.PageCount) + 4096L);
         double savedLargePct = origTotal > 0 ? Math.Max(0, (1.0 - (double)estLarge / origTotal) * 100.0) : 0;
-        string sampleNote = sampleIndices.Count > 1 ? $" ({sampleIndices.Count}-pg sample)" : "";
-        string summaryLarge = $"Estimated: ~{FormatSizeShort(estLarge)} ({savedLargePct:0.#}% smaller) • {dpi} DPI Smart Q{quality}{sampleNote}";
-        string compCapLarge = $"Compressed ({dpi} DPI, ~{FormatSizeShort(pageCompBytes)} this pg)";
-        return new CompressionPreview(origFull, compFullLarge ?? origFull, origLoupe, compLoupeLarge ?? origLoupe, estLarge, summaryLarge, origCap, compCapLarge);
+        string summaryLarge = $"About {FormatSizeShort(estLarge)}, {savedLargePct:0.#}% smaller. Exact once it is saved";
+        string compCapLarge = $"After, {dpi} DPI, this page about {FormatSizeShort(pageCompBytes)}";
+        return new CompressionPreview(origFull, compFullLarge ?? origFull, origLoupe, compLoupeLarge ?? origLoupe, estLarge, summaryLarge, origCap, compCapLarge, CompressedPdfBytes: null, IsExactResult: false);
+    }
+
+    private static BitmapSource DecodeFrozenBitmap(byte[] imageBytes)
+    {
+        using var ms = new MemoryStream(imageBytes);
+        var decoded = new BitmapImage();
+        decoded.BeginInit();
+        decoded.CacheOption = BitmapCacheOption.OnLoad;
+        decoded.StreamSource = ms;
+        decoded.EndInit();
+        decoded.Freeze();
+        return decoded;
     }
 
     public static List<SplitChunkPreview> BuildSplitPreview(int totalPages, long totalFileBytes, SplitMode mode, string rangeExpr, int everyN, double maxSizeMb, PdfEngine? engine = null)
@@ -1447,13 +1679,19 @@ public static partial class PdfOperations
 
     public static byte[] Unlock(byte[] pdfBytes, string? currentPassword)
     {
+        // Primary path: QPDF structure-preserving decryption keeps 100% of /Names /Dests (named destinations),
+        // internal /GoTo links, PushButtons, /Outlines bookmarks, and AcroForms intact.
+        byte[]? qpdfDecrypted = QpdfNativeOptimizer.TryDecryptPreservingStructure(pdfBytes, currentPassword);
+        if (qpdfDecrypted is not null && qpdfDecrypted.Length >= 64)
+            return qpdfDecrypted;
+
         var sw = Stopwatch.StartNew();
         lock (PdfiumNative.SyncRoot)
         {
             using var src = new PdfiumDocHandle(pdfBytes, currentPassword);
             int[] all = Enumerable.Range(0, src.PageCount).ToArray();
-            byte[] result = ImportPagesToCleanPdfLocked(src.Doc, all);
-            AppLogger.Action("Security", $"Unlocked PDF (vector) in {sw.ElapsedMilliseconds}ms");
+            byte[] result = ComposePages(pdfBytes, currentPassword, all, keepAttachments: true);
+            AppLogger.Action("Security", $"Unlocked PDF (vector fallback) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
     }
@@ -1471,12 +1709,17 @@ public static partial class PdfOperations
         if (string.IsNullOrEmpty(userPassword) && string.IsNullOrEmpty(ownerPassword))
             throw new ArgumentException("Enter at least an Open password or a Permissions (Owner) password.");
 
+        // Whoever has the owner's password has all rights. If it were the same as the open password, no limit would hold for anybody.
+        if (string.IsNullOrEmpty(ownerPassword)) ownerPassword = userPassword;
+        if (ownerPassword == userPassword && !(allowPrint && allowCopy && allowModify))
+            ownerPassword = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+
         void ApplySecuritySettings(PdfDocument targetDoc)
         {
             targetDoc.SecurityHandler.SetEncryptionToV5();
             if (!string.IsNullOrEmpty(userPassword))
                 targetDoc.SecuritySettings.UserPassword = userPassword;
-            targetDoc.SecuritySettings.OwnerPassword = string.IsNullOrEmpty(ownerPassword) ? userPassword! : ownerPassword;
+            targetDoc.SecuritySettings.OwnerPassword = ownerPassword!;
             targetDoc.SecuritySettings.PermitPrint = allowPrint;
             targetDoc.SecuritySettings.PermitFullQualityPrint = allowPrint;
             targetDoc.SecuritySettings.PermitExtractContent = allowCopy;

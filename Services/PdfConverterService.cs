@@ -37,7 +37,7 @@ public sealed record VisualLine(
             {
                 double gap = runs[i].Left - runs[i - 1].Right;
                 double spThresh = Math.Max(runs[i].FontSizePt * 0.16, 1.4);
-                if (gap > spThresh && sb.Length > 0 && sb[^1] != ' ' && !runs[i].Text.StartsWith(' '))
+                if ((gap > spThresh || runs[i].WholeWord && runs[i - 1].WholeWord) && sb.Length > 0 && sb[^1] != ' ' && !runs[i].Text.StartsWith(' '))
                     sb.Append(' ');
             }
             sb.Append(runs[i].Text);
@@ -87,7 +87,8 @@ public sealed record TableSnipOptions(
     bool MergeWrappedRows = true,
     double RowToleranceScale = 1.0,
     int OcrDpi = 220,
-    double[]? CustomColumnSplitsVisualX = null);
+    double[]? CustomColumnSplitsVisualX = null,
+    double[]? CustomRowSplitsVisualY = null);
 
 public sealed record TableSnipResult(
     List<string[]> Rows,
@@ -105,11 +106,20 @@ public sealed record TableSnipResult(
     double VisualRegionRight = 0,
     double VisualRegionBottom = 0,
     double VisualRegionTop = 0,
-    double[]? DetectedColumnSplitsX = null);
+    double[]? DetectedColumnSplitsX = null,
+    double[]? DetectedRowSplitsY = null);
 
-public abstract record PageBlock(double TopY, double BottomY);
+public abstract record PageBlock(double TopY, double BottomY)
+{
+    /// <summary>0: across the page. 1, 2, 3: in this column of running text.</summary>
+    public int Column { get; init; }
+}
 public sealed record TablePageBlock(DetectedTable Table) : PageBlock(Table.TopY, Table.BottomY);
-public sealed record LinePageBlock(VisualLine Line, string? BannerFillHex) : PageBlock(Line.Top, Line.Bottom);
+public sealed record LinePageBlock(VisualLine Line, string? BannerFillHex) : PageBlock(Line.Top, Line.Bottom)
+{
+    /// <summary>Text that stands slanted or on its side on the page, where it really stands. The line itself then stands below the page's text.</summary>
+    public IReadOnlyList<StyledTextSpan> Turned { get; init; } = [];
+}
 public sealed record ImagePageBlock(PageEmbeddedImage Image) : PageBlock(Image.Top, Image.Bottom);
 
 public static partial class PdfConverterService
@@ -140,11 +150,31 @@ public static partial class PdfConverterService
     // 0. Core Page Structural Analyzer: Vector Grids + Borderless Tables + Styled Lines
     // =======================================================================
 
+    /// <param name="onOcr">Receives the recognised words when OCR was needed for the page or a part of it.</param>
     public static async Task<List<PageBlock>> AnalyzePageStructureAsync(
         PdfEngine engine,
         int pageIndex,
         bool useOcrForScanned,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<OcrPageResult>? onOcr = null)
+    {
+        await Threads.OffTheWindow();
+        var slanted = new List<StyledTextSpan>();
+        List<PageBlock> blocks = await AnalyzeUprightTextAsync(engine, pageIndex, useOcrForScanned, slanted, ct, onOcr).ConfigureAwait(false);
+        // A diagonal watermark is not lost, but it stands below the page's text instead of inside its tables.
+        foreach (var same in slanted.GroupBy(s => s.Text, StringComparer.Ordinal))
+            foreach (VisualLine line in GroupSpansIntoVisualLines([new StyledTextSpan(36, 540, 1, 12, same.Key, "Calibri", 10, false, true, false, "7F7F7F")]))
+                blocks.Add(new LinePageBlock(line, null) { Turned = [.. same] });
+        return blocks;
+    }
+
+    private static async Task<List<PageBlock>> AnalyzeUprightTextAsync(
+        PdfEngine engine,
+        int pageIndex,
+        bool useOcrForScanned,
+        List<StyledTextSpan> slanted,
+        CancellationToken ct,
+        Action<OcrPageResult>? onOcr)
     {
         PdfPageSize sz = engine.PageSizes[pageIndex];
         PageVectorGraphics vectors;
@@ -153,6 +183,14 @@ public static partial class PdfConverterService
         {
             vectors = engine.GetPageVectorGraphics(pageIndex);
             spans = engine.GetStyledTextRuns(pageIndex, vectors);
+            slanted.AddRange(spans.Where(s => s.Slanted));
+            spans.RemoveAll(s => s.Slanted);
+            if (slanted.Count > 0 && engine.GetPageCoordMap(pageIndex, Math.Max(1.0, sz.WidthPt), Math.Max(1.0, sz.HeightPt), 0) is { IsValid: true } seen)
+            {
+                List<StyledTextSpan> placed = TransformSpansToVisualCoords(slanted, seen, sz.HeightPt);
+                slanted.Clear();
+                slanted.AddRange(placed);
+            }
         }
         catch (Exception ex)
         {
@@ -173,10 +211,11 @@ public static partial class PdfConverterService
                 rawJoin.Append(' ');
             }
             TextQualityReport tq = TextQualitySanitizer.EvaluateTextQuality(rawJoin.ToString());
-            if (tq.NeedsOcrFallback && useOcrForScanned)
+            bool misread = !tq.NeedsOcrFallback && useOcrForScanned && TextQualitySanitizer.PlainWordShare(rawJoin.ToString()) < 0.75 && engine.IsScan(pageIndex);
+            if ((tq.NeedsOcrFallback || misread) && useOcrForScanned)
             {
                 brokenDigitalLayer = true;
-                brokenReason = tq.Reason;
+                brokenReason = misread ? "the scanner's own text is mostly unreadable" : tq.Reason;
             }
             else
             {
@@ -222,6 +261,12 @@ public static partial class PdfConverterService
                 if (ocr is not null && ocr.Words.Count > 0)
                 {
                     PageCoordMap ocrMap = engine.GetPageCoordMap(pageIndex, ocr.ImageWidth, ocr.ImageHeight, 0);
+                    onOcr?.Invoke(ocr);
+                    if (spans.Count == 0)
+                    {
+                        (PageVectorGraphics drawn, ocr) = ScanLineFinder.Straighten(engine, pageIndex, ocr);
+                        if (vectors.HLines.Count + vectors.VLines.Count < drawn.HLines.Count + drawn.VLines.Count) vectors = drawn;
+                    }
                     spans.AddRange(MapOcrWordsToStyledSpans(ocr, sz, ocrMap));
                 }
             }
@@ -317,13 +362,15 @@ public static partial class PdfConverterService
             bottomBlocks.Sort((a, b) => b.TopY.CompareTo(a.TopY));
 
             var ordered = new List<PageBlock>(topBlocks);
+            int column = 0;
             foreach (var (cL, cR) in detectedCols)
             {
+                column++;
                 var cSpans = colBandSpans.Where(s => ((s.Left + s.Right) * 0.5) >= cL && ((s.Left + s.Right) * 0.5) < cR).ToList();
                 foreach (VisualLine cl in GroupSpansIntoVisualLines(cSpans))
                 {
                     string? bf = FindCoveringFillHex(vectors.FillRects, cl.Left, cl.Right, cl.Bottom, cl.Top, minCoverage: 0.7);
-                    ordered.Add(new LinePageBlock(cl, bf));
+                    ordered.Add(new LinePageBlock(cl, bf) { Column = column });
                 }
             }
             ordered.AddRange(bottomBlocks);
@@ -421,7 +468,7 @@ public static partial class PdfConverterService
 
             double[] colXs = ClusterCoords(compV.Select(v => v.X).ToList(), tolerance: 2.2, descending: false);
             double[] rowYs = ClusterCoords(compH.Select(h => h.Y).ToList(), tolerance: 1.8, descending: true);
-            if (colXs.Length < 3 || rowYs.Length < 3) continue; // At least 2x2 cells
+            if (colXs.Length < 3 || rowYs.Length < 2) continue; // At least two cells side by side
 
             double tblL = colXs[0], tblR = colXs[^1], tblTop = rowYs[0], tblBot = rowYs[^1];
             if ((tblR - tblL) < 80.0 || (tblTop - tblBot) < 12.0) continue;
@@ -445,7 +492,7 @@ public static partial class PdfConverterService
             bool HasVBorder(int colLineIdx, double yTop, double yBot)
             {
                 double x = colXs[colLineIdx];
-                double need = Math.Max(2.2, (yTop - yBot) * 0.48);
+                double need = Math.Max(Math.Min(2.2, (yTop - yBot) * 0.8), (yTop - yBot) * 0.48);
                 foreach (VectorVLine v in compV)
                 {
                     if (Math.Abs(v.X - x) <= 2.5)
@@ -460,7 +507,7 @@ public static partial class PdfConverterService
             bool HasHBorder(int rowLineIdx, double xLeft, double xRight)
             {
                 double y = rowYs[rowLineIdx];
-                double need = Math.Max(4.0, (xRight - xLeft) * 0.48);
+                double need = Math.Max(Math.Min(4.0, (xRight - xLeft) * 0.8), (xRight - xLeft) * 0.48); // also between the two lines of a double rule
                 foreach (VectorHLine h in compH)
                 {
                     if (Math.Abs(h.Y - y) <= 2.2)
@@ -471,6 +518,10 @@ public static partial class PdfConverterService
                 }
                 return false;
             }
+
+            // Words that pass a column line show that the line is not there in this row; text is never read across a real one
+            bool TextRunsAcross(double x, double yTop, double yBot) => insideIndices.Any(si => spans[si].Left < x - 8 && spans[si].Right > x + 8
+                && (spans[si].Bottom + spans[si].Top) * 0.5 is double cy && cy < yTop && cy > yBot && spans[si].Text.Contains(' '));
 
             // Detect merged cells (colspan & rowspan) where internal grid lines are absent
             var visitedCell = new bool[rows, cols];
@@ -484,7 +535,7 @@ public static partial class PdfConverterService
 
                     int colSpan = 1;
                     while (c + colSpan < cols && !visitedCell[r, c + colSpan] &&
-                           !HasVBorder(c + colSpan, rowYs[r], rowYs[r + 1]))
+                           (!HasVBorder(c + colSpan, rowYs[r], rowYs[r + 1]) || TextRunsAcross(colXs[c + colSpan], rowYs[r], rowYs[r + 1])))
                     {
                         colSpan++;
                     }
@@ -518,6 +569,9 @@ public static partial class PdfConverterService
                             cellSpans.Add(sp);
                     }
 
+                    // The rule under the last line of a cell is the edge of the cell, not an underline
+                    for (int k = 0; k < cellSpans.Count; k++)
+                        if (cellSpans[k].IsUnderline && (double.IsNaN(cellSpans[k].BaselineY) ? cellSpans[k].Bottom : cellSpans[k].BaselineY) - cb < 5) cellSpans[k] = cellSpans[k] with { IsUnderline = false };
                     List<VisualLine> cellLines = GroupSpansIntoVisualLines(cellSpans);
                     string? fillHex = FindCoveringFillHex(vectors.FillRects, cl, cr, cb, ct, minCoverage: 0.55);
 
@@ -1183,6 +1237,25 @@ public static partial class PdfConverterService
     //    Paragraphs, Numbered Lists, Real Vector-Bordered Tables & Merged Cells
     // =======================================================================
 
+    /// <summary>
+    /// Opens the document for an export. Pages whose text mostly lies on its side or upside down are turned until it reads upright;
+    /// otherwise every letter would count as a line of its own. The turned copy lives in memory only.
+    /// </summary>
+    private static PdfEngine OpenForReading(byte[] pdfBytes, string name, string? password, IReadOnlyList<int> pages) =>
+        PdfEngine.OpenBytes(WithFieldTexts(PdfOperations.TurnTextUpright(pdfBytes, password, pages), password, pages), name, name, password);
+
+    /// <summary>What is typed into fields and notes on the page is not part of the page's text. In this copy it is.</summary>
+    private static byte[] WithFieldTexts(byte[] pdfBytes, string? password, IReadOnlyList<int> pages)
+    {
+        try { return PdfOperations.FlattenAnnotations(pdfBytes, password, pages); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Convert", "Form fields and notes could not be added to the export", ex.Message);
+            return pdfBytes;
+        }
+    }
+
     public static async Task ExportToWordAsync(
         byte[] pdfBytes,
         string? password,
@@ -1193,6 +1266,7 @@ public static partial class PdfConverterService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0)
             throw new InvalidOperationException("No PDF pages provided for Word export.");
 
@@ -1202,17 +1276,15 @@ public static partial class PdfConverterService
         string tmpDocx = $"{outputDocxPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-        using (var engine = PdfEngine.OpenBytes(pdfBytes, "word_src.pdf", "word_src.pdf", password))
+        using (var engine = OpenForReading(pdfBytes, "word_src.pdf", password, pageIndices))
+        using (var drawings = new PdfOperations.PageDrawings(engine.RawBytes, password))
         using (WordprocessingDocument doc = WordprocessingDocument.Create(tmpDocx, WordprocessingDocumentType.Document))
         {
         MainDocumentPart mainPart = doc.AddMainDocumentPart();
         var body = new W.Body();
         mainPart.Document = new W.Document(body);
 
-        int firstValidPage = pageIndices.FirstOrDefault(p => p >= 0 && p < engine.PageCount, -1);
-        double firstW = firstValidPage >= 0 ? engine.PageSizes[firstValidPage].WidthPt : 595.0;
-        double firstH = firstValidPage >= 0 ? engine.PageSizes[firstValidPage].HeightPt : 842.0;
-        double measuredMarginL = 54.0, measuredMarginR = 54.0, measuredMarginT = 48.0, measuredMarginB = 48.0;
+        SetModernLayout(mainPart);
         uint nextDocPrId = 1;
 
         for (int idx = 0; idx < pageIndices.Count; idx++)
@@ -1222,114 +1294,28 @@ public static partial class PdfConverterService
             if (p < 0 || p >= engine.PageCount) continue;
 
             progress?.Report($"Converting page {p + 1} to Word ({idx + 1}/{pageIndices.Count})...");
-            PdfPageSize pageSize = engine.PageSizes[p];
             List<PageBlock> blocks = await AnalyzePageStructureAsync(engine, p, useOcrForScanned, ct).ConfigureAwait(false);
-
-            // Include real embedded images (logos, charts, signatures, diagrams — skip full-page scan backdrop when text/OCR exists)
-            List<PageEmbeddedImage> pageImages = engine.GetPageEmbeddedImages(p, skipFullPageBackdrop: blocks.Count > 0);
-            foreach (PageEmbeddedImage img in pageImages.OrderByDescending(i => i.Top))
-            {
-                int insIdx = blocks.FindIndex(b => b.TopY < img.Top);
-                if (insIdx < 0) blocks.Add(new ImagePageBlock(img));
-                else blocks.Insert(insIdx, new ImagePageBlock(img));
-            }
-
-            if (idx > 0)
-                body.Append(new W.Paragraph(new W.Run(new W.Break { Type = W.BreakValues.Page })));
-
-            if (blocks.Count == 0)
-            {
-                body.Append(CreateSimpleWordParagraph($"[Page {p + 1} — no text detected]", "Calibri", 9.0, false, false, "777777", W.JustificationValues.Left, 60));
-                continue;
-            }
-
-            // Compute actual page content bounds for accurate margins & indentation!
-            double pageMinL = blocks.Min(b => b switch { TablePageBlock tb => tb.Table.LeftX, LinePageBlock lb => lb.Line.Left, ImagePageBlock ib => ib.Image.Left, _ => 54.0 });
-            double pageMaxR = blocks.Max(b => b switch { TablePageBlock tb => tb.Table.RightX, LinePageBlock lb => lb.Line.Right, ImagePageBlock ib => ib.Image.Right, _ => pageSize.WidthPt - 54.0 });
-            double pageMaxT = blocks.Max(b => b.TopY);
-            double pageMinB = blocks.Min(b => b.BottomY);
-
-            if (idx == 0)
-            {
-                measuredMarginL = Math.Clamp(pageMinL, 28.0, 90.0);
-                measuredMarginR = Math.Clamp(pageSize.WidthPt - pageMaxR, 28.0, 90.0);
-                measuredMarginT = Math.Clamp(pageSize.HeightPt - pageMaxT, 28.0, 84.0);
-                measuredMarginB = Math.Clamp(pageMinB, 28.0, 84.0);
-            }
-
-            double printableWidthPt = Math.Max(360.0, pageSize.WidthPt - measuredMarginL - measuredMarginR);
-            int printableWidthTwips = (int)Math.Round(printableWidthPt * 20.0);
-
-            double medianLineGap = ComputeMedianBlockGap(blocks);
-            double prevBottomY = blocks[0].TopY;
-
-            int bi = 0;
-            while (bi < blocks.Count)
-            {
-                if (blocks[bi] is ImagePageBlock ib)
-                {
-                    int beforeSpace = bi == 0 ? 0 : ComputeBeforeSpacingTwips(prevBottomY, ib.TopY, medianLineGap);
-                    body.Append(BuildWordImageParagraph(mainPart, ib.Image, printableWidthPt, pageMinL, pageMaxR, beforeSpace, nextDocPrId++));
-                    prevBottomY = ib.BottomY;
-                    bi++;
-                    continue;
-                }
-
-                if (blocks[bi] is TablePageBlock tb)
-                {
-                    int beforeSpace = bi == 0 ? 0 : ComputeBeforeSpacingTwips(prevBottomY, tb.TopY, medianLineGap);
-                    if (beforeSpace >= 120)
-                        body.Append(new W.Paragraph(new W.ParagraphProperties(new W.SpacingBetweenLines { Before = Math.Min(beforeSpace, 360).ToString(CultureInfo.InvariantCulture), After = "0" })));
-
-                    body.Append(BuildHighFidelityWordTable(tb.Table, printableWidthTwips, tableStyle));
-                    prevBottomY = tb.BottomY;
-                    bi++;
-                    continue;
-                }
-
-                // Group consecutive free lines that form a single wrapped paragraph (preserves natural Word editing & inline bold/italic/font!)
-                var paraLines = new List<LinePageBlock> { (LinePageBlock)blocks[bi++] };
-                while (bi < blocks.Count && blocks[bi] is LinePageBlock nextLb && CanReflowIntoParagraph(paraLines[^1], nextLb, pageMinL, pageMaxR, medianLineGap))
-                {
-                    paraLines.Add(nextLb);
-                    bi++;
-                }
-
-                int beforeTwips = (bi - paraLines.Count) == 0 ? 0 : ComputeBeforeSpacingTwips(prevBottomY, paraLines[0].TopY, medianLineGap);
-                prevBottomY = paraLines[^1].BottomY;
-
-                body.Append(BuildReflowedWordParagraph(paraLines, pageMinL, pageMaxR, beforeTwips));
-            }
+            // Logos and signatures. The picture of a scanned page is left out when its text was read.
+            List<PageEmbeddedImage> pageImages = AsSeen(engine, p, engine.GetPageEmbeddedImages(p, skipFullPageBackdrop: blocks.Count > 0));
+            pageImages.InsertRange(0, drawings.Get(p, DrawnByWord(blocks, engine.PageSizes[p].HeightPt)));
+            foreach (OpenXmlElement part in BuildWordPage(mainPart, blocks, pageImages, engine.PageSizes[p], tableStyle, ref nextDocPrId)) body.Append(part);
         }
 
-        // Strict CT_SectPr order: pgSz -> pgMar
-        bool isLandscape = firstW > firstH;
-        body.Append(new W.SectionProperties(
-            new W.PageSize
-            {
-                Width = (uint)Math.Round(firstW * 20.0),
-                Height = (uint)Math.Round(firstH * 20.0),
-                Orient = isLandscape ? W.PageOrientationValues.Landscape : W.PageOrientationValues.Portrait
-            },
-            new W.PageMargin
-            {
-                Top = (int)Math.Round(measuredMarginT * 20.0),
-                Bottom = (int)Math.Round(measuredMarginB * 20.0),
-                Left = (uint)Math.Round(measuredMarginL * 20.0),
-                Right = (uint)Math.Round(measuredMarginR * 20.0),
-                Header = 360U,
-                Footer = 360U,
-                Gutter = 0U
-            }));
+        // The last section belongs to the document itself, not to a paragraph; otherwise Word adds an empty page
+        if (body.LastChild is W.Paragraph { ParagraphProperties.SectionProperties: { } last } end)
+        {
+            last.Remove();
+            body.Append(last);
+        }
 
         mainPart.Document.Save();
         }
-        File.Move(tmpDocx, outputDocxPath, overwrite: true);
+        SafeFile.CommitTempFile(tmpDocx, outputDocxPath);
         AppLogger.Action("Convert", $"Exported {pageIndices.Count} page(s) to high-fidelity Word '{outputDocxPath}' in {sw.ElapsedMilliseconds}ms");
         }
         finally
         {
-            if (File.Exists(tmpDocx)) { try { File.Delete(tmpDocx); } catch (Exception) { /* Best-effort temp file cleanup */ } }
+            SafeFile.TryDelete(tmpDocx, "Convert");
         }
     }
 
@@ -1363,76 +1349,6 @@ public static partial class PdfConverterService
         return true;
     }
 
-    private static W.Paragraph BuildReflowedWordParagraph(List<LinePageBlock> paraLines, double pageMinL, double pageMaxR, int beforeTwips)
-    {
-        LinePageBlock first = paraLines[0];
-        bool isDarkBanner = first.BannerFillHex is not null && IsDarkHex(first.BannerFillHex);
-        string? shadeFill = first.BannerFillHex;
-        if (shadeFill is null && first.Line.Runs.All(r => IsNearWhiteHex(r.ColorHex)))
-        {
-            isDarkBanner = true;
-            shadeFill = "1F3864";
-        }
-
-        W.JustificationValues align;
-        if (paraLines.Count >= 2 && IsJustifiedParagraph(paraLines, pageMaxR))
-            align = W.JustificationValues.Both;
-        else
-            align = DetectLineAlignment(first.Line, pageMinL, pageMaxR);
-
-        // Preserve left & hanging indentation for BOTH Left and Justified paragraphs (quantized to 36 twips to kill glyph-box jitter)
-        static int SnapIndent(double pt) => Math.Max(0, (int)Math.Round((pt * 20.0) / 36.0) * 36);
-        bool keepLeftIndent = align == W.JustificationValues.Left || align == W.JustificationValues.Both;
-        int firstLineIndentTwips = keepLeftIndent ? SnapIndent(first.Line.Left - pageMinL) : 0;
-        int hangingTwips = 0;
-        int bodyLeftTwips = firstLineIndentTwips;
-        if (keepLeftIndent && paraLines.Count >= 2)
-        {
-            double hangPt = paraLines[1].Line.Left - first.Line.Left;
-            if (hangPt >= 5.0 && hangPt <= 48.0)
-            {
-                bodyLeftTwips = SnapIndent(paraLines[1].Line.Left - pageMinL);
-                hangingTwips = Math.Max(0, bodyLeftTwips - firstLineIndentTwips);
-            }
-        }
-
-        // Strict CT_PPr sequence: shd -> spacing -> ind -> jc
-        var pPr = new W.ParagraphProperties();
-        if (shadeFill is not null)
-            pPr.Append(new W.Shading { Val = W.ShadingPatternValues.Clear, Fill = shadeFill });
-
-        pPr.Append(new W.SpacingBetweenLines
-        {
-            Before = Math.Max(0, beforeTwips).ToString(CultureInfo.InvariantCulture),
-            After = isDarkBanner ? "100" : "60",
-            Line = isDarkBanner ? "260" : "250"
-        });
-
-        if (isDarkBanner)
-            pPr.Append(new W.Indentation { Left = "120", Right = "120" });
-        else if (hangingTwips >= 72)
-            pPr.Append(new W.Indentation { Left = bodyLeftTwips.ToString(CultureInfo.InvariantCulture), Hanging = hangingTwips.ToString(CultureInfo.InvariantCulture) });
-        else if (firstLineIndentTwips >= 72)
-            pPr.Append(new W.Indentation { Left = firstLineIndentTwips.ToString(CultureInfo.InvariantCulture) });
-
-        pPr.Append(new W.Justification { Val = align });
-
-        var para = new W.Paragraph(pPr);
-        for (int li = 0; li < paraLines.Count; li++)
-        {
-            VisualLine line = paraLines[li].Line;
-            if (li > 0 && line.Runs.Count > 0)
-            {
-                // Insert clean space joining wrapped lines inside the paragraph
-                StyledTextSpan prevLast = paraLines[li - 1].Line.Runs[^1];
-                if (!prevLast.Text.EndsWith('-'))
-                    para.Append(CreateWordRun(" ", prevLast, isDarkBanner));
-            }
-            AppendVisualLineRuns(para, line.Runs, isDarkBanner);
-        }
-        return para;
-    }
-
     private static void AppendVisualLineRuns(W.Paragraph para, List<StyledTextSpan> runs, bool allowWhiteText)
     {
         for (int i = 0; i < runs.Count; i++)
@@ -1453,8 +1369,8 @@ public static partial class PdfConverterService
     private static W.Run CreateWordRun(string text, StyledTextSpan style, bool allowWhiteText)
     {
         string safeColor = (!allowWhiteText && IsNearWhiteHex(style.ColorHex)) ? "1F1F1F" : style.ColorHex;
-        string font = string.IsNullOrWhiteSpace(style.FontName) ? "Calibri" : style.FontName;
-        double pt = Math.Clamp(style.FontSizePt, 7.0, 28.0);
+        string font = WordFont(style.FontName);
+        double pt = ClampedSize(style);
 
         // Strict CT_RPr sequence: rFonts -> b -> i -> color -> sz -> u
         var rPr = new W.RunProperties();
@@ -1463,91 +1379,26 @@ public static partial class PdfConverterService
         if (style.IsItalic) rPr.Append(new W.Italic());
         rPr.Append(new W.Color { Val = safeColor });
         rPr.Append(new W.FontSize { Val = ((int)Math.Round(pt * 2.0)).ToString(CultureInfo.InvariantCulture) });
+        rPr.Append(new W.FontSizeComplexScript { Val = ((int)Math.Round(pt * 2.0)).ToString(CultureInfo.InvariantCulture) }); // Hindi and other Indian scripts
         if (style.IsUnderline) rPr.Append(new W.Underline { Val = W.UnderlineValues.Single });
 
         return new W.Run(rPr, new W.Text(SanitizeXml(text)) { Space = SpaceProcessingModeValues.Preserve });
     }
 
-    private static W.Paragraph CreateSimpleWordParagraph(string text, string font, double pt, bool bold, bool italic, string colorHex, W.JustificationValues align, int beforeTwips)
-    {
-        var pPr = new W.ParagraphProperties(
-            new W.SpacingBetweenLines { Before = beforeTwips.ToString(CultureInfo.InvariantCulture), After = "60", Line = "240" },
-            new W.Justification { Val = align });
-        var dummy = new StyledTextSpan(0, 10, 0, 10, text, font, pt, bold, italic, false, colorHex);
-        return new W.Paragraph(pPr, CreateWordRun(text, dummy, allowWhiteText: false));
-    }
-
-    /// <summary>Embeds a native PNG image into Word using strict ECMA-376 DrawingML (0 OpenXmlValidator errors).</summary>
-    private static W.Paragraph BuildWordImageParagraph(
-        MainDocumentPart mainPart,
-        PageEmbeddedImage img,
-        double printableWidthPt,
-        double pageMinL,
-        double pageMaxR,
-        int beforeTwips,
-        uint docPrId)
-    {
-        ImagePart imgPart = mainPart.AddImagePart(ImagePartType.Png);
-        using (var ms = new MemoryStream(img.PngBytes))
-            imgPart.FeedData(ms);
-        string relId = mainPart.GetIdOfPart(imgPart);
-
-        double wPt = Math.Max(16.0, img.Right - img.Left);
-        double hPt = Math.Max(16.0, img.Top - img.Bottom);
-        double maxW = Math.Max(120.0, printableWidthPt);
-        double maxH = 480.0; // 6.67 in max so image fits cleanly on a Word page
-        double scale = Math.Min(1.0, Math.Min(maxW / wPt, maxH / hPt));
-        long cx = (long)Math.Round(wPt * scale * 12700.0); // 1 pt = 12,700 EMUs
-        long cy = (long)Math.Round(hPt * scale * 12700.0);
-
-        double centerDist = Math.Abs(((img.Left + img.Right) * 0.5) - ((pageMinL + pageMaxR) * 0.5));
-        W.JustificationValues align = centerDist <= 28.0 ? W.JustificationValues.Center
-            : (pageMaxR - img.Right) < 18.0 && (img.Left - pageMinL) > 80.0 ? W.JustificationValues.Right
-            : W.JustificationValues.Left;
-
-        var drawing = new W.Drawing(
-            new DW.Inline(
-                new DW.Extent { Cx = cx, Cy = cy },
-                new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
-                new DW.DocProperties { Id = docPrId, Name = $"Image_{docPrId}" },
-                new DW.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
-                new A.Graphic(
-                    new A.GraphicData(
-                        new PIC.Picture(
-                            new PIC.NonVisualPictureProperties(
-                                new PIC.NonVisualDrawingProperties { Id = docPrId, Name = $"img_{docPrId}.png" },
-                                new PIC.NonVisualPictureDrawingProperties()),
-                            new PIC.BlipFill(
-                                new A.Blip { Embed = relId },
-                                new A.Stretch(new A.FillRectangle())),
-                            new PIC.ShapeProperties(
-                                new A.Transform2D(
-                                    new A.Offset { X = 0L, Y = 0L },
-                                    new A.Extents { Cx = cx, Cy = cy }),
-                                new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle }))
-                    ) { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" })
-            ) { DistanceFromTop = 0U, DistanceFromBottom = 0U, DistanceFromLeft = 0U, DistanceFromRight = 0U });
-
-        var pPr = new W.ParagraphProperties(
-            new W.SpacingBetweenLines { Before = Math.Clamp(beforeTwips, 0, 480).ToString(CultureInfo.InvariantCulture), After = "80" },
-            new W.Justification { Val = align });
-
-        return new W.Paragraph(pPr, new W.Run(drawing));
-    }
-
-    private static W.Table BuildHighFidelityWordTable(DetectedTable table, int printableWidthTwips, WordTableStyle tableStyle)
+    private static W.Table BuildHighFidelityWordTable(DetectedTable table, int printableWidthTwips, WordTableStyle tableStyle, WordPage page)
     {
         int rows = table.RowCount;
         int cols = table.ColCount;
 
         double totalPdfW = Math.Max(100.0, table.ColXs[^1] - table.ColXs[0]);
-        int tblWidthTwips = Math.Clamp((int)Math.Round(totalPdfW * 20.0), 2880, printableWidthTwips);
+        int tblWidthTwips = Math.Min((int)Math.Round(totalPdfW * 20.0), printableWidthTwips);
+        double[] rowTops = RowTops(table);
         var colTwips = new int[cols];
         int used = 0;
         for (int c = 0; c < cols; c++)
         {
             double frac = (table.ColXs[c + 1] - table.ColXs[c]) / totalPdfW;
-            colTwips[c] = (c == cols - 1) ? Math.Max(480, tblWidthTwips - used) : Math.Max(480, (int)Math.Round(tblWidthTwips * frac));
+            colTwips[c] = (c == cols - 1) ? Math.Max(60, tblWidthTwips - used) : Math.Max(60, (int)Math.Round(tblWidthTwips * frac));
             used += colTwips[c];
         }
 
@@ -1640,6 +1491,7 @@ public static partial class PdfConverterService
 
             var trPr = new W.TableRowProperties();
             trPr.Append(new W.CantSplit());
+            trPr.Append(new W.TableRowHeight { Val = (uint)Math.Max(20, Math.Round(((rowTops[r] - rowTops[r + 1]) * page.Squeeze - RowRule(table)) * 20)), HeightType = W.HeightRuleValues.AtLeast });
             if (isHeaderRow) trPr.Append(new W.TableHeader());
             wRow.Append(trPr);
 
@@ -1663,7 +1515,7 @@ public static partial class PdfConverterService
                     contPr.Append(new W.TableCellWidth { Width = contSpanW.ToString(CultureInfo.InvariantCulture), Type = W.TableWidthUnitValues.Dxa });
                     if (origSpan > 1) contPr.Append(new W.GridSpan { Val = origSpan });
                     contPr.Append(new W.VerticalMerge());
-                    wRow.Append(new W.TableCell(contPr, new W.Paragraph()));
+                    wRow.Append(new W.TableCell(contPr, Small()));
                     continue;
                 }
 
@@ -1701,11 +1553,11 @@ public static partial class PdfConverterService
                     tcPr.Append(new W.Shading { Val = W.ShadingPatternValues.Clear, Fill = fill });
 
                 tcPr.Append(new W.TableCellMargin(
-                    new W.TopMargin { Width = "55", Type = W.TableWidthUnitValues.Dxa },
-                    new W.LeftMargin { Width = "90", Type = W.TableWidthUnitValues.Dxa },
-                    new W.BottomMargin { Width = "55", Type = W.TableWidthUnitValues.Dxa },
-                    new W.RightMargin { Width = "90", Type = W.TableWidthUnitValues.Dxa }));
-                tcPr.Append(new W.TableCellVerticalAlignment { Val = W.TableVerticalAlignmentValues.Center });
+                    new W.TopMargin { Width = "0", Type = W.TableWidthUnitValues.Dxa },
+                    new W.LeftMargin { Width = "0", Type = W.TableWidthUnitValues.Dxa },
+                    new W.BottomMargin { Width = "0", Type = W.TableWidthUnitValues.Dxa },
+                    new W.RightMargin { Width = "0", Type = W.TableWidthUnitValues.Dxa }));
+                tcPr.Append(new W.TableCellVerticalAlignment { Val = W.TableVerticalAlignmentValues.Top });
 
                 var wCell = new W.TableCell(tcPr);
                 bool darkCell = fill is not null && IsDarkHex(fill);
@@ -1715,7 +1567,7 @@ public static partial class PdfConverterService
 
                 if (cell.Lines.Count == 0)
                 {
-                    wCell.Append(new W.Paragraph(new W.ParagraphProperties(new W.SpacingBetweenLines { Before = "0", After = "0" })));
+                    wCell.Append(Small());
                 }
                 else
                 {
@@ -1723,21 +1575,23 @@ public static partial class PdfConverterService
                         ClassifyCellValue(cell.Lines[0].PlainText, out _, out _) is ExcelCellKind.DecimalNumber or ExcelCellKind.IntegerNumber or ExcelCellKind.Percentage)
                         ? W.JustificationValues.Right
                         : DetectTableCellAlignment(cell.Lines, cellLeft, cellRight);
-                    foreach (VisualLine line in cell.Lines)
+                    var places = CellLines(cell, rowTops, page.Height, RowRule(table));
+                    for (int li = 0; li < cell.Lines.Count; li++)
                     {
-                        var pPr = new W.ParagraphProperties(
-                            new W.SpacingBetweenLines { Before = "0", After = "20", Line = "230" },
-                            new W.Justification { Val = cellAlign });
+                        VisualLine line = cell.Lines[li];
+                        (double before, double pitch) = places[li];
+                        var pPr = new W.ParagraphProperties();
+                        bool hasTabs = cellAlign != W.JustificationValues.Right && Tabs(line.Runs, cellLeft) is not null;
+                        if (hasTabs) pPr.Append(Tabs(line.Runs, cellLeft)!);
+                        pPr.Append(Exact(before * page.Squeeze, pitch * page.Squeeze));
+                        W.JustificationValues jc = hasTabs ? W.JustificationValues.Left : cellAlign;
+                        if (jc == W.JustificationValues.Right) pPr.Append(new W.Indentation { Left = Twips(-CellReserve), Right = Twips(Math.Max(0, cellRight - line.Right)) });
+                        else if (jc == W.JustificationValues.Center) pPr.Append(new W.Indentation { Left = Twips(-CellReserve), Right = Twips(-CellReserve) });
+                        else pPr.Append(new W.Indentation { Left = Twips(Math.Max(0, line.Left - cellLeft)), Right = Twips(-CellReserve) });
+                        pPr.Append(new W.Justification { Val = jc });
                         var p = new W.Paragraph(pPr);
-                        if (forceWhiteHeader)
-                        {
-                            var whiteRuns = line.Runs.Select(rn => rn with { ColorHex = "FFFFFF", IsBold = true }).ToList();
-                            AppendVisualLineRuns(p, whiteRuns, allowWhiteText: true);
-                        }
-                        else
-                        {
-                            AppendVisualLineRuns(p, line.Runs, allowWhiteText: darkCell);
-                        }
+                        List<StyledTextSpan> shown = forceWhiteHeader ? [.. line.Runs.Select(rn => rn with { ColorHex = "FFFFFF", IsBold = true })] : line.Runs;
+                        AppendRuns(p, shown, cellLeft, allowWhite: forceWhiteHeader || darkCell);
                         wCell.Append(p);
                     }
                 }
@@ -1771,7 +1625,7 @@ public static partial class PdfConverterService
 
     private static readonly Regex RxNumericTableCell = new(
         @"^(?:[\(\-\+₹$€£¥]|\b(?:rs\.?|inr|usd)\s*)*\d[\d,]*(?:\.\d+)?(?:\s*%|\s*(?:cr|dr)\.?)?\)?$",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     internal static bool LooksLikeNumericTableCell(string? text)
     {
@@ -1846,6 +1700,7 @@ public static partial class PdfConverterService
         if (options.Mode != TableSnipExtractionMode.ForceOcr)
         {
             List<StyledTextSpan> allSpans = engine.GetStyledTextRuns(pageIndex, subVec);
+            allSpans.RemoveAll(s => s.Slanted);
             spans = allSpans.Where(s =>
             {
                 double cx = (s.Left + s.Right) * 0.5;
@@ -1929,9 +1784,12 @@ public static partial class PdfConverterService
         var rowFillHints = new List<bool>();
         int[,]? colSpans = null;
         double[]? detectedSplitsX = null;
+        double[]? detectedSplitsY = null;
         string detectionMode;
 
-        bool hasCustomSplits = options.CustomColumnSplitsVisualX is { Length: > 0 };
+        bool hasCustomColSplits = options.CustomColumnSplitsVisualX is { Length: > 0 };
+        bool hasCustomRowSplits = options.CustomRowSplitsVisualY is { Length: > 0 };
+        bool hasCustomSplits = hasCustomColSplits || hasCustomRowSplits;
 
         // 1. Try vector-bordered + horizontal-ruled table detectors unless user requested Borderless / Custom Splits
         var tables = new List<DetectedTable>();
@@ -1948,20 +1806,25 @@ public static partial class PdfConverterService
             detectionMode = tables[0].IsVectorBordered ? "Vector Grid" : "Horizontal Ruled";
             if (tables[0].ColXs.Length > 2)
                 detectedSplitsX = tables[0].ColXs[1..^1];
+            if (tables[0].RowYs.Length > 2)
+                detectedSplitsY = tables[0].RowYs[1..^1];
             int maxColsTbl = tables.Max(t => t.ColCount);
             var spanRows = new List<int[]>();
             foreach (DetectedTable tbl in tables)
             {
                 for (int r = 0; r < tbl.RowCount; r++)
                 {
-                    // Detect stacked multi-column data rows inside a single horizontal-ruled band
-                    // (e.g., two full data rows sharing one shaded/ruled band with no horizontal line between them).
+                    // Only split stacked sub-rows inside non-bordered horizontal bands (never shatter explicit VectorGrid bordered rows
+                    // where 2+ columns contain wrapped multi-line prose, e.g., legal/MOA clause tables).
                     int multiLineCols = 0;
-                    for (int c = 0; c < tbl.ColCount; c++)
+                    if (!tbl.IsVectorBordered)
                     {
-                        TableCellData cell = tbl.Cells[r, c];
-                        if (!cell.IsMergedContinuation && cell.Lines.Count >= 2)
-                            multiLineCols++;
+                        for (int c = 0; c < tbl.ColCount; c++)
+                        {
+                            TableCellData cell = tbl.Cells[r, c];
+                            if (!cell.IsMergedContinuation && cell.Lines.Count >= 2)
+                                multiLineCols++;
+                        }
                     }
 
                     if (multiLineCols >= 2)
@@ -2066,7 +1929,7 @@ public static partial class PdfConverterService
         {
             detectionMode = hasCustomSplits
                 ? (usedOcr ? "Custom Splits (OCR)" : "Custom Splits")
-                : (usedOcr ? "OCR Smart Table" : "Smart Borderless");
+                : (usedOcr ? "from a scan" : "without lines");
             ExtractBorderlessRegionRows(
                 spans,
                 subVec.HLines,
@@ -2076,8 +1939,10 @@ public static partial class PdfConverterService
                 rowFillHints,
                 out colSpans,
                 out detectedSplitsX,
+                out detectedSplitsY,
                 rowTolScale,
-                options.CustomColumnSplitsVisualX);
+                options.CustomColumnSplitsVisualX,
+                options.CustomRowSplitsVisualY);
         }
 
         if (rowsOut.Count == 0) return Empty();
@@ -2104,7 +1969,7 @@ public static partial class PdfConverterService
         return new TableSnipResult(
             rowsOut, numericCols, hasHeaderRow, colSpans, tsv, htmlFrag, cfHtml,
             rowsOut.Count, maxCols, usedOcr, detectionMode,
-            visRegL, visRegR, visRegB, visRegT, detectedSplitsX);
+            visRegL, visRegR, visRegB, visRegT, detectedSplitsX, detectedSplitsY);
     }
 
     private static bool IsRotatedVisualMapping(PageCoordMap map, PdfPageSize sz)
@@ -2115,7 +1980,8 @@ public static partial class PdfConverterService
         var py = map.PdfToDip(0, Math.Max(10, sz.HeightPt * 0.25));
         bool xAligned = (px.X - o.X) > 2.0 && Math.Abs(px.Y - o.Y) < 2.0;
         bool yAligned = (py.Y - o.Y) < -2.0 && Math.Abs(py.X - o.X) < 2.0;
-        return !(xAligned && yAligned);
+        // A page cut out of a larger one does not begin at 0, 0
+        return !(xAligned && yAligned) || Math.Abs(o.X) > 0.5 || Math.Abs(o.Y - sz.HeightPt) > 0.5;
     }
 
     private static List<StyledTextSpan> TransformSpansToVisualCoords(List<StyledTextSpan> spans, PageCoordMap map, double visualH)
@@ -2192,11 +2058,14 @@ public static partial class PdfConverterService
         List<bool> rowFillHints,
         out int[,]? colSpans,
         out double[]? detectedSplitsX,
+        out double[]? detectedSplitsY,
         double rowTolScale = 1.0,
-        double[]? customSplitsX = null)
+        double[]? customSplitsX = null,
+        double[]? customSplitsY = null)
     {
         colSpans = null;
         detectedSplitsX = null;
+        detectedSplitsY = null;
         List<VisualLine> vLines = GroupSpansIntoVisualLines(spans, rowTolScale);
         if (vLines.Count == 0) return;
 
@@ -2224,6 +2093,63 @@ public static partial class PdfConverterService
         if (colBounds.Length > 2)
             detectedSplitsX = colBounds[1..^1];
         int cols = Math.Max(1, colBounds.Length - 1);
+
+        // If user explicitly placed custom horizontal row dividers, bucket spans strictly by those Y-bands (top-down)
+        if (customSplitsY is { Length: > 0 })
+        {
+            var sortedY = customSplitsY
+                .Where(y => !double.IsNaN(y) && !double.IsInfinity(y))
+                .OrderByDescending(y => y)
+                .ToList();
+            if (sortedY.Count > 0)
+            {
+                detectedSplitsY = [.. sortedY];
+                int bandCount = sortedY.Count + 1;
+                var bandSpans = new List<StyledTextSpan>[bandCount];
+                for (int b = 0; b < bandCount; b++) bandSpans[b] = [];
+
+                foreach (StyledTextSpan sp in spans)
+                {
+                    double cy = (sp.Top + sp.Bottom) * 0.5;
+                    int bandIdx = bandCount - 1;
+                    for (int s = 0; s < sortedY.Count; s++)
+                    {
+                        if (cy >= sortedY[s])
+                        {
+                            bandIdx = s;
+                            break;
+                        }
+                    }
+                    bandSpans[bandIdx].Add(sp);
+                }
+
+                for (int b = 0; b < bandCount; b++)
+                {
+                    if (bandSpans[b].Count == 0) continue;
+                    var cellSpans = new List<StyledTextSpan>[cols];
+                    for (int c = 0; c < cols; c++) cellSpans[c] = [];
+                    foreach (StyledTextSpan sp in bandSpans[b])
+                    {
+                        int bc = FindBestColumn(sp.Left, sp.Right, colBounds);
+                        cellSpans[bc].Add(sp);
+                    }
+                    var row = new string[cols];
+                    for (int c = 0; c < cols; c++)
+                    {
+                        if (cellSpans[c].Count == 0) { row[c] = string.Empty; continue; }
+                        var cellLines = GroupSpansIntoVisualLines(cellSpans[c], rowTolScale);
+                        row[c] = string.Join(" ", cellLines.Select(l => l.PlainText).Where(t => !string.IsNullOrWhiteSpace(t)));
+                    }
+                    if (row.Any(cell => !string.IsNullOrWhiteSpace(cell)))
+                    {
+                        rowsOut.Add(row);
+                        rowBoldHints.Add(bandSpans[b].Any(rn => rn.IsBold));
+                        rowFillHints.Add(false);
+                    }
+                }
+                return;
+            }
+        }
 
         var rawRows = new List<(string[] Cells, VisualLine Line, bool HasBold)>(vLines.Count);
         for (int r = 0; r < vLines.Count; r++)
@@ -2265,6 +2191,14 @@ public static partial class PdfConverterService
         if (mergeWrappedRows && cols >= 2 && rawRows.Count >= 3)
         {
             MergeWrappedContinuationRows(rawRows, hLines, cols);
+        }
+
+        if (rawRows.Count >= 2)
+        {
+            var autoRowSplits = new List<double>(rawRows.Count - 1);
+            for (int r = 0; r < rawRows.Count - 1; r++)
+                autoRowSplits.Add((rawRows[r].Line.Bottom + rawRows[r + 1].Line.Top) * 0.5);
+            detectedSplitsY = [.. autoRowSplits];
         }
 
         foreach (var item in rawRows)
@@ -2704,11 +2638,11 @@ public static partial class PdfConverterService
                 mainPart.Document.Save();
             }
 
-            File.Move(tmp, outputDocxPath, overwrite: true);
+            SafeFile.CommitTempFile(tmp, outputDocxPath);
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ex) { AppLogger.Warn("Convert", "Temp snip docx cleanup failed", ex.Message); }
+            SafeFile.TryDelete(tmp, "Convert");
         }
     }
 
@@ -2795,11 +2729,11 @@ public static partial class PdfConverterService
                 });
                 workbook.Save();
             }
-            File.Move(tmp, outputXlsxPath, overwrite: true);
+            SafeFile.CommitTempFile(tmp, outputXlsxPath);
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ex) { AppLogger.Warn("Convert", "Temp snip xlsx cleanup failed", ex.Message); }
+            SafeFile.TryDelete(tmp, "Convert");
         }
     }
 
@@ -2864,7 +2798,7 @@ public static partial class PdfConverterService
             }
             sb.AppendLine();
         }
-        File.WriteAllText(outputCsvPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+        SafeFile.WriteText(outputCsvPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
     }
 
     public static async Task ExportToExcelAsync(
@@ -2877,6 +2811,7 @@ public static partial class PdfConverterService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0)
             throw new InvalidOperationException("No PDF pages provided for Excel export.");
 
@@ -2886,7 +2821,7 @@ public static partial class PdfConverterService
         string tmpXlsx = $"{outputXlsxPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-        using (var engine = PdfEngine.OpenBytes(pdfBytes, "excel_src.pdf", "excel_src.pdf", password))
+        using (var engine = OpenForReading(pdfBytes, "excel_src.pdf", password, pageIndices))
         using (SpreadsheetDocument doc = SpreadsheetDocument.Create(tmpXlsx, SpreadsheetDocumentType.Workbook))
         {
         WorkbookPart wbPart = doc.AddWorkbookPart();
@@ -2939,12 +2874,12 @@ public static partial class PdfConverterService
         workbook.Append(new S.CalculationProperties { CalculationId = 191029U, FullCalculationOnLoad = true });
         workbook.Save();
         }
-        File.Move(tmpXlsx, outputXlsxPath, overwrite: true);
+        SafeFile.CommitTempFile(tmpXlsx, outputXlsxPath);
         AppLogger.Action("Convert", $"Exported {pageIndices.Count} page(s) to Smart Formula Excel '{outputXlsxPath}' (singleSheet={singleCombinedSheet}) in {sw.ElapsedMilliseconds}ms");
         }
         finally
         {
-            if (File.Exists(tmpXlsx)) { try { File.Delete(tmpXlsx); } catch (Exception) { /* Best-effort temp file cleanup */ } }
+            SafeFile.TryDelete(tmpXlsx, "Convert");
         }
     }
 
@@ -3833,9 +3768,26 @@ public static partial class PdfConverterService
                 t = sz.HeightPt - w.Y * sy;
                 estH = w.Height * sy;
             }
-            list.Add(new StyledTextSpan(l, r, b, t, w.Text, "Calibri", Math.Clamp(estH * 0.85, 7.5, 22.0), false, false, false, "1F1F1F"));
+            list.Add(new StyledTextSpan(l, r, b, t, w.Text, "Calibri", Math.Clamp(estH * 0.85, 7.5, 22.0), false, false, false, "1F1F1F", WholeWord: true));
         }
-        return list;
+        return WithEvenSizes(list);
+    }
+
+    /// <summary>The box round a recognised word is lower when no letter goes up or down. One line has one size, and most lines have the size of the page's text.</summary>
+    private static List<StyledTextSpan> WithEvenSizes(List<StyledTextSpan> words)
+    {
+        if (words.Count < 2) return words;
+        var sizes = new Dictionary<StyledTextSpan, double>(ReferenceEqualityComparer.Instance);
+        var perLine = new List<double>();
+        foreach (VisualLine line in GroupSpansIntoVisualLines(words))
+        {
+            double[] all = [.. line.Runs.SelectMany(r => Enumerable.Repeat(r.FontSizePt, Math.Clamp(r.Text.Length, 1, 40))).Order()];
+            double size = all[(int)(all.Length * 0.6)];
+            perLine.Add(size);
+            foreach (StyledTextSpan r in line.Runs) sizes[r] = r.FontSizePt > size * 1.7 ? r.FontSizePt : size;
+        }
+        double usual = perLine.Order().ElementAt(perLine.Count / 2);
+        return [.. words.Select(w => sizes.TryGetValue(w, out double s) ? w with { FontSizePt = Math.Abs(s - usual) <= usual * 0.18 ? usual : s } : w)];
     }
 
     private static string SanitizeXml(string s)

@@ -3,6 +3,7 @@ bin/
 obj/
 dist/
 ui_audit/
+*_wpftmp.csproj
 
 # IDE & user-specific files
 .vs/
@@ -13,3 +14,15 @@ ui_audit/
 # Local signing certificates / private keys
 *.pfx
 *.p12
+
+# Private client documents and derived outputs - NEVER commit
+QA/corpus/
+QA/reports/
+QA/tools/.venv/
+QA/groundtruth/private/
+QA/synth/pdf/
+/QA/synth/tools/
+QA/synth/office/
+QA/synth/worst/
+QA/synth/settings_out/
+QA/synth/makers/

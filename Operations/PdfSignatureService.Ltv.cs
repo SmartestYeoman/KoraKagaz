@@ -117,6 +117,7 @@ public static partial class PdfSignatureService
         {
             using var chain = new X509Chain();
             chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.DisableCertificateDownloads = StrictOfflineRevocation;
             if (extra is not null)
             {
                 foreach (X509Certificate2 ec in extra)
@@ -588,7 +589,7 @@ public static partial class PdfSignatureService
             int status = (int)seq.ReadEnumeratedValue<OcspResponseStatus>();
             return status == 0 && seq.HasData;
         }
-        catch { return false; }
+        catch { /* Not a valid OCSP response: fail closed. */ return false; }
     }
 
     private enum OcspResponseStatus { Successful = 0, MalformedRequest = 1, InternalError = 2, TryLater = 3, SigRequired = 5, Unauthorized = 6 }
@@ -673,7 +674,7 @@ public static partial class PdfSignatureService
                 byte[] decoded = Convert.FromBase64String(b64);
                 if (decoded.Length >= 32 && decoded[0] == 0x30) { der = decoded; return true; }
             }
-            catch { return false; }
+            catch { /* Not base64 or DER: caller rejects the payload. */ return false; }
         }
         return false;
     }

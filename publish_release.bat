@@ -17,12 +17,17 @@ if errorlevel 1 (
 set "OUT_DIR=%~dp0dist\KoraKagaz_win-x64"
 
 echo ============================================================================
-echo  KoraKagaz v2.2.0 - Production Release Publish (win-x64 Self-Contained)
+echo  KoraKagaz v2.3.0 - Production Release Publish (win-x64 Self-Contained)
 echo ============================================================================
 echo.
 if exist "%~dp0QA\SelfTest.cs" (
     echo [1/5] Running automated self-test ^& torture gate...
-    "%DOTNET%" run -c Release -p:IncludeQaTools=true --project "%~dp0KoraKagaz.csproj" -- --self-test
+    "%DOTNET%" build "%~dp0KoraKagaz.csproj" -c Release -p:IncludeQaTools=true --no-restore >nul
+    if errorlevel 1 (
+        echo [ERROR] QA Release build failed. Aborting release publish.
+        exit /b 1
+    )
+    "%DOTNET%" exec "%~dp0bin\Release\net10.0-windows10.0.19041.0\win-x64\KoraKagaz.dll" --self-test
     if errorlevel 1 (
         echo [ERROR] Self-test failed. Aborting release publish.
         exit /b 1
@@ -101,17 +106,16 @@ for %%D in (qpdf29.dll libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll) d
 )
 
 echo.
-echo [4/5] Digitally signing KoraKagaz.exe ^& KoraKagaz.dll (SmartestYeoman / Contributor: Gemini)...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" ^
-    -TargetFiles "%OUT_DIR%\KoraKagaz.exe;%OUT_DIR%\KoraKagaz.dll" ^
-    -ExportCerPath "%~dp0dist\SmartestYeoman_KoraKagaz_CodeSign.cer"
-if errorlevel 1 (
-    echo [ERROR] Code signing failed.
-    exit /b 1
+if defined KORAKAGAZ_SIGN_THUMBPRINT (
+    echo [4/5] Signing KoraKagaz.exe ^& KoraKagaz.dll...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%OUT_DIR%\KoraKagaz.exe;%OUT_DIR%\KoraKagaz.dll" -Thumbprint "%KORAKAGAZ_SIGN_THUMBPRINT%"
+    if errorlevel 1 exit /b 1
+) else (
+    echo [4/5] Not signed: KORAKAGAZ_SIGN_THUMBPRINT is not set.
 )
 
 echo.
-echo [5/5] Smoke-testing signed standalone KoraKagaz.exe...
+echo [5/5] Smoke-testing KoraKagaz.exe...
 "%OUT_DIR%\KoraKagaz.exe" --smoke-test
 if errorlevel 1 (
     echo [ERROR] Published KoraKagaz.exe failed standalone self-test!

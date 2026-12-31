@@ -16,7 +16,17 @@ using Windows.Media.Ocr;
 
 namespace KoraKagaz;
 
-public sealed record OcrWordBox(string Text, double X, double Y, double Width, double Height);
+/// <param name="Turn">How far the page picture must be turned clockwise (0, 90, 180, 270) for this word to be upright.</param>
+/// <param name="Confidence">How sure the engine was of the least certain character, from 0 to 1. Always 1 from the older engines.</param>
+public sealed record OcrWordBox(string Text, double X, double Y, double Width, double Height, int Turn = 0, float Confidence = 1)
+{
+    /// <summary>Where the word starts and ends on its baseline, and the corner above the start, seen in reading direction.</summary>
+    public (Point Start, Point End, Point Top) Baseline()
+    {
+        Point tl = new(X, Y), tr = new(X + Width, Y), bl = new(X, Y + Height), br = new(X + Width, Y + Height);
+        return Turn switch { 90 => (br, tr, bl), 180 => (tr, tl, br), 270 => (tl, bl, tr), _ => (bl, br, tl) };
+    }
+}
 
 public sealed record OcrPageResult(int PageIndex, string FullText, List<OcrWordBox> Words, int ImageWidth, int ImageHeight);
 
@@ -125,12 +135,14 @@ public static partial class PdfOcrService
     /// <summary>Performs a live uncached check every time Hindi/Bilingual OCR is invoked.</summary>
     public static HindiOcrDependencyStatus GetHindiDependencyStatus(string? languageTag = null)
     {
+        if (UsePpOcr && PpOcrEngine.CanReadHindi) return new(RequiresHindiOcr(languageTag), HasHindiModel: true, HasVcRuntime: true);
         var (loaded, needsUpdate, verText) = CheckVcRedistX64Live();
         return new(RequiresHindiOcr(languageTag), HasTesseractModel("hin"), loaded, needsUpdate, verText);
     }
 
     public static bool IsHindiInstalled()
-        => (HasTesseractModel("hin") && IsVcRedistX64Installed())
+        => (UsePpOcr && PpOcrEngine.CanReadHindi)
+        || (HasTesseractModel("hin") && IsVcRedistX64Installed())
         || GetInstalledLanguages().Any(l => l.Tag.StartsWith("hi", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
@@ -146,7 +158,7 @@ public static partial class PdfOcrService
         string wingetVerb = (loaded && needsUpdate) ? "upgrade" : "install";
         try
         {
-            using var proc = Process.Start(new ProcessStartInfo
+            using var proc = Outside.Start(new ProcessStartInfo
             {
                 FileName = "winget",
                 Arguments = $"{wingetVerb} --id Microsoft.VCRedist.2015+.x64 --exact --accept-package-agreements --accept-source-agreements",
@@ -168,7 +180,7 @@ public static partial class PdfOcrService
 
         try
         {
-            Process.Start(new ProcessStartInfo(VcRedistDownloadUrl) { UseShellExecute = true });
+            Outside.Start(new ProcessStartInfo(VcRedistDownloadUrl) { UseShellExecute = true });
             return (false, false, "Opened official Microsoft VC++ x64 Runtime download in your browser. Run vc_redist.x64.exe, then click Re-check or Skip.");
         }
         catch (Exception ex)
@@ -221,17 +233,18 @@ public static partial class PdfOcrService
         var installed = GetInstalledLanguages();
         var choices = new List<(string Tag, string DisplayName)>();
         bool hasHi = IsHindiInstalled();
-        bool hasEn = HasTesseractModel("eng") || installed.Any(l => l.Tag.StartsWith("en", StringComparison.OrdinalIgnoreCase));
+        bool newEngine = UsePpOcr && PpOcrEngine.IsAvailable;
+        bool hasEn = newEngine || HasTesseractModel("eng") || installed.Any(l => l.Tag.StartsWith("en", StringComparison.OrdinalIgnoreCase));
 
         if (hasHi && hasEn)
-            choices.Add((BilingualTag, "Auto Bilingual — Hindi + English (हिन्दी + EN)"));
+            choices.Add((BilingualTag, "English and Hindi (हिन्दी)"));
         else if (hasEn)
-            choices.Add((BilingualTag, "Auto Bilingual (EN active)"));
+            choices.Add((BilingualTag, "English"));
         else if (hasHi)
-            choices.Add((BilingualTag, "Auto Bilingual (Hindi • हिन्दी)"));
+            choices.Add((BilingualTag, "Hindi (हिन्दी)"));
 
-        if (HasTesseractModel("hin"))
-            choices.Add(("hi-IN", "Hindi — हिन्दी (Built-in Tesseract 5 LSTM)"));
+        if (HasTesseractModel("hin") || (UsePpOcr && PpOcrEngine.CanReadHindi))
+            choices.Add(("hi-IN", "Hindi — हिन्दी (built in)"));
 
         foreach (var l in installed)
         {
@@ -239,8 +252,8 @@ public static partial class PdfOcrService
             choices.Add((l.Tag, $"{l.DisplayName} ({l.Tag})"));
         }
 
-        if (HasTesseractModel("eng") && !choices.Any(c => c.Tag.StartsWith("en", StringComparison.OrdinalIgnoreCase)))
-            choices.Add(("en-US", "English (Built-in Tesseract 5 LSTM)"));
+        if ((newEngine || HasTesseractModel("eng")) && !choices.Any(c => c.Tag.StartsWith("en", StringComparison.OrdinalIgnoreCase)))
+            choices.Add(("en-US", "English (built in)"));
 
         return choices;
     }
@@ -658,7 +671,7 @@ public static partial class PdfOcrService
                 else if (++gap > yGapMax) break;
                 yCur++;
             }
-            int bandEnd = Math.Max(bandStart, yCur - gap);
+            int bandEnd = Math.Clamp(yCur - gap - (gap == 0 ? 1 : 0), bandStart, gh - 1);
             CollectSplitBands(bandStart, bandEnd, depth: 0);
         }
 
@@ -684,7 +697,7 @@ public static partial class PdfOcrService
                     else if (++xGap > xGapMax) break;
                     xCur++;
                 }
-                int ex = Math.Max(sx, xCur - xGap);
+                int ex = Math.Clamp(xCur - xGap - (xGap == 0 ? 1 : 0), sx, gw - 1);
                 int bw = ex - sx + 1;
                 if (bw < Math.Max(6, 12 / ds)) continue;
 
@@ -1032,16 +1045,6 @@ public static partial class PdfOcrService
         }
     }
 
-    public static string GetShortStatusBadge()
-    {
-        string tag = string.IsNullOrWhiteSpace(DefaultLanguageTag) ? BilingualTag : DefaultLanguageTag;
-        if (tag.Equals(BilingualTag, StringComparison.OrdinalIgnoreCase))
-            return IsHindiInstalled() ? "OCR: EN+HI" : "OCR: EN";
-        if (tag.StartsWith("hi", StringComparison.OrdinalIgnoreCase)) return "OCR: HI";
-        if (tag.StartsWith("en", StringComparison.OrdinalIgnoreCase)) return "OCR: EN";
-        return $"OCR: {tag.ToUpperInvariant()}";
-    }
-
     private static OcrEngine CreateEngine(string? languageTag)
     {
         OcrEngine? engine = null;
@@ -1231,14 +1234,16 @@ public static partial class PdfOcrService
         CancellationToken ct = default)
     {
         PdfPageSize sz = pdfEngine.PageSizes[pageIndex];
-        ComputeRenderSize(sz, dpi, maxSidePx: 3600, out int pxW, out int pxH);
+        bool newEngine = UsesPpOcr(string.IsNullOrWhiteSpace(languageTag) ? DefaultLanguageTag : languageTag, out _);
+        ComputeRenderSize(sz, dpi, maxSidePx: newEngine ? PpOcrEngine.RenderSide : 3600, out int pxW, out int pxH);
 
         BitmapSource bmp = pdfEngine.RenderPage(pageIndex, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: true, lcdText: false);
         OcrPageResult fullRes = await RecognizeBitmapAsync(bmp, pageIndex, languageTag, ct).ConfigureAwait(false);
 
         // Safety net for hybrid pages (e.g., shaded phone photos on white digital orders):
         // rescue any non-backdrop embedded image that got <6 recognized words during full-page OCR.
-        List<PageEmbeddedImage> imgs = pdfEngine.GetPageEmbeddedImages(pageIndex, skipFullPageBackdrop: true);
+        // The new engine finds text wherever it is on the page, so there it would only read every logo twice.
+        List<PageEmbeddedImage> imgs = newEngine && fullRes.Words.Count > 0 ? [] : pdfEngine.GetPageEmbeddedImages(pageIndex, skipFullPageBackdrop: true);
         if (imgs.Count > 0)
         {
             double pageArea = Math.Max(1.0, sz.WidthPt * sz.HeightPt);
@@ -1337,11 +1342,12 @@ public static partial class PdfOcrService
             for (int x = 0; x < w; x++)
             {
                 int o = rOff + x * 4;
-                byte g = (byte)((px[o + 2] * 77 + px[o + 1] * 150 + px[o] * 29) >> 8);
-                lum[lOff + x] = g;
-                hist[g]++;
+                lum[lOff + x] = (byte)((px[o + 2] * 77 + px[o + 1] * 150 + px[o] * 29) >> 8);
             }
         }
+        bool dithered = MeasureDither(lum, w, h) > DitherThreshold;
+        if (dithered) SmoothDither(lum, w, h);
+        foreach (byte g in lum) hist[g]++;
 
         int total = w * h;
         int p05 = 0, p90 = 255, acc = 0;
@@ -1366,7 +1372,7 @@ public static partial class PdfOcrService
         bool hasShadedRegion = midGrayCount >= (int)(total * 0.035);
 
         // If background is already bright white (>=248), contrast is strong (p05 <= 40), and no shaded region exists, leave untouched
-        if (p90 >= 248 && p05 <= 40 && !hasShadedRegion)
+        if (!dithered && p90 >= 248 && p05 <= 40 && !hasShadedRegion)
             return (px, w, h, hasInk);
 
         // Compute coarse local background grid using each cell's 75th percentile (immune to both dark text and thin white borders!)
@@ -1476,6 +1482,73 @@ public static partial class PdfOcrService
         return (px, w, h, hasInk);
     }
 
+    /// <summary>No further orientation is tried once a page has used this much time. A pass that is already running cannot be interrupted.</summary>
+    private static readonly TimeSpan RotationRetryBudget = TimeSpan.FromSeconds(30);
+
+    /// <summary>Above this, a page is a black-and-white scan that imitates grey with specks. Corpus pages: dithered 0.22 to 0.26, all others 0.11 or less.</summary>
+    internal const double DitherThreshold = 0.17;
+
+    private static byte[] LuminanceOf(byte[] bgra)
+    {
+        byte[] lum = new byte[bgra.Length / 4];
+        for (int i = 0, o = 0; i < lum.Length; i++, o += 4)
+            lum[i] = (byte)((bgra[o + 2] * 77 + bgra[o + 1] * 150 + bgra[o] * 29) >> 8);
+        return lum;
+    }
+
+    /// <summary>Share of neighbouring pixels that jump between dark and light, taking the lower of the two directions so ruled or barcode areas do not count.</summary>
+    internal static double MeasureDither(byte[] lum, int w, int h)
+    {
+        if (w < 2 || h < 2) return 0;
+        long across = 0, down = 0;
+        for (int y = 0; y < h - 1; y++)
+        {
+            int o = y * w;
+            for (int x = 0; x < w - 1; x++)
+            {
+                int v = lum[o + x];
+                if (Math.Abs(v - lum[o + x + 1]) > 60) across++;
+                if (Math.Abs(v - lum[o + x + w]) > 60) down++;
+            }
+        }
+        return Math.Min(across, down) / ((w - 1.0) * (h - 1.0));
+    }
+
+    /// <summary>
+    /// Turns dither specks back into grey with a small Gaussian blur. Left in, they reach Tesseract as hundreds of thousands
+    /// of separate marks, and its layout step then ran for minutes on one page without any way to cancel it.
+    /// </summary>
+    private static void SmoothDither(byte[] lum, int w, int h)
+    {
+        double sigma = Math.Clamp(Math.Max(w, h) / 1100.0, 1.5, 3.3);
+        int r = (int)Math.Ceiling(sigma * 2.5);
+        var k = new float[r * 2 + 1];
+        float sum = 0;
+        for (int i = -r; i <= r; i++) sum += k[i + r] = (float)Math.Exp(-i * i / (2 * sigma * sigma));
+        for (int i = 0; i < k.Length; i++) k[i] /= sum;
+
+        var tmp = new float[lum.Length];
+        Parallel.For(0, h, y =>
+        {
+            int o = y * w;
+            for (int x = 0; x < w; x++)
+            {
+                float v = 0;
+                for (int i = -r; i <= r; i++) v += k[i + r] * lum[o + Math.Clamp(x + i, 0, w - 1)];
+                tmp[o + x] = v;
+            }
+        });
+        Parallel.For(0, h, y =>
+        {
+            for (int x = 0; x < w; x++)
+            {
+                float v = 0;
+                for (int i = -r; i <= r; i++) v += k[i + r] * tmp[Math.Clamp(y + i, 0, h - 1) * w + x];
+                lum[y * w + x] = (byte)Math.Clamp(v + 0.5f, 0, 255);
+            }
+        });
+    }
+
     private static byte[] RotateBgraPixels(byte[] src, int w, int h, int rotDeg, out int outW, out int outH)
     {
         if (rotDeg == 90)
@@ -1549,7 +1622,7 @@ public static partial class PdfOcrService
                 ww = w.Width;
                 hh = w.Height;
             }
-            mapped.Add(new OcrWordBox(w.Text, x, y, Math.Max(2.0, ww), Math.Max(2.0, hh)));
+            mapped.Add(new OcrWordBox(w.Text, x, y, Math.Max(2.0, ww), Math.Max(2.0, hh), rotDeg, w.Confidence));
         }
         return mapped;
     }
@@ -1796,7 +1869,23 @@ public static partial class PdfOcrService
         CancellationToken ct = default)
     {
         string effectiveTag = string.IsNullOrWhiteSpace(languageTag) ? DefaultLanguageTag : languageTag;
+        if (UsesPpOcr(effectiveTag, out string? ppModel) && bmp.PixelWidth >= 8 && bmp.PixelHeight >= 8)
+        {
+            if (!bmp.IsFrozen) { bmp = bmp.Clone(); bmp.Freeze(); }
+            BitmapSource page = bmp;
+            try
+            {
+                OcrPageResult? read = await Task.Run(() => RecognizeWithPpOcr(page, pageIndex, ppModel, ct), ct).ConfigureAwait(false);
+                if (read is not null) return read;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                AppLogger.Error("OCR", $"Page {pageIndex + 1}: the PP-OCR engine failed, using the older engines", ex);
+            }
+        }
 
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
         (byte[] pixels, int pxW, int pxH, bool hasInk) = PreprocessBitmapForOcr(bmp);
         if (pxW < 8 || pxH < 8)
             return new OcrPageResult(pageIndex, string.Empty, [], pxW, pxH);
@@ -1815,8 +1904,11 @@ public static partial class PdfOcrService
         int bestScore = ScoreOcrQuality(bestWords);
         int bestRot = 0;
 
+        // A dithered scan holds no colour, and these passes read the raw bitmap, where its specks would be taken for ink again.
+        bool dithered = MeasureDither(LuminanceOf(rawBgra), pxW, pxH) > DitherThreshold;
+
         // Phase B1 Extreme OCR Rescue: fast cropped inverted-banner strip + color-agnostic pass only when chromatic/low-yield
-        if (extDiag.IsExtreme || (bestScore < 32 && extDiag.MaxChromaDelta >= 28.0))
+        if (!dithered && (extDiag.IsExtreme || (bestScore < 32 && extDiag.MaxChromaDelta >= 28.0)))
         {
             byte[] alignedRaw = Math.Abs(skewDeg) >= 0.45 ? RotateBgraBySmallAngle(rawBgra, pxW, pxH, skewDeg) : rawBgra;
 
@@ -1863,6 +1955,11 @@ public static partial class PdfOcrService
             foreach (int rot in new[] { 90, 270, 180 })
             {
                 ct.ThrowIfCancellationRequested();
+                if (elapsed.Elapsed > RotationRetryBudget)
+                {
+                    AppLogger.Warn("OCR", $"Page {pageIndex + 1}: stopped trying other orientations after {elapsed.Elapsed.TotalSeconds:F0} s");
+                    break;
+                }
                 byte[] rotPx = RotateBgraPixels(pixels, pxW, pxH, rot, out int rw, out int rh);
                 List<OcrWordBox> cand = await RecognizePixelsSingleOrientationAsync(rotPx, rw, rh, effectiveTag, ct).ConfigureAwait(false);
                 int candScore = ScoreOcrQuality(cand);
@@ -1884,9 +1981,78 @@ public static partial class PdfOcrService
                 : bestWords);
 
         // Phase B1 Strict Word-Level Bounding-Box Isolation (splits glued label:value boxes, ink-trims & de-bleeds overlaps)
-        List<OcrWordBox> finalWords = RefineAndIsolateWordBoxes(uprightWords, pixels, pxW, pxH);
+        List<OcrWordBox> finalWords = OcrNumberJoiner.Join(RefineAndIsolateWordBoxes(uprightWords, pixels, pxW, pxH));
         return new OcrPageResult(pageIndex, BuildReadingOrderText(finalWords), finalWords, pxW, pxH);
     }
+
+    /// <summary>
+    /// Reads a page with the PP-OCR engine. <paramref name="model"/> null chooses English or Hindi for each line. A page that lies
+    /// on its side or upside down is turned first. Returns null when nothing was found, so that the caller can try the older engines.
+    /// </summary>
+    private static OcrPageResult? RecognizeWithPpOcr(BitmapSource bmp, int pageIndex, string? model, CancellationToken ct)
+    {
+        int w = bmp.PixelWidth, h = bmp.PixelHeight;
+        BitmapSource src = bmp.Format == PixelFormats.Bgra32 ? bmp : new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+        byte[] bgra = new byte[w * h * 4];
+        src.CopyPixels(bgra, w * 4, 0);
+
+        byte[] grey = LuminanceOf(bgra);
+        if (MeasureDither(grey, w, h) > DitherThreshold)
+        {
+            SmoothDither(grey, w, h);
+            for (int i = 0; i < grey.Length; i++) bgra[i * 4] = bgra[i * 4 + 1] = bgra[i * 4 + 2] = grey[i];
+        }
+
+        static double Quality(List<PpOcrLine> l) => l.Sum(x => x.Score * x.Text.Length);
+        int turn = 0;
+        List<PpOcrLine> lines = PpOcrEngine.Read(bgra, w, h, model, 0, out bool sideways, ct);
+        int letters = lines.Sum(l => l.Text.Length);
+        if (sideways)
+        {
+            // Left or right: a few lines tell. Upside-down lines give short nonsense with a low score.
+            byte[] right = RotateBgraPixels(bgra, w, h, 90, out int tw, out int th), left = RotateBgraPixels(bgra, w, h, 270, out _, out _);
+            bool isRight = Quality(PpOcrEngine.Read(right, tw, th, model, 8, out _, ct)) >= Quality(PpOcrEngine.Read(left, tw, th, model, 8, out _, ct));
+            turn = isRight ? 90 : 270;
+            lines = PpOcrEngine.Read(isRight ? right : left, tw, th, model, ct);
+        }
+        else if (letters > 0 && Quality(lines) / letters < 0.85)
+        {
+            byte[] turned = RotateBgraPixels(bgra, w, h, 180, out int tw, out int th);
+            if (Quality(PpOcrEngine.Read(turned, tw, th, model, 8, out _, ct)) > Quality([.. lines.OrderByDescending(l => l.Text.Length).Take(8)]))
+            {
+                List<PpOcrLine> other = PpOcrEngine.Read(turned, tw, th, model, ct);
+                if (Quality(other) > Quality(lines)) (lines, turn) = (other, 180);
+            }
+        }
+        if (lines.Count == 0) return null;
+
+        List<List<PpOcrLine>> rows = PpOcrEngine.Rows(lines);
+        string text = string.Join('\n', rows.Select(r => string.Join(' ', r.Select(l => l.Text.Trim()))));
+        List<OcrWordBox> words = [.. rows.SelectMany(r => r).SelectMany(l => l.Words)];
+
+        // Same finishing steps as for the older engines, word by word so that the reading order of tilted pages survives:
+        // "PAN:ABCPK1234F" becomes two boxes, and each box is fitted to its ink.
+        byte[] ink = PreprocessBitmapForOcr(bmp).BgraPixels;
+        int iw = w, ih = h;
+        if (turn != 0) ink = RotateBgraPixels(ink, w, h, turn, out iw, out ih);
+        var finished = new List<OcrWordBox>(words.Count + 8);
+        foreach (OcrWordBox word in words) SplitGluedWordBoxInto(word, ink, iw, ih, true, finished);
+        finished = [.. finished.Select(b => TrimWordBoxToInk(b, ink, iw, ih))];
+        return new OcrPageResult(pageIndex, text, turn == 0 ? finished : MapRotatedWordsToUpright(finished, w, h, turn), w, h);
+    }
+
+    /// <summary>The PP-OCR engine serves every language choice the app offers; other Windows languages keep the Windows engine.</summary>
+    private static bool UsesPpOcr(string tag, out string? model)
+    {
+        model = tag.StartsWith("en", StringComparison.OrdinalIgnoreCase) || tag.Equals("ppocr:latin", StringComparison.OrdinalIgnoreCase) ? PpOcrEngine.LatinModel
+            : tag.Equals("ppocr:deva", StringComparison.OrdinalIgnoreCase) ? PpOcrEngine.DevanagariModel : null;
+        return UsePpOcr && PpOcrEngine.IsAvailable
+            && (tag.StartsWith("ppocr:", StringComparison.OrdinalIgnoreCase) || tag.StartsWith("en", StringComparison.OrdinalIgnoreCase)
+                || tag.StartsWith("hi", StringComparison.OrdinalIgnoreCase) || tag.Equals(BilingualTag, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Off only to test or measure the older engines.</summary>
+    internal static bool UsePpOcr { get; set; } = true;
 
     private static List<OcrWordBox> ExtractWordBoxes(OcrResult result)
     {
@@ -1902,6 +2068,11 @@ public static partial class PdfOcrService
         }
         return words;
     }
+
+    /// <summary>Script-gate thresholds for treating a page as Hindi in bilingual OCR (see MergeBilingualOcrWords).</summary>
+    internal const int MinDevanagariLettersPerWord = 3;
+    internal const int MinDevanagariWordsForHindiPage = 2;
+    internal const int MinDevanagariSharePercent = 15;
 
     /// <summary>Merges English + Hindi OCR word boxes by spatial overlap, keeping Devanagari words from Hindi and clean Latin/IDs from English.</summary>
     internal static List<OcrWordBox> MergeBilingualOcrWords(IReadOnlyList<OcrWordBox> enWords, IReadOnlyList<OcrWordBox> hiWords)
@@ -1943,6 +2114,28 @@ public static partial class PdfOcrService
 
         var merged = new List<OcrWordBox>();
         int devCount = 0;
+
+        // PAGE-LEVEL SCRIPT GATE: the Hindi+English Tesseract pass runs on every page in bilingual mode and
+        // hallucinates Devanagari glyphs from noise/ruling lines on English pages (corrupting search, copy & export).
+        // Only trust Devanagari when the page is genuinely Hindi: enough substantial words AND a meaningful share of the page.
+        static int DevanagariLetterCount(string s)
+        {
+            int n = 0;
+            foreach (char ch in s) if (ch is (>= '\u0900' and <= '\u0963') && ch != '\u093C') n++;
+            return n;
+        }
+        int substantialDev = 0, hiTokens = 0;
+        foreach (OcrWordBox hw in hiWords)
+        {
+            if (string.IsNullOrWhiteSpace(hw.Text)) continue;
+            hiTokens++;
+            if (HasDevanagari(hw.Text) && DevanagariLetterCount(hw.Text) >= MinDevanagariLettersPerWord) substantialDev++;
+        }
+        bool pageIsHindi = substantialDev >= MinDevanagariWordsForHindiPage
+            && substantialDev * 100 >= hiTokens * MinDevanagariSharePercent;
+        if (!pageIsHindi)
+            return SortWordsIntoReadingOrder(enWords.ToList());
+
         foreach (OcrWordBox hw in hiWords)
         {
             if (HasDevanagari(hw.Text))
@@ -2045,6 +2238,7 @@ public static partial class PdfOcrService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0) return string.Empty;
         var sw = Stopwatch.StartNew();
         var sb = new StringBuilder();
@@ -2079,8 +2273,10 @@ public static partial class PdfOcrService
         bool skipPagesWithExistingText,
         string? languageTag,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ICollection<OcrDoubt>? doubts = null)
     {
+        await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0) return (pdfBytes ?? [], 0);
         var sw = Stopwatch.StartNew();
         var ocrResults = new List<OcrPageResult>();
@@ -2117,7 +2313,7 @@ public static partial class PdfOcrService
                             continue;
                         }
 
-                        progress?.Report($"OCR {untextedImgs.Count} embedded scan(s) on hybrid page {p + 1}...");
+                        progress?.Report($"OCR {Words.N(untextedImgs.Count, "embedded scan")} on hybrid page {p + 1}...");
                         OcrPageResult hybridRes = await RecognizeImageRegionsAsync(engine, p, untextedImgs, languageTag, dpi: 300, ct).ConfigureAwait(false);
                         if (hybridRes.Words.Count > 0)
                             ocrResults.Add(hybridRes);
@@ -2132,6 +2328,7 @@ public static partial class PdfOcrService
                 }
 
                 OcrPageResult res = await RecognizePageAsync(engine, p, languageTag, dpi: 300, ct).ConfigureAwait(false);
+                if (existingChars > 0) res = WithoutVisibleText(engine, res);
                 if (res.Words.Count > 0)
                 {
                     ocrResults.Add(res);
@@ -2147,15 +2344,33 @@ public static partial class PdfOcrService
 
             if (ocrResults.Count == 0)
                 return (pdfBytes, 0);
+            if (doubts is not null)
+                foreach (OcrPageResult ocrPage in ocrResults)
+                    foreach (OcrDoubt d in OcrNumberCheck.WithPictures(OcrNumberCheck.Check(ocrPage), engine, ocrPage, coordMaps[ocrPage.PageIndex])) doubts.Add(d);
 
             var baselineFrames = CaptureOcrVisualBaselines(engine, ocrResults);
 
-            progress?.Report($"Embedding searchable text layer on {ocrResults.Count} page(s)...");
+            progress?.Report($"Embedding searchable text layer on {Words.N(ocrResults.Count, "page")}...");
             byte[] updated = await Task.Run(() =>
                 EmbedInvisibleTextLayerSafe(pdfBytes, password, ocrResults, coordMaps, replaceInvisiblePages, baselineFrames), ct).ConfigureAwait(false);
             AppLogger.Action("OCR", $"Embedded invisible OCR text on {ocrResults.Count} page(s) in {sw.ElapsedMilliseconds}ms");
             return (updated, ocrResults.Count);
         }
+    }
+
+    /// <summary>
+    /// Leaves out words that the page already shows as real text; a hidden copy on top would double every search hit and every copied word.
+    /// Real text that is unreadable (a broken font) does not count.
+    /// </summary>
+    private static OcrPageResult WithoutVisibleText(PdfEngine engine, OcrPageResult res)
+    {
+        if (engine.HasOnlyInvisibleText(res.PageIndex) || TextQualitySanitizer.EvaluateTextQuality(engine.GetPageText(res.PageIndex)).NeedsOcrFallback) return res;
+        PageCoordMap map = engine.GetPageCoordMap(res.PageIndex, res.ImageWidth, res.ImageHeight, 0);
+        if (!map.IsValid) return res;
+        var letters = engine.GetTextLayout(res.PageIndex).Chars.Where(c => c.HasBox).Select(c => map.PdfToDip((c.Left + c.Right) / 2, (c.Bottom + c.Top) / 2)).ToList();
+        // Two letters may touch by chance; half of the word's letters do not.
+        List<OcrWordBox> left = res.Words.FindAll(w => letters.Count(p => p.X >= w.X && p.X <= w.X + w.Width && p.Y >= w.Y && p.Y <= w.Y + w.Height) * 2 < Math.Max(1, w.Text.Length));
+        return res with { Words = left };
     }
 
     private sealed record OcrVisualBaseline(int PageIndex, int Width, int Height, byte[] BgraPixels, int DarkPixelCount);
@@ -2321,6 +2536,16 @@ public static partial class PdfOcrService
     /// Non-destructively appends an isolated Q / q BT 3 Tr ... ET Q invisible text stream via PDFsharp,
     /// leaving 100% of original page /Contents streams, Form XObjects, tables, paths &amp; AcroForms byte-untouched.
     /// </summary>
+    // Widths of the standard Helvetica font for the characters 32 to 126, in thousandths of the font size.
+    private static readonly short[] s_helveticaWidths =
+    [
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+        333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    ];
+
+    private static double HelveticaWidth(string text) => Math.Max(0.1, text.Sum(c => c is >= ' ' and <= '~' ? s_helveticaWidths[c - ' '] : 556) / 1000.0);
+
     private static byte[]? TryEmbedOverlayStreamNonDestructive(
         byte[] pdfBytes,
         string? password,
@@ -2401,9 +2626,8 @@ public static partial class PdfOcrService
                     double ux = 1.0, uy = 0.0, vx = 0.0, vy = 1.0;
                     if (cmap.IsValid)
                     {
-                        Point bl = cmap.DipToPdf(new Point(w.X, w.Y + w.Height));
-                        Point br = cmap.DipToPdf(new Point(w.X + w.Width, w.Y + w.Height));
-                        Point tl = cmap.DipToPdf(new Point(w.X, w.Y));
+                        var (start, end, top) = w.Baseline();
+                        Point bl = cmap.DipToPdf(start), br = cmap.DipToPdf(end), tl = cmap.DipToPdf(top);
                         double wDx = br.X - bl.X, wDy = br.Y - bl.Y;
                         double hDx = tl.X - bl.X, hDy = tl.Y - bl.Y;
                         pdfW = Math.Max(2.0, Math.Sqrt(wDx * wDx + wDy * wDy));
@@ -2422,8 +2646,7 @@ public static partial class PdfOcrService
                     }
 
                     double fontSize = Math.Clamp(pdfH * 0.88, 4.0, 72.0);
-                    double estNatW = Math.Max(1.0, (w.Text.Length + 0.5) * fontSize * 0.54);
-                    double sx = fontSize * Math.Clamp(pdfW / estNatW, 0.35, 3.0);
+                    double sx = pdfW / HelveticaWidth(w.Text);
                     double sy = fontSize;
 
                     double a = ux * sx, b = uy * sx, c = vx * sy, d = vy * sy;
@@ -2502,14 +2725,13 @@ public static partial class PdfOcrService
     {
         lock (PdfiumNative.SyncRoot)
         {
-            IntPtr mem = IntPtr.Zero;
+            SafeHGlobalBuffer? mem = null;
             IntPtr doc = IntPtr.Zero;
             IntPtr font = IntPtr.Zero;
             try
             {
-                mem = Marshal.AllocHGlobal(pdfBytes.Length);
-                Marshal.Copy(pdfBytes, 0, mem, pdfBytes.Length);
-                doc = PdfiumNative.FPDF_LoadMemDocument(mem, pdfBytes.Length, password);
+                mem = SafeHGlobalBuffer.FromBytes(pdfBytes);
+                doc = PdfiumNative.FPDF_LoadMemDocument(mem.Pointer, pdfBytes.Length, password);
                 if (doc == IntPtr.Zero)
                     throw new InvalidOperationException("PDFium failed to open PDF for OCR text embedding.");
 
@@ -2555,9 +2777,8 @@ public static partial class PdfOcrService
                             double ux = 1.0, uy = 0.0, vx = 0.0, vy = 1.0;
                             if (cmap.IsValid)
                             {
-                                Point bl = cmap.DipToPdf(new Point(w.X, w.Y + w.Height));
-                                Point br = cmap.DipToPdf(new Point(w.X + w.Width, w.Y + w.Height));
-                                Point tl = cmap.DipToPdf(new Point(w.X, w.Y));
+                                var (start, end, top) = w.Baseline();
+                                Point bl = cmap.DipToPdf(start), br = cmap.DipToPdf(end), tl = cmap.DipToPdf(top);
                                 double wDx = br.X - bl.X, wDy = br.Y - bl.Y;
                                 double hDx = tl.X - bl.X, hDy = tl.Y - bl.Y;
                                 pdfW = Math.Max(2.0, Math.Sqrt(wDx * wDx + wDy * wDy));
@@ -2579,7 +2800,7 @@ public static partial class PdfOcrService
                             IntPtr txtObj = PdfiumNative.FPDFPageObj_CreateTextObj(doc, font, fontSize);
                             if (txtObj == IntPtr.Zero) continue;
 
-                            PdfiumNative.FPDFText_SetText(txtObj, w.Text + " ");
+                            PdfiumNative.FPDFText_SetText(txtObj, w.Text);
                             PdfiumNative.FPDFTextObj_SetTextRenderMode(txtObj, PdfiumNative.FPDF_TEXTRENDERMODE_INVISIBLE);
 
                             double stretchX = 1.0;
@@ -2587,8 +2808,9 @@ public static partial class PdfOcrService
                             {
                                 double naturalW = bR - bL;
                                 if (naturalW > 1.0)
-                                    stretchX = Math.Clamp(pdfW / naturalW, 0.35, 3.0);
+                                    stretchX = pdfW / naturalW;
                             }
+                            PdfiumNative.FPDFText_SetText(txtObj, w.Text + " ");
 
                             PdfiumNative.FPDFPageObj_Transform(txtObj, ux * stretchX, uy * stretchX, vx, vy, pdfX, pdfY);
                             PdfiumNative.FPDFPage_InsertObject(page, txtObj);
@@ -2618,13 +2840,13 @@ public static partial class PdfOcrService
                 bool ok = PdfiumNative.FPDF_SaveAsCopy(doc, ref fw, PdfiumNative.FPDF_NO_INCREMENTAL);
                 GC.KeepAlive(writer);
                 if (!ok) throw new InvalidOperationException("PDFium failed to save searchable OCR PDF.");
-                return ms.ToArray();
+                return QpdfGraphicsStates.Keep(pdfBytes, ms.ToArray(), password);
             }
             finally
             {
                 if (font != IntPtr.Zero) PdfiumNative.FPDFFont_Close(font);
                 if (doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(doc);
-                if (mem != IntPtr.Zero) Marshal.FreeHGlobal(mem);
+                mem?.Dispose();
             }
         }
     }

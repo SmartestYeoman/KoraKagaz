@@ -1,6 +1,4 @@
 using System.Security.Cryptography.X509Certificates;
-using System.Globalization;
-using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -17,14 +15,17 @@ public partial class PdfViewControl
     private void RedrawAllAnnotOverlays()
     {
         for (int i = 0; i < _slots.Count; i++)
-            RedrawAnnotOverlayForPage(i);
+        {
+            if (_slots[i].IsRealized)
+                RedrawAnnotOverlayForPage(i);
+        }
     }
 
     private void RedrawAnnotOverlayForPage(int pageIdx)
     {
         if (_engine is null || pageIdx < 0 || pageIdx >= _slots.Count) return;
         PageSlot slot = _slots[pageIdx];
-        slot.AnnotLayer.Children.Clear();
+        if (!slot.IsRealized) return;
         bool hasSelectedHere = _selectedAnnot is not null && _selectedAnnot.PageIndex == pageIdx;
         bool hasLiveDrawHere = _isDrawingMarkup && _drawPageIndex == pageIdx;
         bool hasSigPreviewHere = _pendingSigOpts is not null && _pendingSigPageIndex == pageIdx;
@@ -33,10 +34,16 @@ public partial class PdfViewControl
         bool hasFormsHere = _highlightFormFields && _formFields.Any(f => f.PageIndex == pageIdx);
         bool hasUnsignedSigsHere = _unsignedSigFields.Any(u => u.PageIndex == pageIdx);
         bool hasHoveredLinkHere = _hoveredLink is not null && _hoveredLinkPage == pageIdx;
-        if (_stickyNotes.Count == 0 && _pendingRedactions.Count == 0 && !hasSelectedHere && !hasLiveDrawHere && !hasSigPreviewHere && !hasImgPreviewHere && !hasStampGhostHere && !hasFormsHere && !hasUnsignedSigsHere && !hasHoveredLinkHere) return;
+        bool hasSmartEraseHere = _toolMode == PdfToolMode.EraseRegion && _stagedEraseRect is not null && _erasePageIndex == pageIdx;
+        bool hasTableReflowHere = _toolMode == PdfToolMode.TableReflow && _detectedTableGrid is not null && _detectedTableGrid.PageIndex == pageIdx;
+        if (_stickyNotes.Count == 0 && _pendingRedactions.Count == 0 && !hasSelectedHere && !hasLiveDrawHere && !hasSigPreviewHere && !hasImgPreviewHere && !hasStampGhostHere && !hasFormsHere && !hasUnsignedSigsHere && !hasHoveredLinkHere && !hasSmartEraseHere && !hasTableReflowHere)
+        {
+            slot.AnnotLayer.Children.Clear();
+            return;
+        }
 
-        PageCoordMap map = GetOrBuildCoordMap(slot);
-        if (!map.IsValid) return;
+        if (!TryMapWithoutWaiting(slot, out PageCoordMap map)) return;
+        slot.AnnotLayer.Children.Clear();
 
         if (hasHoveredLinkHere && _hoveredLink is PdfPageLinkInfo hl)
         {
@@ -215,6 +222,218 @@ public partial class PdfViewControl
             }
         }
 
+        // Phase 4: Smart Precision Area Eraser live preview (safe sub-rects + green auto-protected borders + manual protect zones + 8 handles)
+        if (hasSmartEraseHere && _stagedEraseRect is PdfRect stagedErasePdf)
+        {
+            Rect mainDip = (_eraseDragMode != AnnotDragMode.None && _eraseDragMoved && _eraseDragTargetIndex == -1)
+                ? _eraseLiveDipRect
+                : map.PdfRectToDip(stagedErasePdf);
+
+            // Show safe sub-rectangles (actual areas that will be erased)
+            if (_eraseDragMode == AnnotDragMode.None && _eraseCachedPlan is not null && _eraseCachedPlan.SafeEraseSubRects.Count > 0)
+            {
+                var safeFill = new SolidColorBrush(Color.FromArgb(62, 220, 38, 56));
+                var safeStroke = new SolidColorBrush(Color.FromArgb(160, 220, 38, 56));
+                foreach (PdfRect sr in _eraseCachedPlan.SafeEraseSubRects)
+                {
+                    Rect dr = map.PdfRectToDip(sr);
+                    if (dr.IsEmpty || dr.Width < 1 || dr.Height < 1) continue;
+                    var subBox = new Rectangle
+                    {
+                        Width = dr.Width,
+                        Height = dr.Height,
+                        Fill = safeFill,
+                        Stroke = safeStroke,
+                        StrokeThickness = 1.0,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(subBox, dr.Left);
+                    Canvas.SetTop(subBox, dr.Top);
+                    slot.AnnotLayer.Children.Add(subBox);
+                }
+            }
+
+            // Outer erase frame
+            if (!mainDip.IsEmpty && mainDip.Width >= 2 && mainDip.Height >= 2)
+            {
+                bool mainSelected = _selectedEraseProtectIndex < 0;
+                var outerBox = new Rectangle
+                {
+                    Width = mainDip.Width,
+                    Height = mainDip.Height,
+                    Fill = _eraseDragMode != AnnotDragMode.None ? new SolidColorBrush(Color.FromArgb(48, 220, 38, 56)) : Brushes.Transparent,
+                    Stroke = new SolidColorBrush(Color.FromRgb(220, 38, 56)),
+                    StrokeThickness = mainSelected ? 2.0 : 1.5,
+                    StrokeDashArray = new DoubleCollection([5, 3]),
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(outerBox, mainDip.Left);
+                Canvas.SetTop(outerBox, mainDip.Top);
+                slot.AnnotLayer.Children.Add(outerBox);
+
+                if (mainSelected)
+                    DrawEightResizeHandles(slot.AnnotLayer, mainDip, Color.FromRgb(220, 38, 56));
+            }
+
+            // Auto-detected table borders kept intact (glowing emerald bars)
+            if (_eraseAutoProtectBorders && _eraseCachedPlan is not null && _eraseCachedPlan.AutoProtectedLines.Count > 0)
+            {
+                var autoFill = new SolidColorBrush(Color.FromArgb(110, 16, 185, 129));
+                var autoStroke = new SolidColorBrush(Color.FromRgb(5, 150, 105));
+                foreach (PdfRect al in _eraseCachedPlan.AutoProtectedLines)
+                {
+                    Rect dr = map.PdfRectToDip(al);
+                    if (dr.IsEmpty) continue;
+                    var bar = new Rectangle
+                    {
+                        Width = Math.Max(3.0, dr.Width),
+                        Height = Math.Max(3.0, dr.Height),
+                        Fill = autoFill,
+                        Stroke = autoStroke,
+                        StrokeThickness = 0.8,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(bar, dr.Left);
+                    Canvas.SetTop(bar, dr.Top);
+                    slot.AnnotLayer.Children.Add(bar);
+                }
+            }
+
+            // Manual green Protect Zones (user keep-intact masks)
+            for (int pi = 0; pi < _eraseProtectZones.Count; pi++)
+            {
+                bool pSel = pi == _selectedEraseProtectIndex;
+                Rect pr = (_eraseDragMode != AnnotDragMode.None && _eraseDragMoved && _eraseDragTargetIndex == pi)
+                    ? _eraseLiveDipRect
+                    : map.PdfRectToDip(_eraseProtectZones[pi]);
+                if (pr.IsEmpty) continue;
+
+                var pBox = new Rectangle
+                {
+                    Width = Math.Max(4, pr.Width),
+                    Height = Math.Max(4, pr.Height),
+                    Fill = new SolidColorBrush(Color.FromArgb(pSel ? (byte)85 : (byte)64, 16, 185, 129)),
+                    Stroke = new SolidColorBrush(Color.FromRgb(5, 150, 105)),
+                    StrokeThickness = pSel ? 2.1 : 1.6,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(pBox, pr.Left);
+                Canvas.SetTop(pBox, pr.Top);
+                slot.AnnotLayer.Children.Add(pBox);
+
+                if (pr.Width >= 38 && pr.Height >= 16)
+                {
+                    var tag = new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromRgb(5, 150, 105)),
+                        CornerRadius = new CornerRadius(3),
+                        Padding = new Thickness(4, 1, 4, 1),
+                        IsHitTestVisible = false,
+                        Child = new TextBlock { Text = "KEEP", FontSize = 8.5, FontWeight = FontWeights.Bold, Foreground = Brushes.White }
+                    };
+                    Canvas.SetLeft(tag, pr.Left + 2);
+                    Canvas.SetTop(tag, pr.Top + 2);
+                    slot.AnnotLayer.Children.Add(tag);
+                }
+
+                if (pSel)
+                    DrawEightResizeHandles(slot.AnnotLayer, pr, Color.FromRgb(5, 150, 105));
+            }
+        }
+
+        // Phase 5: Table Row/Column Reflow live grid + active row/column highlight
+        if (hasTableReflowHere && _detectedTableGrid is DetectedTableGrid tg)
+        {
+            Rect tDip = map.PdfRectToDip(tg.TableBounds);
+            if (!tDip.IsEmpty)
+            {
+                var gridFrame = new Rectangle
+                {
+                    Width = Math.Max(4, tDip.Width),
+                    Height = Math.Max(4, tDip.Height),
+                    Fill = new SolidColorBrush(Color.FromArgb(14, 37, 99, 235)),
+                    Stroke = new SolidColorBrush(Color.FromRgb(37, 99, 235)),
+                    StrokeThickness = 1.8,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(gridFrame, tDip.Left);
+                Canvas.SetTop(gridFrame, tDip.Top);
+                slot.AnnotLayer.Children.Add(gridFrame);
+
+                // Row dividers
+                var divBrush = new SolidColorBrush(Color.FromArgb(155, 37, 99, 235));
+                for (int r = 1; r < tg.RowEdgesY.Count - 1; r++)
+                {
+                    Point pL = map.PdfToDip(tg.TableBounds.Left, tg.RowEdgesY[r]);
+                    Point pR = map.PdfToDip(tg.TableBounds.Right, tg.RowEdgesY[r]);
+                    slot.AnnotLayer.Children.Add(new Line
+                    {
+                        X1 = pL.X, Y1 = pL.Y, X2 = pR.X, Y2 = pR.Y,
+                        Stroke = divBrush, StrokeThickness = 1.1,
+                        StrokeDashArray = new DoubleCollection([4, 3]),
+                        IsHitTestVisible = false
+                    });
+                }
+
+                // Column dividers
+                for (int c = 1; c < tg.ColEdgesX.Count - 1; c++)
+                {
+                    Point pT = map.PdfToDip(tg.ColEdgesX[c], tg.TableBounds.Top);
+                    Point pB = map.PdfToDip(tg.ColEdgesX[c], tg.TableBounds.Bottom);
+                    slot.AnnotLayer.Children.Add(new Line
+                    {
+                        X1 = pT.X, Y1 = pT.Y, X2 = pB.X, Y2 = pB.Y,
+                        Stroke = divBrush, StrokeThickness = 1.1,
+                        StrokeDashArray = new DoubleCollection([4, 3]),
+                        IsHitTestVisible = false
+                    });
+                }
+
+                // Highlight selected row or column for deletion & reflow
+                PdfRect? selBand = null;
+                string selLabel = string.Empty;
+                if (!_tableReflowSelectColumns && _selectedTableRowIndex >= 0 && _selectedTableRowIndex < tg.RowCount)
+                {
+                    selBand = tg.GetRowRect(_selectedTableRowIndex);
+                    selLabel = $"DELETE ROW {_selectedTableRowIndex + 1} · REFLOW UP ↑";
+                }
+                else if (_tableReflowSelectColumns && _selectedTableColIndex >= 0 && _selectedTableColIndex < tg.ColCount)
+                {
+                    selBand = tg.GetColRect(_selectedTableColIndex);
+                    selLabel = $"DELETE COL {_selectedTableColIndex + 1} · REFLOW LEFT ←";
+                }
+
+                if (selBand is PdfRect sb)
+                {
+                    Rect sr = map.PdfRectToDip(sb);
+                    var hi = new Rectangle
+                    {
+                        Width = Math.Max(4, sr.Width),
+                        Height = Math.Max(4, sr.Height),
+                        Fill = new SolidColorBrush(Color.FromArgb(88, 220, 38, 56)),
+                        Stroke = new SolidColorBrush(Color.FromRgb(220, 38, 56)),
+                        StrokeThickness = 2.0,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(hi, sr.Left);
+                    Canvas.SetTop(hi, sr.Top);
+                    slot.AnnotLayer.Children.Add(hi);
+
+                    var pill = new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromRgb(220, 38, 56)),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(6, 2, 6, 2),
+                        IsHitTestVisible = false,
+                        Child = new TextBlock { Text = selLabel, FontSize = 9.5, FontWeight = FontWeights.Bold, Foreground = Brushes.White }
+                    };
+                    Canvas.SetLeft(pill, Math.Max(2, sr.Left + 4));
+                    Canvas.SetTop(pill, Math.Max(2, sr.Top - 20));
+                    slot.AnnotLayer.Children.Add(pill);
+                }
+            }
+        }
+
         // Interactive DSC Signature Preview Box + corner resize handles
         if (hasSigPreviewHere && _pendingSigOpts is SignatureOptions sigOpts)
         {
@@ -228,16 +447,16 @@ public partial class PdfViewControl
                 double pw = Math.Max(68, r.Width);
                 double ph = Math.Max(30, r.Height);
 
-                UIElement stampVisual = SignPdfDialog.BuildStampPreviewElement(
-                    signerName: signer,
-                    issuerName: issuer,
-                    dateText: PdfSignatureService.FormatIsoStampDate(DateTimeOffset.Now),
-                    reason: sigOpts.Reason,
-                    location: sigOpts.Location,
-                    showDate: sigOpts.ShowDate,
-                    showIssuer: sigOpts.ShowIssuer,
-                    widthDip: Math.Max(64, pw - 4),
-                    heightDip: Math.Max(26, ph - 4));
+                PdfPageSize seenPage = _engine!.PageSizes[slot.PageIndex];
+                bool onSide = _rotationSteps % 2 != 0;
+                double perPoint = slot.Width / Math.Max(1.0, onSide ? seenPage.HeightPt : seenPage.WidthPt);
+                (double sw, double sh) = onSide ? (ph, pw) : (pw, ph);
+                var stampVisual = new Image
+                {
+                    Source = PdfSignatureService.DrawVisibleSignature(sw / perPoint, sh / perPoint, signer, issuer, DateTimeOffset.Now, sigOpts, perPoint * VisualTreeHelper.GetDpi(this).DpiScaleX),
+                    Stretch = Stretch.Fill,
+                    LayoutTransform = new RotateTransform(_rotationSteps * 90)
+                };
 
                 var sigPreview = new Border
                 {
@@ -485,6 +704,7 @@ public partial class PdfViewControl
     private void MarkupLine_Click(object sender, RoutedEventArgs e) => SetToolMode(_toolMode == PdfToolMode.DrawLine ? PdfToolMode.Select : PdfToolMode.DrawLine);
     private void MarkupArrow_Click(object sender, RoutedEventArgs e) => SetToolMode(_toolMode == PdfToolMode.DrawArrow ? PdfToolMode.Select : PdfToolMode.DrawArrow);
     private void MarkupText_Click(object sender, RoutedEventArgs e) => SetToolMode(_toolMode == PdfToolMode.AddTypewriter ? PdfToolMode.Select : PdfToolMode.AddTypewriter);
+    private void MarkupErase_Click(object sender, RoutedEventArgs e) => SetToolMode(_toolMode == PdfToolMode.EraseRegion ? PdfToolMode.Select : PdfToolMode.EraseRegion);
     private void MarkupImage_Click(object sender, RoutedEventArgs e) => ImageInsertRequested?.Invoke();
     private void CloseMarkupBar_Click(object sender, RoutedEventArgs e) => SetMarkupBarVisible(false);
     private enum CopyTableTargetMode { Both, Word, Excel }
@@ -497,6 +717,232 @@ public partial class PdfViewControl
     private void ExitEditTextMode_Click(object sender, RoutedEventArgs e) => SetToolMode(PdfToolMode.Select);
     private void ExitCopyTableMode_Click(object sender, RoutedEventArgs e) => SetToolMode(PdfToolMode.Select);
     private void ExitQuickSumMode_Click(object sender, RoutedEventArgs e) => SetToolMode(PdfToolMode.Select);
+    private void ExitEraseRegionMode_Click(object sender, RoutedEventArgs e)
+    {
+        ClearStagedSmartErase(redraw: true);
+        SetToolMode(PdfToolMode.Select);
+    }
+
+    private void EraseSmartProtectToggle_Click(object sender, RoutedEventArgs e)
+    {
+        _eraseAutoProtectBorders = EraseSmartProtectToggle?.IsChecked == true;
+        RefreshSmartErasePlanAndOverlay();
+    }
+
+    private void EraseAddProtectToggle_Click(object sender, RoutedEventArgs e)
+    {
+        _eraseDrawingProtectZone = EraseAddProtectToggle?.IsChecked == true;
+        UpdateEraseRegionBanner();
+        if (_eraseDrawingProtectZone)
+            ShowToast("Draw a frame around what must stay");
+    }
+
+    private void EraseClear_Click(object sender, RoutedEventArgs e) => ClearStagedSmartErase(redraw: true);
+
+    private void EraseApply_Click(object sender, RoutedEventArgs e) => ApplyStagedSmartErase();
+
+    private void ClearStagedSmartErase(bool redraw)
+    {
+        int prevPage = _erasePageIndex;
+        _stagedEraseRect = null;
+        _erasePageIndex = -1;
+        _eraseProtectZones.Clear();
+        _selectedEraseProtectIndex = -1;
+        _eraseCachedPlan = null;
+        _eraseDrawingProtectZone = false;
+        _eraseDragMode = AnnotDragMode.None;
+        _eraseDragMoved = false;
+        if (EraseAddProtectToggle is not null) EraseAddProtectToggle.IsChecked = false;
+        UpdateEraseRegionBanner();
+        if (redraw && prevPage >= 0 && prevPage < _slots.Count)
+            RedrawAnnotOverlayForPage(prevPage);
+    }
+
+    private void RefreshSmartErasePlanAndOverlay()
+    {
+        if (_engine is not null && _stagedEraseRect is PdfRect er && _erasePageIndex >= 0 && _erasePageIndex < _engine.PageCount)
+            _eraseCachedPlan = PdfOperations.ComputeSmartErasePlan(_engine, _erasePageIndex, er, _eraseProtectZones, _eraseAutoProtectBorders);
+        else
+            _eraseCachedPlan = null;
+
+        UpdateEraseRegionBanner();
+        if (_erasePageIndex >= 0 && _erasePageIndex < _slots.Count)
+            RedrawAnnotOverlayForPage(_erasePageIndex);
+    }
+
+    private void UpdateEraseRegionBanner()
+    {
+        if (EraseRegionStatusText is null) return;
+        bool hasBox = _stagedEraseRect is not null;
+        if (EraseApplyBtn is not null) EraseApplyBtn.IsEnabled = hasBox && (_eraseCachedPlan is null || _eraseCachedPlan.SafeEraseSubRects.Count > 0);
+        if (EraseClearBtn is not null) EraseClearBtn.Visibility = hasBox ? Visibility.Visible : Visibility.Collapsed;
+        if (EraseSmartProtectToggle is not null) EraseSmartProtectToggle.IsChecked = _eraseAutoProtectBorders;
+        if (EraseAddProtectToggle is not null) EraseAddProtectToggle.IsChecked = _eraseDrawingProtectZone;
+
+        if (!hasBox)
+        {
+            EraseRegionStatusText.Text = _eraseAutoProtectBorders
+                ? "Draw a frame around what should go · table lines stay"
+                : "Draw a frame around what should go · table lines go too";
+            return;
+        }
+
+        PdfRect er = _stagedEraseRect!.Value;
+        double w = Math.Abs(er.Right - er.Left);
+        double h = Math.Abs(er.Top - er.Bottom);
+        int autoN = _eraseAutoProtectBorders ? (_eraseCachedPlan?.AutoProtectedLines.Count ?? 0) : 0;
+        int manN = _eraseProtectZones.Count;
+        string modeHint = _eraseDrawingProtectZone ? " · now draw the area to keep" : "";
+        EraseRegionStatusText.Text = (autoN + manN == 0 ? "Adjust the frame, then erase" : $"Adjust the frame, then erase · {autoN} table lines and {manN} areas are kept") + modeHint;
+    }
+
+    private void ApplyStagedSmartErase()
+    {
+        if (_engine is null || _stagedEraseRect is not PdfRect er || _erasePageIndex < 0 || _erasePageIndex >= _engine.PageCount)
+            return;
+
+        int pIdx = _erasePageIndex;
+        List<PdfRect> protects = [.. _eraseProtectZones];
+        bool autoProtect = _eraseAutoProtectBorders;
+        ClearStagedSmartErase(redraw: true);
+
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => PdfOperations.EraseRegionSmartOnPage(latestBytes, latestPwd, pIdx, er, protects, autoProtect),
+            pIdx,
+            "Smart erased region",
+            "Erase an Area",
+            onSuccessUi: () => ShowToast("Erased — Ctrl+Z to undo, Ctrl+S to save"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 5: Table Row / Column Reflow Controls
+    // -----------------------------------------------------------------------
+
+    private void ExitTableReflowMode_Click(object sender, RoutedEventArgs e)
+    {
+        ClearDetectedTableReflow(redraw: true);
+        SetToolMode(PdfToolMode.Select);
+    }
+
+    private void TableReflowSelectRowMode_Click(object sender, RoutedEventArgs e)
+    {
+        _tableReflowSelectColumns = false;
+        _selectedTableColIndex = -1;
+        if (TableReflowModeRowBtn is not null) TableReflowModeRowBtn.IsChecked = true;
+        if (TableReflowModeColBtn is not null) TableReflowModeColBtn.IsChecked = false;
+        UpdateTableReflowBanner();
+        if (_detectedTableGrid is not null && _detectedTableGrid.PageIndex < _slots.Count)
+            RedrawAnnotOverlayForPage(_detectedTableGrid.PageIndex);
+    }
+
+    private void TableReflowSelectColMode_Click(object sender, RoutedEventArgs e)
+    {
+        _tableReflowSelectColumns = true;
+        _selectedTableRowIndex = -1;
+        if (TableReflowModeRowBtn is not null) TableReflowModeRowBtn.IsChecked = false;
+        if (TableReflowModeColBtn is not null) TableReflowModeColBtn.IsChecked = true;
+        UpdateTableReflowBanner();
+        if (_detectedTableGrid is not null && _detectedTableGrid.PageIndex < _slots.Count)
+            RedrawAnnotOverlayForPage(_detectedTableGrid.PageIndex);
+    }
+
+    private void TableReflowClear_Click(object sender, RoutedEventArgs e) => ClearDetectedTableReflow(redraw: true);
+
+    private void TableReflowApply_Click(object sender, RoutedEventArgs e) => ApplySelectedTableReflowDelete();
+
+    private void ClearDetectedTableReflow(bool redraw)
+    {
+        int prevPage = _detectedTableGrid?.PageIndex ?? -1;
+        _detectedTableGrid = null;
+        _selectedTableRowIndex = -1;
+        _selectedTableColIndex = -1;
+        UpdateTableReflowBanner();
+        if (redraw && prevPage >= 0 && prevPage < _slots.Count)
+            RedrawAnnotOverlayForPage(prevPage);
+    }
+
+    private void UpdateTableReflowBanner()
+    {
+        if (TableReflowStatusText is null) return;
+        bool hasGrid = _detectedTableGrid is not null;
+        bool hasSelection = hasGrid && ((!_tableReflowSelectColumns && _selectedTableRowIndex >= 0) || (_tableReflowSelectColumns && _selectedTableColIndex >= 0));
+        if (TableReflowDeleteBtn is not null) TableReflowDeleteBtn.IsEnabled = hasSelection;
+        if (TableReflowRedetectBtn is not null) TableReflowRedetectBtn.Visibility = hasGrid ? Visibility.Visible : Visibility.Collapsed;
+        if (TableReflowModeRowBtn is not null) TableReflowModeRowBtn.IsChecked = !_tableReflowSelectColumns;
+        if (TableReflowModeColBtn is not null) TableReflowModeColBtn.IsChecked = _tableReflowSelectColumns;
+
+        if (!hasGrid)
+        {
+            TableReflowStatusText.Text = "Draw a frame around the table";
+            return;
+        }
+
+        DetectedTableGrid tg = _detectedTableGrid!;
+        string pickHint = hasSelection
+            ? (!_tableReflowSelectColumns ? $"Row {_selectedTableRowIndex + 1} selected — press Enter to delete & pull lower rows up" : $"Column {_selectedTableColIndex + 1} selected — press Enter to delete & shift right columns left")
+            : (!_tableReflowSelectColumns ? "Click any row inside the blue table grid to select it" : "Click any column inside the blue table grid to select it");
+        TableReflowStatusText.Text = $"{tg.Summary} · {pickHint}";
+    }
+
+    private void ApplySelectedTableReflowDelete()
+    {
+        if (_engine is null || _detectedTableGrid is not DetectedTableGrid tg) return;
+        int delRow = !_tableReflowSelectColumns ? _selectedTableRowIndex : -1;
+        int delCol = _tableReflowSelectColumns ? _selectedTableColIndex : -1;
+        if (delRow < 0 && delCol < 0) return;
+
+        if (tg.HasMergedCellWarning)
+        {
+            var warn = MessageBox.Show(
+                Window.GetWindow(this),
+                "Merged cells were detected inside this table. Deleting this row/column will reflow surrounding cells cleanly, and you can undo anytime with Ctrl+Z.\n\nProceed with Delete & Reflow?",
+                "Merged Cells Detected",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.Yes);
+            if (warn != MessageBoxResult.Yes) return;
+        }
+
+        int pIdx = tg.PageIndex;
+        bool shiftBelow = TableReflowShiftBelowCheck?.IsChecked != false;
+        string lbl = delRow >= 0 ? $"Deleted table row #{delRow + 1} (reflow)" : $"Deleted table col #{delCol + 1} (reflow)";
+        ClearDetectedTableReflow(redraw: true);
+
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => PdfOperations.ReflowDeleteTableRowOrColumn(latestBytes, latestPwd, pIdx, tg, delRow, delCol, shiftBelow),
+            pIdx,
+            lbl,
+            "Table Row/Col Reflow",
+            onSuccessUi: () => ShowToast($"{lbl} — Ctrl+Z to undo, Ctrl+S to save"));
+    }
+
+    private static void DrawEightResizeHandles(Canvas layer, Rect r, Color strokeColor)
+    {
+        var stroke = new SolidColorBrush(strokeColor);
+        double mx = (r.Left + r.Right) * 0.5;
+        double my = (r.Top + r.Bottom) * 0.5;
+        Point[] pts =
+        [
+            r.TopLeft, new Point(mx, r.Top), r.TopRight,
+            new Point(r.Right, my), r.BottomRight, new Point(mx, r.Bottom),
+            r.BottomLeft, new Point(r.Left, my)
+        ];
+        foreach (Point pt in pts)
+        {
+            var h = new Rectangle
+            {
+                Width = 8,
+                Height = 8,
+                Fill = Brushes.White,
+                Stroke = stroke,
+                StrokeThickness = 1.6,
+                IsHitTestVisible = false
+            };
+            Canvas.SetLeft(h, pt.X - 4);
+            Canvas.SetTop(h, pt.Y - 4);
+            layer.Children.Add(h);
+        }
+    }
 
     private void QuickSumCopyValue_Click(object sender, RoutedEventArgs e)
     {
@@ -522,7 +968,7 @@ public partial class PdfViewControl
         if (_engine is null) return;
         PdfEngine eng = _engine;
         CancellationToken ct = _docCts?.Token ?? CancellationToken.None;
-        ShowToast("Tallying numbers in selection...");
+        ShowToast("Adding up...");
         try
         {
             QuickSumResult res = await QuickSumService.ExtractRegionSumAsync(eng, pageIndex, pdfRect, useOcrForScanned: true, ct: ct);
@@ -531,7 +977,7 @@ public partial class PdfViewControl
             if (res.Count == 0)
             {
                 QuickSumPill.Visibility = Visibility.Collapsed;
-                ShowToast("No numbers detected in selection — drag over a numeric column.");
+                ShowToast("No numbers found in the frame");
                 return;
             }
 
@@ -543,12 +989,12 @@ public partial class PdfViewControl
             HideToast();
             AppLogger.Action("QuickSum", $"Tallied {res.Count} value(s) on page {pageIndex + 1}: Sum={QuickSumService.FormatPlainNumber(res.Sum)} (OCR={res.UsedOcr})");
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex)
         {
             AppLogger.Error("QuickSum", "Quick-Sum region tally failed", ex);
-            ShowToast($"Quick-Sum failed: {ex.Message}");
+            ShowToast($"Could not add up: {ex.Plain()}");
         }
     }
 
@@ -572,7 +1018,7 @@ public partial class PdfViewControl
     {
         if (_lastTableSnip is null || _engine is null || !ReferenceEquals(_lastTableSnipEngine, _engine) || _lastTableSnipPageIndex < 0)
         {
-            ShowToast("Drag a box over a table first to open Table Snip Studio.");
+            ShowToast("Draw a frame around a table first");
             return;
         }
         var dlg = new TableSnipPreviewDialog(_lastTableSnip, _lastTableSnipPageIndex + 1, _engine, _lastTableSnipPageIndex, _lastTableSnipRect)
@@ -615,64 +1061,69 @@ public partial class PdfViewControl
         PageCoordMap map = GetOrBuildCoordMap(slot);
         if (!map.IsValid) return;
 
-        try
+        int pIdx = slot.PageIndex;
+        Color col = _markupColor;
+        float sw = _markupStrokeWidth;
+
+        if (_toolMode == PdfToolMode.DrawInk)
         {
-            byte[]? updated = null;
-            string actionDesc = "Markup added";
-
-            if (_toolMode == PdfToolMode.DrawInk)
-            {
-                if (_inkDipPoints.Count < 2) return;
-                var pdfPts = _inkDipPoints.Select(map.DipToPdf).ToList();
-                updated = PdfOperations.AddInk(_engine.RawBytes, _engine.OpenedPassword, slot.PageIndex, pdfPts, _markupColor, _markupStrokeWidth);
-                actionDesc = "Ink stroke added";
-            }
-            else if (_toolMode == PdfToolMode.DrawRect)
-            {
-                var dr = new Rect(_drawStartDip, _drawEndDip);
-                if (dr.Width < 5 || dr.Height < 5) return;
-                Point p1 = map.DipToPdf(dr.TopLeft);
-                Point p2 = map.DipToPdf(dr.BottomRight);
-                var pr = new PdfRect(Math.Min(p1.X, p2.X), Math.Max(p1.Y, p2.Y), Math.Max(p1.X, p2.X), Math.Min(p1.Y, p2.Y));
-                updated = PdfOperations.AddRectangle(_engine.RawBytes, _engine.OpenedPassword, slot.PageIndex, pr, _markupColor, _markupStrokeWidth);
-                actionDesc = "Rectangle added";
-            }
-            else if (_toolMode is PdfToolMode.DrawLine or PdfToolMode.DrawArrow)
-            {
-                if ((_drawEndDip - _drawStartDip).Length < 6.0) return;
-                Point sPdf = map.DipToPdf(_drawStartDip);
-                Point ePdf = map.DipToPdf(_drawEndDip);
-                bool isArrow = _toolMode == PdfToolMode.DrawArrow;
-                updated = PdfOperations.AddLineOrArrow(_engine.RawBytes, _engine.OpenedPassword, slot.PageIndex, sPdf, ePdf, _markupColor, _markupStrokeWidth, isArrow);
-                actionDesc = isArrow ? "Arrow added" : "Line added";
-            }
-            else if (_toolMode == PdfToolMode.AddTypewriter)
-            {
-                var dr = new Rect(_drawStartDip, _drawEndDip);
-                Point p1 = map.DipToPdf(dr.TopLeft);
-                Point p2 = (dr.Width >= 24 && dr.Height >= 16)
-                    ? map.DipToPdf(dr.BottomRight)
-                    : new Point(p1.X + 180.0, p1.Y - 32.0);
-                var pr = new PdfRect(Math.Min(p1.X, p2.X), Math.Max(p1.Y, p2.Y), Math.Max(p1.X, p2.X), Math.Min(p1.Y, p2.Y));
-
-                var dlg = new NoteInputDialog("Add Typewriter Text", "Text to place on page:", "", "Insert Text") { Owner = Window.GetWindow(this) };
-                if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.NoteText)) return;
-                Color camBg = PdfOperations.SampleBackgroundColorAtRect(_engine, slot.PageIndex, pr);
-                updated = PdfOperations.AddTypewriter(_engine.RawBytes, _engine.OpenedPassword, slot.PageIndex, pr, dlg.NoteText, _markupColor, drawBox: false, camouflageBgColor: camBg);
-                actionDesc = "Typewriter text added";
-                SetToolMode(PdfToolMode.Select);
-            }
-
-            if (updated is not null)
-            {
-                DocumentEdited?.Invoke(updated, slot.PageIndex, actionDesc);
-                ShowToast($"{actionDesc} — Ctrl+S to save");
-            }
+            if (_inkDipPoints.Count < 2) return;
+            var pdfPts = _inkDipPoints.Select(map.DipToPdf).ToList();
+            _ = EnqueuePdfEditAsync(
+                (latestBytes, latestPwd) => PdfOperations.AddInk(latestBytes, latestPwd, pIdx, pdfPts, col, sw),
+                pIdx,
+                "Drawing added",
+                "Markup",
+                onSuccessUi: () => ShowToast("Drawing added — Ctrl+S to save"));
         }
-        catch (Exception ex)
+        else if (_toolMode == PdfToolMode.DrawRect)
         {
-            AppLogger.Error("Annotate", "CommitMarkupDrawing failed", ex);
-            MessageBox.Show($"Could not add markup: {ex.Message}", "Markup", MessageBoxButton.OK, MessageBoxImage.Error);
+            var dr = new Rect(_drawStartDip, _drawEndDip);
+            if (dr.Width < 5 || dr.Height < 5) return;
+            Point p1 = map.DipToPdf(dr.TopLeft);
+            Point p2 = map.DipToPdf(dr.BottomRight);
+            var pr = new PdfRect(Math.Min(p1.X, p2.X), Math.Max(p1.Y, p2.Y), Math.Max(p1.X, p2.X), Math.Min(p1.Y, p2.Y));
+            _ = EnqueuePdfEditAsync(
+                (latestBytes, latestPwd) => PdfOperations.AddRectangle(latestBytes, latestPwd, pIdx, pr, col, sw),
+                pIdx,
+                "Rectangle added",
+                "Markup",
+                onSuccessUi: () => ShowToast("Rectangle added — Ctrl+S to save"));
+        }
+        else if (_toolMode is PdfToolMode.DrawLine or PdfToolMode.DrawArrow)
+        {
+            if ((_drawEndDip - _drawStartDip).Length < 6.0) return;
+            Point sPdf = map.DipToPdf(_drawStartDip);
+            Point ePdf = map.DipToPdf(_drawEndDip);
+            bool isArrow = _toolMode == PdfToolMode.DrawArrow;
+            string actionDesc = isArrow ? "Arrow added" : "Line added";
+            _ = EnqueuePdfEditAsync(
+                (latestBytes, latestPwd) => PdfOperations.AddLineOrArrow(latestBytes, latestPwd, pIdx, sPdf, ePdf, col, sw, isArrow),
+                pIdx,
+                actionDesc,
+                "Markup",
+                onSuccessUi: () => ShowToast($"{actionDesc} — Ctrl+S to save"));
+        }
+        else if (_toolMode == PdfToolMode.AddTypewriter)
+        {
+            var dr = new Rect(_drawStartDip, _drawEndDip);
+            Point p1 = map.DipToPdf(dr.TopLeft);
+            Point p2 = (dr.Width >= 24 && dr.Height >= 16)
+                ? map.DipToPdf(dr.BottomRight)
+                : new Point(p1.X + 180.0, p1.Y - 32.0);
+            var pr = new PdfRect(Math.Min(p1.X, p2.X), Math.Max(p1.Y, p2.Y), Math.Max(p1.X, p2.X), Math.Min(p1.Y, p2.Y));
+
+            var dlg = new NoteInputDialog("Add Typewriter Text", "Text to place on page:", "", "Insert Text") { Owner = Window.GetWindow(this) };
+            if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.NoteText)) return;
+            string noteText = dlg.NoteText;
+            Color camBg = PdfOperations.SampleBackgroundColorAtRect(_engine, pIdx, pr);
+            SetToolMode(PdfToolMode.Select);
+            _ = EnqueuePdfEditAsync(
+                (latestBytes, latestPwd) => PdfOperations.AddTypewriter(latestBytes, latestPwd, pIdx, pr, noteText, col, drawBox: false, camouflageBgColor: camBg),
+                pIdx,
+                "Text added",
+                "Markup",
+                onSuccessUi: () => ShowToast("Text added — Ctrl+S to save"));
         }
     }
 
@@ -693,19 +1144,32 @@ public partial class PdfViewControl
         return null;
     }
 
-    private static AnnotDragMode HitTestResizeHandle(Rect dipRect, Point pos)
+    private static AnnotDragMode HitTestResizeHandle(Rect dipRect, Point pos, bool includeEdges = false)
     {
         const double r = 9.0;
         if ((pos - dipRect.TopLeft).Length <= r) return AnnotDragMode.ResizeTL;
         if ((pos - dipRect.TopRight).Length <= r) return AnnotDragMode.ResizeTR;
         if ((pos - dipRect.BottomLeft).Length <= r) return AnnotDragMode.ResizeBL;
         if ((pos - dipRect.BottomRight).Length <= r) return AnnotDragMode.ResizeBR;
+        if (includeEdges)
+        {
+            double mx = (dipRect.Left + dipRect.Right) * 0.5;
+            double my = (dipRect.Top + dipRect.Bottom) * 0.5;
+            if ((pos - new Point(mx, dipRect.Top)).Length <= r || (Math.Abs(pos.Y - dipRect.Top) <= 6.0 && pos.X >= dipRect.Left + r && pos.X <= dipRect.Right - r))
+                return AnnotDragMode.ResizeT;
+            if ((pos - new Point(mx, dipRect.Bottom)).Length <= r || (Math.Abs(pos.Y - dipRect.Bottom) <= 6.0 && pos.X >= dipRect.Left + r && pos.X <= dipRect.Right - r))
+                return AnnotDragMode.ResizeB;
+            if ((pos - new Point(dipRect.Left, my)).Length <= r || (Math.Abs(pos.X - dipRect.Left) <= 6.0 && pos.Y >= dipRect.Top + r && pos.Y <= dipRect.Bottom - r))
+                return AnnotDragMode.ResizeL;
+            if ((pos - new Point(dipRect.Right, my)).Length <= r || (Math.Abs(pos.X - dipRect.Right) <= 6.0 && pos.Y >= dipRect.Top + r && pos.Y <= dipRect.Bottom - r))
+                return AnnotDragMode.ResizeR;
+        }
         return AnnotDragMode.None;
     }
 
     private static Rect ComputeDraggedAnnotRect(Rect orig, AnnotDragMode mode, Vector delta, double pageW, double pageH)
     {
-        const double minSize = 14.0;
+        const double minSize = 10.0;
         double l = orig.Left, t = orig.Top, r = orig.Right, b = orig.Bottom;
         switch (mode)
         {
@@ -729,11 +1193,23 @@ public partial class PdfViewControl
                 r = Math.Clamp(orig.Right + delta.X, Math.Min(pageW, orig.Left + minSize), pageW);
                 b = Math.Clamp(orig.Bottom + delta.Y, Math.Min(pageH, orig.Top + minSize), pageH);
                 break;
+            case AnnotDragMode.ResizeL:
+                l = Math.Clamp(orig.Left + delta.X, 0, Math.Max(0, orig.Right - minSize));
+                break;
+            case AnnotDragMode.ResizeR:
+                r = Math.Clamp(orig.Right + delta.X, Math.Min(pageW, orig.Left + minSize), pageW);
+                break;
+            case AnnotDragMode.ResizeT:
+                t = Math.Clamp(orig.Top + delta.Y, 0, Math.Max(0, orig.Bottom - minSize));
+                break;
+            case AnnotDragMode.ResizeB:
+                b = Math.Clamp(orig.Bottom + delta.Y, Math.Min(pageH, orig.Top + minSize), pageH);
+                break;
         }
         return new Rect(new Point(l, t), new Point(r, b));
     }
 
-    private void StartAnnotDrag(PdfAnnotInfo annot, AnnotDragMode mode, int pageIdx, Point startDip, Rect origDip)
+    private void StartAnnotDrag(AnnotDragMode mode, int pageIdx, Point startDip, Rect origDip)
     {
         _annotDragMode = mode;
         _annotDragPageIndex = pageIdx;
@@ -755,6 +1231,12 @@ public partial class PdfViewControl
         PositionAnnotActionBar(annot);
     }
 
+    /// <summary>After a change the page is read anew; the mark somebody works with is still the chosen one.</summary>
+    private void StaysSelected(PdfAnnotInfo mark)
+    {
+        if ((_annotations.Find(a => a.PageIndex == mark.PageIndex && a.AnnotIndex == mark.AnnotIndex) ?? _annotations.FindLast(a => a.PageIndex == mark.PageIndex && a.Kind == mark.Kind)) is { } now) SelectAnnotation(now);
+    }
+
     public void ClearSelectedAnnotation()
     {
         if (_selectedAnnot is null)
@@ -773,6 +1255,7 @@ public partial class PdfViewControl
     {
         if (_engine is null || annot.PageIndex < 0 || annot.PageIndex >= _slots.Count) { HideAnnotActionBar(); return; }
         PageSlot slot = _slots[annot.PageIndex];
+        if (!slot.IsRealized) { HideAnnotActionBar(); return; }
         PageCoordMap map = GetOrBuildCoordMap(slot);
         if (!map.IsValid || !slot.Surface.IsDescendantOf(ViewportHost)) { HideAnnotActionBar(); return; }
 
@@ -790,11 +1273,13 @@ public partial class PdfViewControl
         };
         AnnotEditBtn.ToolTip = annot.Kind switch
         {
-            PdfAnnotKind.Image => "Reopen image in Photo Studio (Crop, Rotate, Background Removal)",
+            PdfAnnotKind.Image => "Reopen image in photo editor (Crop, Rotate, Background Removal)",
             PdfAnnotKind.Stamp => "Edit stamp text, color or date",
             _ => "Edit text content"
         };
         AnnotColorPanel.Visibility = annot.Kind == PdfAnnotKind.Image ? Visibility.Collapsed : Visibility.Visible;
+        if (AnnotEmbedBtn is not null)
+            AnnotEmbedBtn.Visibility = annot.Kind == PdfAnnotKind.Image ? Visibility.Visible : Visibility.Collapsed;
 
         bool wasHidden = AnnotActionBar.Visibility != Visibility.Visible;
         AnnotActionBar.Margin = new Thickness(0);
@@ -826,6 +1311,19 @@ public partial class PdfViewControl
         if (_selectedAnnot is not null) EditAnnotation(_selectedAnnot);
     }
 
+    private void EmbedSelectedImageAnnot_Click(object sender, RoutedEventArgs e)
+    {
+        if (_engine is null || _selectedAnnot is not PdfAnnotInfo target || target.Kind != PdfAnnotKind.Image) return;
+        string lbl = string.IsNullOrWhiteSpace(target.Contents) ? "Image" : target.Contents;
+        ClearSelectedAnnotation();
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => PdfOperations.EmbedExistingImageAnnotationPermanently(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex, target.Rect, lbl),
+            target.PageIndex,
+            $"Embedded image '{lbl}' into paper",
+            "Embed Image Permanently",
+            onSuccessUi: () => ShowToast($"Image \"{lbl}\" permanently embedded into page (part of paper) — Ctrl+Z to undo, Ctrl+S to save"));
+    }
+
     private void EditAnnotation(PdfAnnotInfo annot)
     {
         if (_engine is null) return;
@@ -834,40 +1332,31 @@ public partial class PdfViewControl
             var note = new StickyNoteInfo(annot.PageIndex, annot.AnnotIndex, annot.Rect, annot.Author, annot.Contents);
             var vdlg = new NoteViewerDialog(note) { Owner = Window.GetWindow(this) };
             if (vdlg.ShowDialog() != true) return;
-            try
+            if (vdlg.DeleteRequested)
             {
-                if (vdlg.DeleteRequested)
-                {
-                    byte[] delBytes = PdfOperations.DeleteAnnotation(_engine.RawBytes, _engine.OpenedPassword, annot.PageIndex, annot.AnnotIndex);
-                    DocumentEdited?.Invoke(delBytes, annot.PageIndex, "Sticky note deleted");
-                    ShowToast("Sticky note deleted");
-                }
-                else if (vdlg.SaveRequested && vdlg.UpdatedText != annot.Contents)
-                {
-                    byte[] upd = PdfOperations.UpdateAnnotation(_engine.RawBytes, _engine.OpenedPassword, annot.PageIndex, annot.AnnotIndex, newContents: vdlg.UpdatedText);
-                    DocumentEdited?.Invoke(upd, annot.PageIndex, "Sticky note updated");
-                    ShowToast("Sticky note updated — Ctrl+S to save");
-                }
+                _ = EnqueuePdfEditAsync(
+                    (bytes, pwd) => PdfOperations.DeleteAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex),
+                    annot.PageIndex, "Sticky note deleted", "Sticky Note",
+                    onSuccessUi: () => ShowToast("Sticky note deleted"));
             }
-            catch (Exception ex)
+            else if (vdlg.SaveRequested && vdlg.UpdatedText != annot.Contents)
             {
-                MessageBox.Show($"Could not update note: {ex.Message}", "Sticky Note", MessageBoxButton.OK, MessageBoxImage.Error);
+                string noteText = vdlg.UpdatedText;
+                _ = EnqueuePdfEditAsync(
+                    (bytes, pwd) => PdfOperations.UpdateAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newContents: noteText),
+                    annot.PageIndex, "Sticky note updated", "Sticky Note",
+                    onSuccessUi: () => ShowToast("Sticky note updated — Ctrl+S to save"));
             }
         }
         else if (annot.Kind == PdfAnnotKind.Typewriter)
         {
             var dlg = new NoteInputDialog("Edit Typewriter Text", "Text:", annot.Contents, "Save Text") { Owner = Window.GetWindow(this) };
             if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.NoteText)) return;
-            try
-            {
-                byte[] upd = PdfOperations.UpdateAnnotation(_engine.RawBytes, _engine.OpenedPassword, annot.PageIndex, annot.AnnotIndex, newContents: dlg.NoteText);
-                DocumentEdited?.Invoke(upd, annot.PageIndex, "Typewriter text updated");
-                ShowToast("Typewriter text updated — Ctrl+S to save");
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"Could not update text: {ex.Message}", "Typewriter Text", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
+            string typed = dlg.NoteText;
+            _ = EnqueuePdfEditAsync(
+                (bytes, pwd) => PdfOperations.UpdateAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newContents: typed),
+                annot.PageIndex, "Text updated", "Typewriter Text",
+                onSuccessUi: () => ShowToast("Text updated — Ctrl+S to save"));
         }
         else if (annot.Kind == PdfAnnotKind.Image)
         {
@@ -885,26 +1374,27 @@ public partial class PdfViewControl
             {
                 BitmapSource edited = studio.ResultImage;
                 double aspect = edited.PixelWidth / (double)Math.Max(1, edited.PixelHeight);
-                double cx = (annot.Rect.Left + annot.Rect.Right) * 0.5;
-                double cy = (annot.Rect.Bottom + annot.Rect.Top) * 0.5;
-                double curW = Math.Max(24.0, annot.Rect.Right - annot.Rect.Left);
-                double newH = curW / Math.Max(0.15, aspect);
-                PdfPageSize psz = _engine.PageSizes[annot.PageIndex];
-                if (newH > psz.HeightPt * 0.85) { newH = psz.HeightPt * 0.85; curW = newH * aspect; }
-                double nl = Math.Clamp(cx - curW * 0.5, 4.0, Math.Max(4.0, psz.WidthPt - curW - 4.0));
-                double nb = Math.Clamp(cy - newH * 0.5, 4.0, Math.Max(4.0, psz.HeightPt - newH - 4.0));
-                var newRect = new PdfRect(nl, nb + newH, nl + curW, nb);
+                Rect old = _engine.PdfToSeen(annot.PageIndex, annot.Rect);
+                double curW = Math.Max(24.0, old.Width);
+                double newH = curW / Math.Max(0.15, aspect), most = _engine.PageSizes[annot.PageIndex].HeightPt * 0.85;
+                if (newH > most) { newH = most; curW = newH * aspect; }
+                PdfRect newRect = _engine.PlaceOnPage(annot.PageIndex, new Point(old.X + old.Width / 2, old.Y + old.Height / 2), curW, newH, 4.0);
 
-                byte[] upd = PdfOperations.ReplaceImageAnnotation(_engine.RawBytes, _engine.OpenedPassword, annot.PageIndex, annot.AnnotIndex, newRect, edited, removeWhiteBg: false, opacity: 1.0, label: lbl);
-                DocumentEdited?.Invoke(upd, annot.PageIndex, "Image edited");
-                PdfAnnotInfo? reselect = _annotations.LastOrDefault(a => a.PageIndex == annot.PageIndex && a.Kind == PdfAnnotKind.Image);
-                if (reselect is not null) SelectAnnotation(reselect);
-                ShowToast("Image updated — Ctrl+S to save");
+                if (edited.CanFreeze && !edited.IsFrozen) edited.Freeze(); // the queue reads it from a worker thread
+                _ = EnqueuePdfEditAsync(
+                    (bytes, pwd) => PdfOperations.ReplaceImageAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newRect, edited, removeWhiteBg: false, opacity: 1.0, label: lbl),
+                    annot.PageIndex, "Image edited", "Edit Image",
+                    onSuccessUi: () =>
+                    {
+                        PdfAnnotInfo? reselect = _annotations.LastOrDefault(a => a.PageIndex == annot.PageIndex && a.Kind == PdfAnnotKind.Image);
+                        if (reselect is not null) SelectAnnotation(reselect);
+                        ShowToast("Image updated — Ctrl+S to save");
+                    });
             }
             catch (Exception ex)
             {
                 AppLogger.Error("Annotate", "ReplaceImageAnnotation failed", ex);
-                MessageBox.Show($"Could not update image: {ex.Message}", "Edit Image", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show($"Could not update image: {ex.Plain()}", "Edit Image", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
         else if (annot.Kind == PdfAnnotKind.Stamp)
@@ -915,19 +1405,16 @@ public partial class PdfViewControl
                 Owner = Window.GetWindow(this)
             };
             if (dlg.ShowDialog() != true) return;
-            try
-            {
-                byte[] upd = PdfOperations.UpdateStampAnnotation(_engine.RawBytes, _engine.OpenedPassword, annot.PageIndex, annot.AnnotIndex, dlg.ResultStamp);
-                DocumentEdited?.Invoke(upd, annot.PageIndex, "Stamp updated");
-                PdfAnnotInfo? reselect = _annotations.LastOrDefault(a => a.PageIndex == annot.PageIndex && a.Kind == PdfAnnotKind.Stamp);
-                if (reselect is not null) SelectAnnotation(reselect);
-                ShowToast("Stamp updated — Ctrl+S to save");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Error("Annotate", "UpdateStampAnnotation failed", ex);
-                MessageBox.Show($"Could not update stamp: {ex.Message}", "Edit Stamp", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
+            StampConfig newStamp = dlg.ResultStamp;
+            _ = EnqueuePdfEditAsync(
+                (bytes, pwd) => PdfOperations.UpdateStampAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newStamp),
+                annot.PageIndex, "Stamp updated", "Edit Stamp",
+                onSuccessUi: () =>
+                {
+                    PdfAnnotInfo? reselect = _annotations.LastOrDefault(a => a.PageIndex == annot.PageIndex && a.Kind == PdfAnnotKind.Stamp);
+                    if (reselect is not null) SelectAnnotation(reselect);
+                    ShowToast("Stamp updated — Ctrl+S to save");
+                });
         }
     }
 
@@ -935,20 +1422,18 @@ public partial class PdfViewControl
     {
         if (_engine is null || _selectedAnnot is null) return;
         PdfAnnotInfo target = _selectedAnnot;
-        try
-        {
-            byte[] updated = PdfOperations.UpdateAnnotation(_engine.RawBytes, _engine.OpenedPassword, target.PageIndex, target.AnnotIndex, newColor: newColor);
-            DocumentEdited?.Invoke(updated, target.PageIndex, $"{FormatAnnotKindLabel(target.Kind)} recolored");
-            PdfAnnotInfo? reselect = _annotations.FirstOrDefault(a => a.PageIndex == target.PageIndex && a.AnnotIndex == target.AnnotIndex)
-                ?? _annotations.LastOrDefault(a => a.PageIndex == target.PageIndex && a.Kind == target.Kind);
-            if (reselect is not null) SelectAnnotation(reselect);
-            ShowToast("Markup color updated — Ctrl+S to save");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Annotate", "Recolor failed", ex);
-            MessageBox.Show($"Could not recolor markup: {ex.Message}", "Recolor Markup", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => PdfOperations.UpdateAnnotation(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex, newColor: newColor),
+            target.PageIndex,
+            $"{FormatAnnotKindLabel(target.Kind)} recolored",
+            "Recolor Markup",
+            onSuccessUi: () =>
+            {
+                PdfAnnotInfo? reselect = _annotations.FirstOrDefault(a => a.PageIndex == target.PageIndex && a.AnnotIndex == target.AnnotIndex)
+                    ?? _annotations.LastOrDefault(a => a.PageIndex == target.PageIndex && a.Kind == target.Kind);
+                if (reselect is not null) SelectAnnotation(reselect);
+                ShowToast("Colour changed — Ctrl+S to save");
+            });
     }
 
     private void RecolorAnnotYellow_Click(object sender, RoutedEventArgs e) => RecolorSelectedAnnot(Color.FromRgb(255, 232, 68));
@@ -973,6 +1458,20 @@ public partial class PdfViewControl
             ShowToast("Signature placement removed");
             return true;
         }
+        if (_toolMode == PdfToolMode.EraseRegion && _stagedEraseRect is not null)
+        {
+            if (_selectedEraseProtectIndex >= 0 && _selectedEraseProtectIndex < _eraseProtectZones.Count)
+            {
+                _eraseProtectZones.RemoveAt(_selectedEraseProtectIndex);
+                _selectedEraseProtectIndex = -1;
+                RefreshSmartErasePlanAndOverlay();
+                ShowToast("Area to keep removed");
+                return true;
+            }
+            ClearStagedSmartErase(redraw: true);
+            ShowToast("Frame removed");
+            return true;
+        }
         if (_toolMode == PdfToolMode.Redact && _selectedPendingRedactIndex >= 0 && _selectedPendingRedactIndex < _pendingRedactions.Count)
         {
             RemoveSelectedRedactionBox();
@@ -980,19 +1479,15 @@ public partial class PdfViewControl
         }
         if (_engine is null || _selectedAnnot is null) return false;
         PdfAnnotInfo target = _selectedAnnot;
-        try
-        {
-            byte[] updated = PdfOperations.DeleteAnnotation(_engine.RawBytes, _engine.OpenedPassword, target.PageIndex, target.AnnotIndex);
-            DocumentEdited?.Invoke(updated, target.PageIndex, $"{FormatAnnotKindLabel(target.Kind)} deleted");
-            ShowToast($"{FormatAnnotKindLabel(target.Kind)} deleted — Ctrl+S to save");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Annotate", "DeleteSelectedAnnotation failed", ex);
-            MessageBox.Show($"Could not delete markup: {ex.Message}", "Delete Markup", MessageBoxButton.OK, MessageBoxImage.Error);
-            return false;
-        }
+        string kindLbl = FormatAnnotKindLabel(target.Kind);
+        ClearSelectedAnnotation();
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => PdfOperations.DeleteAnnotation(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex),
+            target.PageIndex,
+            $"{kindLbl} deleted",
+            "Delete Markup",
+            onSuccessUi: () => ShowToast($"{kindLbl} deleted — Ctrl+S to save"));
+        return true;
     }
 
     private void RebuildCommentsSidebar()
@@ -1036,15 +1531,12 @@ public partial class PdfViewControl
             {
                 ev.Handled = true;
                 if (_engine is null) return;
-                try
-                {
-                    byte[] updated = PdfOperations.DeleteAnnotation(_engine.RawBytes, _engine.OpenedPassword, captured.PageIndex, captured.AnnotIndex);
-                    DocumentEdited?.Invoke(updated, captured.PageIndex, $"{FormatAnnotKindLabel(captured.Kind)} deleted");
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Could not delete markup: {ex.Message}", "Delete Markup", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+                delBtn.IsEnabled = false; // annotation indexes shift after a delete: never queue the same one twice
+                Task deletion = EnqueuePdfEditAsync(
+                    (bytes, pwd) => PdfOperations.DeleteAnnotation(bytes, pwd, captured.PageIndex, captured.AnnotIndex),
+                    captured.PageIndex, $"{FormatAnnotKindLabel(captured.Kind)} deleted", "Delete Markup");
+                // Success rebuilds this list; after a failure the same button must work again.
+                _ = deletion.ContinueWith(_ => delBtn.IsEnabled = true, TaskScheduler.FromCurrentSynchronizationContext());
             };
             DockPanel.SetDock(delBtn, Dock.Right);
             topRow.Children.Add(delBtn);
@@ -1178,7 +1670,7 @@ public partial class PdfViewControl
         ScrollToPage(firstPage + 1);
         UpdateRedactBanner();
         RedrawAllAnnotOverlays();
-        ShowToast($"Staged {regions.Count} PII box{(regions.Count == 1 ? "" : "es")} — click any box to move/resize/delete, or click 'Edit Matches / Add Words...'");
+        ShowToast($"Marked {regions.Count} place{(regions.Count == 1 ? "" : "s")} — click one to move or delete it, or use 'Find Private Data...' to add more");
     }
 
     public void ReplaceStagedRedactions(IReadOnlyList<RedactionRegion> autoRegions)
@@ -1199,13 +1691,24 @@ public partial class PdfViewControl
             ScrollToPage(_pendingRedactions.Min(r => r.PageIndex) + 1);
         UpdateRedactBanner();
         RedrawAllAnnotOverlays();
-        ShowToast($"Updated staged preview: {_pendingRedactions.Count} box{(_pendingRedactions.Count == 1 ? "" : "es")} ({manualBoxes.Count} manual kept)");
+        ShowToast($"{_pendingRedactions.Count} place{(_pendingRedactions.Count == 1 ? "" : "s")} ({manualBoxes.Count} manual kept)");
     }
 
     private void EditStagedRedactions_Click(object sender, RoutedEventArgs e)
         => EditStagedRedactionsRequested?.Invoke();
 
     public event Action<List<RedactionRegion>>? ReviewRedactionsCommitted;
+
+    private bool _forReview;
+
+    /// <summary>Only for looking at a file and drawing over what must not be seen, inside a window that keeps the boxes itself: without all that would change the file.</summary>
+    public void ForReview()
+    {
+        _forReview = true;
+        PagesPanel.ContextMenu = null;
+        foreach (FrameworkElement away in new FrameworkElement[] { SidebarOrganizeBar, (FrameworkElement)EditBookmarksBtn.Parent, ScannedBanner, AttachmentsBanner, FormBanner, XfaBanner, SelectionActionBar, AnnotActionBar, RedactEditMatchesBtn, RedactApplyBtn })
+            ((Panel)away.Parent).Children.Remove(away); // one that cannot be taken away must not be passed over
+    }
 
     public List<RedactionRegion> GetPendingRedactionsSnapshot() => [.. _pendingRedactions];
 
@@ -1238,8 +1741,8 @@ public partial class PdfViewControl
             ? Visibility.Visible
             : Visibility.Collapsed;
         RedactCountText.Text = hasBoxes
-            ? $"{_pendingRedactions.Count} redaction box{(_pendingRedactions.Count == 1 ? "" : "es")} marked"
-            : "Redact Mode — drag on any page to mark redaction boxes (Esc to exit)";
+            ? $"{_pendingRedactions.Count} {(_pendingRedactions.Count == 1 ? "place" : "places")} marked"
+            : "Draw over what must not be seen";
         if (visChanged) StateChanged?.Invoke();
     }
 
@@ -1307,7 +1810,7 @@ public partial class PdfViewControl
         PdfPageSize sz = _engine.PageSizes[pIdx];
         _pendingSigOpts = opts;
         _pendingSigPageIndex = pIdx;
-        _pendingSigRect = opts.VisibleRect ?? new PdfRect(sz.WidthPt - 251.0, 94.0, sz.WidthPt - 36.0, 36.0);
+        _pendingSigRect = opts.VisibleRect ?? _engine.SeenToPdf(pIdx, sz.WidthPt - 251.0, 36.0, 215.0, 58.0);
         if (prevPage >= 0 && prevPage != pIdx && prevPage < _slots.Count)
             RedrawAnnotOverlayForPage(prevPage);
 
@@ -1342,7 +1845,7 @@ public partial class PdfViewControl
         bool visChanged = SignatureBanner.Visibility != nextVis;
         SignatureBanner.Visibility = nextVis;
         if (nextVis == Visibility.Visible)
-            SignaturePlacementText.Text = $"Signature box on Page {_pendingSigPageIndex + 1} — drag/resize or click another page, then click 'Sign & Save PDF...'";
+            SignaturePlacementText.Text = $"Signature on page {_pendingSigPageIndex + 1} · drag it where it belongs";
         if (visChanged) StateChanged?.Invoke();
     }
 
@@ -1364,10 +1867,10 @@ public partial class PdfViewControl
             PageIndex = _pendingSigPageIndex,
             VisibleRect = _pendingSigRect
         };
-        if (_pendingSigPageIndex >= 0 && _pendingSigPageIndex < _slots.Count && _engine is not null)
+        if (_pendingSigPageIndex >= 0 && _pendingSigPageIndex < _slots.Count && _slots[_pendingSigPageIndex].IsRealized && _engine is not null)
         {
             PageSlot sSlot = _slots[_pendingSigPageIndex];
-            PageCoordMap sMap = _engine.GetPageCoordMap(_pendingSigPageIndex, sSlot.Surface.Width, sSlot.Surface.Height, _rotationSteps);
+            PageCoordMap sMap = _engine.GetPageCoordMap(_pendingSigPageIndex, sSlot.Width, sSlot.Height, _rotationSteps);
             MotionEffects.PlayInkRing(sSlot.AnnotLayer, sMap.PdfRectToDip(_pendingSigRect), Color.FromRgb(16, 185, 129));
         }
         SignaturePlacementConfirmed?.Invoke(finalOpts);
@@ -1445,9 +1948,8 @@ public partial class PdfViewControl
             targetH = sz.HeightPt * 0.42;
             targetW = targetH * aspect;
         }
-        double left = (sz.WidthPt - targetW) * 0.5;
-        double bottom = (sz.HeightPt - targetH) * 0.5;
-        if (pIdx < _slots.Count && ViewportHost.ActualWidth > 40 && ViewportHost.ActualHeight > 40)
+        var centre = new Point(sz.WidthPt * 0.5, sz.HeightPt * 0.5);
+        if (pIdx < _slots.Count && _slots[pIdx].IsRealized && ViewportHost.ActualWidth > 40 && ViewportHost.ActualHeight > 40)
         {
             PageSlot targetSlot = _slots[pIdx];
             PageCoordMap vmap = GetOrBuildCoordMap(targetSlot);
@@ -1456,17 +1958,16 @@ public partial class PdfViewControl
                 Point viewCenterDip = ViewportHost.TransformToDescendant(targetSlot.Surface)
                     .Transform(new Point(ViewportHost.ActualWidth * 0.5, ViewportHost.ActualHeight * 0.5));
                 Point viewCenterPdf = vmap.DipToPdf(new Point(
-                    Math.Clamp(viewCenterDip.X, 0, targetSlot.Surface.Width),
-                    Math.Clamp(viewCenterDip.Y, 0, targetSlot.Surface.Height)));
-                left = Math.Clamp(viewCenterPdf.X - targetW * 0.5, 12.0, Math.Max(12.0, sz.WidthPt - targetW - 12.0));
-                bottom = Math.Clamp(viewCenterPdf.Y - targetH * 0.5, 12.0, Math.Max(12.0, sz.HeightPt - targetH - 12.0));
+                    Math.Clamp(viewCenterDip.X, 0, targetSlot.Width),
+                    Math.Clamp(viewCenterDip.Y, 0, targetSlot.Height)));
+                centre = _engine.PdfToSeen(pIdx, viewCenterPdf);
             }
         }
 
         _pendingImageRaw = rawImage;
         _pendingImageLabel = string.IsNullOrWhiteSpace(label) ? "Custom Image" : label;
         _pendingImagePageIndex = pIdx;
-        _pendingImageRect = new PdfRect(left, bottom + targetH, left + targetW, bottom);
+        _pendingImageRect = _engine.PlaceOnPage(pIdx, centre, targetW, targetH, 12.0);
         _pendingImageOpacity = 1.0;
         ImageRemoveWhiteCheck.IsChecked = false;
         SyncImageOpacityButtons();
@@ -1504,7 +2005,7 @@ public partial class PdfViewControl
         bool visChanged = ImageBanner.Visibility != nextVis;
         ImageBanner.Visibility = nextVis;
         if (nextVis == Visibility.Visible)
-            ImagePlacementText.Text = $"Image on Page {_pendingImagePageIndex + 1} — drag/resize • Double-click to edit • Del to remove";
+            ImagePlacementText.Text = $"Picture on page {_pendingImagePageIndex + 1} · drag it where it belongs";
         if (visChanged) StateChanged?.Invoke();
     }
 
@@ -1532,12 +2033,12 @@ public partial class PdfViewControl
             string name = System.IO.Path.GetFileNameWithoutExtension(_pendingImageLabel);
             if (string.IsNullOrWhiteSpace(name)) name = "Saved Image";
             SavedImageLibrary.SaveImage(imgToSave, name);
-            ShowToast($"Saved '{name}' to your reusable Image Library");
+            ShowToast($"Saved '{name}' for next time");
         }
         catch (Exception ex)
         {
             AppLogger.Error("ImageLibrary", "SavePendingImageToLibrary failed", ex);
-            ShowToast($"Could not save image: {ex.Message}");
+            ShowToast($"Could not save image: {ex.Plain()}");
         }
     }
 
@@ -1548,14 +2049,14 @@ public partial class PdfViewControl
         CancellationToken ct = _docCts?.Token ?? CancellationToken.None;
         bool openPreview = CopyTablePreviewCheck?.IsChecked == true;
         CopyTableTargetMode target = _copyTableTarget;
-        ShowToast("Extracting table structure for Word & Excel...");
+        ShowToast("Reading the table...");
         try
         {
             TableSnipResult snip = await PdfConverterService.ExtractRegionTableAsync(eng, pageIndex, pdfRect, useOcrForScanned: true, mergeWrappedRows: true, ct: ct);
             if (ct.IsCancellationRequested || !ReferenceEquals(_engine, eng)) return;
             if (snip.RowCount == 0 || string.IsNullOrWhiteSpace(snip.Tsv))
             {
-                ShowToast("No table text found inside selection — drag a slightly wider box.");
+                ShowToast("No table found in the frame. Try a wider one.");
                 return;
             }
 
@@ -1590,14 +2091,14 @@ public partial class PdfViewControl
                 _ => "Word & Excel (HTML + TSV)"
             };
             AppLogger.Action("Convert", $"Copied table region ({snip.RowCount}x{snip.ColCount}, {snip.DetectionMode}) from page {pageIndex + 1} for {targetLabel}");
-            ShowToast($"Copied {snip.RowCount} × {snip.ColCount} ({snip.DetectionMode}) — Ctrl+V into {targetLabel}");
+            ShowToast($"Copied {snip.RowCount} × {snip.ColCount} — Ctrl+V into {targetLabel}");
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex)
         {
             AppLogger.Error("Convert", "CopyRegionTableToClipboardAsync failed", ex);
-            ShowToast($"Table snip failed: {ex.Message}");
+            ShowToast($"Could not copy the table: {ex.Plain()}");
         }
     }
 
@@ -1614,15 +2115,11 @@ public partial class PdfViewControl
         _pendingImageRaw = studio.ResultImage;
         _pendingImageConfig = studio.ResultConfig;
         double aspect = _pendingImageRaw.PixelWidth / (double)Math.Max(1, _pendingImageRaw.PixelHeight);
-        double cx = (_pendingImageRect.Left + _pendingImageRect.Right) * 0.5;
-        double cy = (_pendingImageRect.Bottom + _pendingImageRect.Top) * 0.5;
-        double curW = Math.Max(40.0, _pendingImageRect.Right - _pendingImageRect.Left);
-        double newH = curW / Math.Max(0.15, aspect);
-        PdfPageSize psz = _engine.PageSizes[_pendingImagePageIndex];
-        if (newH > psz.HeightPt * 0.65) { newH = psz.HeightPt * 0.65; curW = newH * aspect; }
-        double nl = Math.Clamp(cx - curW * 0.5, 8.0, Math.Max(8.0, psz.WidthPt - curW - 8.0));
-        double nb = Math.Clamp(cy - newH * 0.5, 8.0, Math.Max(8.0, psz.HeightPt - newH - 8.0));
-        _pendingImageRect = new PdfRect(nl, nb + newH, nl + curW, nb);
+        Rect old = _engine.PdfToSeen(_pendingImagePageIndex, _pendingImageRect);
+        double curW = Math.Max(40.0, old.Width);
+        double newH = curW / Math.Max(0.15, aspect), most = _engine.PageSizes[_pendingImagePageIndex].HeightPt * 0.65;
+        if (newH > most) { newH = most; curW = newH * aspect; }
+        _pendingImageRect = _engine.PlaceOnPage(_pendingImagePageIndex, new Point(old.X + old.Width / 2, old.Y + old.Height / 2), curW, newH, 8.0);
         ImageRemoveWhiteCheck.IsChecked = false;
         RefreshPendingImagePreview();
     }
@@ -1703,26 +2200,30 @@ public partial class PdfViewControl
         PdfRect targetRect = _pendingImageRect;
         BitmapSource rawImg = _pendingImageRaw;
         bool removeWhite = ImageRemoveWhiteCheck.IsChecked == true;
+        bool embedPermanent = ImageEmbedPermanentCheck?.IsChecked == true;
         double op = _pendingImageOpacity;
         string lbl = _pendingImageLabel;
 
-        try
-        {
-            Rect imgDip = (pIdx >= 0 && pIdx < _slots.Count)
-                ? _engine.GetPageCoordMap(pIdx, _slots[pIdx].Surface.Width, _slots[pIdx].Surface.Height, _rotationSteps).PdfRectToDip(targetRect)
-                : Rect.Empty;
-            byte[] updated = PdfOperations.AddImage(_engine.RawBytes, _engine.OpenedPassword, pIdx, targetRect, rawImg, removeWhite, op, lbl);
-            CancelImagePlacement();
-            DocumentEdited?.Invoke(updated, pIdx, $"Image '{lbl}' added");
-            if (pIdx >= 0 && pIdx < _slots.Count && !imgDip.IsEmpty)
-                MotionEffects.PlayInkRing(_slots[pIdx].AnnotLayer, imgDip, Color.FromRgb(220, 38, 56));
-            ShowToast($"Placed image \"{lbl}\" — click anytime to move/resize, Ctrl+S to save");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Annotate", "AddImage failed", ex);
-            MessageBox.Show($"Could not apply image: {ex.Message}", "Insert Image", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        Rect imgDip = (pIdx >= 0 && pIdx < _slots.Count)
+            ? _engine.GetPageCoordMap(pIdx, _slots[pIdx].Width, _slots[pIdx].Height, _rotationSteps).PdfRectToDip(targetRect)
+            : Rect.Empty;
+        CancelImagePlacement();
+
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => embedPermanent
+                ? PdfOperations.EmbedImageIntoPageContent(latestBytes, latestPwd, pIdx, targetRect, rawImg, removeWhite, op, lbl)
+                : PdfOperations.AddImage(latestBytes, latestPwd, pIdx, targetRect, rawImg, removeWhite, op, lbl),
+            pIdx,
+            embedPermanent ? $"Image '{lbl}' embedded into paper" : $"Image '{lbl}' added",
+            "Insert Image",
+            onSuccessUi: () =>
+            {
+                if (pIdx >= 0 && pIdx < _slots.Count && _slots[pIdx].IsRealized && !imgDip.IsEmpty)
+                    MotionEffects.PlayInkRing(_slots[pIdx].AnnotLayer, imgDip, Color.FromRgb(220, 38, 56));
+                ShowToast(embedPermanent
+                    ? $"Embedded image \"{lbl}\" permanently into page (part of paper) — Ctrl+Z to undo, Ctrl+S to save"
+                    : $"Placed image \"{lbl}\" — click anytime to move/resize or embed, Ctrl+S to save");
+            });
     }
 
     private void CancelImagePlacement_Click(object sender, RoutedEventArgs e) => CancelImagePlacement();
@@ -1735,41 +2236,43 @@ public partial class PdfViewControl
 
     private async void ApplyRedactions_Click(object sender, RoutedEventArgs e)
     {
-        if (_isApplyingRedactions || _engine is null) return;
-        var regions = _pendingRedactions.ToList();
-        if (ReviewRedactionsCommitted is not null)
-        {
-            ReviewRedactionsCommitted.Invoke(regions);
-            ShowToast($"Saved {regions.Count} redaction box{(regions.Count == 1 ? "" : "es")} for this file");
-            return;
-        }
-        if (regions.Count == 0) return;
-        PdfEngine targetEngine = _engine;
-        string? pwd = targetEngine.OpenedPassword;
-        CancellationToken ct = _docCts?.Token ?? CancellationToken.None;
-
-        _isApplyingRedactions = true;
-        RedactApplyBtn.IsEnabled = false;
+        bool acquiredLock = false;
         try
         {
+            if (_isApplyingRedactions || _engine is null) return;
+            var regions = _pendingRedactions.ToList();
+            if (ReviewRedactionsCommitted is not null)
+            {
+                ReviewRedactionsCommitted.Invoke(regions);
+                ShowToast($"Saved {regions.Count} redaction box{(regions.Count == 1 ? "" : "es")} for this file");
+                return;
+            }
+            if (regions.Count == 0) return;
+            PdfEngine targetEngine = _engine;
+            string? pwd = targetEngine.OpenedPassword;
+            CancellationToken ct = _docCts?.Token ?? CancellationToken.None;
+
+            _isApplyingRedactions = true;
+            acquiredLock = true;
+            RedactApplyBtn.IsEnabled = false;
             Mouse.OverrideCursor = Cursors.Wait;
             if (MotionEffects.Enabled)
             {
                 foreach (IGrouping<int, RedactionRegion> grp in regions.GroupBy(r => r.PageIndex))
                 {
-                    if (grp.Key < 0 || grp.Key >= _slots.Count) continue;
+                    if (grp.Key < 0 || grp.Key >= _slots.Count || !_slots[grp.Key].IsRealized) continue;
                     PageSlot rSlot = _slots[grp.Key];
-                    PageCoordMap rMap = targetEngine.GetPageCoordMap(grp.Key, rSlot.Surface.Width, rSlot.Surface.Height, _rotationSteps);
+                    PageCoordMap rMap = targetEngine.GetPageCoordMap(grp.Key, rSlot.Width, rSlot.Height, _rotationSteps);
                     List<Rect> dipBoxes = grp.Select(r => rMap.PdfRectToDip(r.Rect)).ToList();
                     MotionEffects.PlayBurnHairline(rSlot.AnnotLayer, dipBoxes);
                 }
             }
-            (byte[] scrubbed, List<string> remainingLeaks, List<string> leakLocations) = await Task.Run(() =>
+            (byte[] scrubbed, IReadOnlyList<int> pictures, List<string> remainingLeaks, List<string> leakLocations) = await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
                 List<string> redactedTerms = PdfRedaction.ExtractTextUnderRegions(targetEngine, regions);
                 ct.ThrowIfCancellationRequested();
-                byte[] burned = PdfRedaction.ApplyPermanentRedactions(targetEngine.RawBytes, pwd, regions, ct: ct);
+                (byte[] burned, IReadOnlyList<int> asPictures, _) = PdfRedaction.Redact(targetEngine.RawBytes, pwd, regions, ct: ct);
                 var leaks = new List<string>();
                 var locs = new List<string>();
                 if (redactedTerms.Count > 0)
@@ -1777,7 +2280,7 @@ public partial class PdfViewControl
                     try { leaks = PdfRedaction.VerifyRedactedPdfLeaksDetailed(burned, null, redactedTerms, out locs); }
                     catch (Exception vex) { AppLogger.Warn("Redact", "Post-burn leak check skipped", vex.Message); }
                 }
-                return (burned, leaks, locs);
+                return (burned, asPictures, leaks, locs);
             }, ct);
 
             if (ct.IsCancellationRequested || !ReferenceEquals(_engine, targetEngine))
@@ -1789,39 +2292,42 @@ public partial class PdfViewControl
             ClearPendingRedactions();
             SetToolMode(PdfToolMode.Select);
             int singlePage = regions.Select(r => r.PageIndex).Distinct().Count() == 1 ? regions[0].PageIndex : -1;
-            DocumentEdited?.Invoke(scrubbed, singlePage, $"Applied {regions.Count} permanent redaction(s)");
+            DocumentEdited?.Invoke(scrubbed, singlePage, $"Applied {Words.N(regions.Count, "permanent redaction")}");
 #if INCLUDE_QA_TOOLS
             LastRedactionLeakCount = remainingLeaks.Count;
             bool suppressLeakModal = SuppressRedactionLeakModalForAudit;
 #else
             const bool suppressLeakModal = false;
 #endif
-            ShowToast($"Permanently burned {regions.Count} redaction(s) — Ctrl+S to save");
+            ShowToast($"{Words.N(regions.Count, "redaction")} applied for good{(pictures.Count > 0 ? $", {Words.N(pictures.Count, "page")} became pictures" : "")} — Ctrl+S to save");
             if (remainingLeaks.Count > 0 && !suppressLeakModal)
             {
                 Mouse.OverrideCursor = null;
                 string whereText = leakLocations.Count > 0
                     ? $"\n\nDetected in: {string.Join(", ", leakLocations.Take(8))}{(leakLocations.Count > 8 ? $" (+{leakLocations.Count - 8} more)" : "")}"
                     : "";
-                string leakMsg = $"The redactions were burned, but {remainingLeaks.Count} piece(s) of text identical to what you redacted can still be extracted from elsewhere in this document.{whereText}\n\nReview or sanitize those locations before sharing. Text under 4 characters is not checked.";
+                string leakMsg = $"The redactions were burned, but {Words.N(remainingLeaks.Count, "piece")} of text identical to what you redacted can still be extracted from elsewhere in this document.{whereText}\n\nReview or sanitize those locations before sharing this document. Text under 4 characters is not checked.";
                 if (Window.GetWindow(this) is Window ownerWin)
                     MessageBox.Show(ownerWin, leakMsg, "Redaction Leak Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
                 else
                     MessageBox.Show(leakMsg, "Redaction Leak Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Expected cancellation */ }
+        catch (ObjectDisposedException) { /* Control disposed during apply */ }
         catch (Exception ex)
         {
             AppLogger.Error("Redact", "ApplyPermanentRedactions failed", ex);
-            MessageBox.Show($"Redaction failed: {ex.Message}", "Permanent Redaction", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowToast($"Redaction failed: {ex.Plain()}");
         }
         finally
         {
-            _isApplyingRedactions = false;
-            RedactApplyBtn.IsEnabled = _pendingRedactions.Count > 0;
-            Mouse.OverrideCursor = null;
+            if (acquiredLock)
+            {
+                _isApplyingRedactions = false;
+                RedactApplyBtn.IsEnabled = _pendingRedactions.Count > 0;
+                Mouse.OverrideCursor = null;
+            }
         }
     }
 
@@ -1852,9 +2358,9 @@ public partial class PdfViewControl
             FormHighlightToggle.IsChecked = _highlightFormFields;
             int editable = _formFields.Count(f => !f.IsReadOnly);
             string dscPart = _unsignedSigFields.Count > 0
-                ? $" + {_unsignedSigFields.Count} DSC box{(_unsignedSigFields.Count == 1 ? "" : "es")} (click to sign)"
+                ? $" and {_unsignedSigFields.Count} to sign"
                 : string.Empty;
-            FormBannerText.Text = $"Interactive Form ({editable} fillable field{(editable == 1 ? "" : "s")}{dscPart}) — click any highlighted field to fill (Tab = next field)";
+            FormBannerText.Text = $"This PDF is a form with {editable} {(editable == 1 ? "field" : "fields")} to fill in{dscPart}";
         }
         if (visChanged) StateChanged?.Invoke();
     }
@@ -1931,7 +2437,7 @@ public partial class PdfViewControl
                 else if (ke.Key == Key.Tab)
                 {
                     ke.Handled = true;
-                    bool backwards = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+                    bool backwards = (ke.KeyboardDevice.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
                     PdfFormFieldInfo curField = field;
                     CloseActiveFormEditor(commit: false);
                     FocusAdjacentFormField(curField, backwards ? -1 : 1);
@@ -1992,13 +2498,13 @@ public partial class PdfViewControl
             else if (ke.Key == Key.Tab)
             {
                 ke.Handled = true;
-                bool backwards = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+                bool backwards = (ke.KeyboardDevice.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
                 PdfFormFieldInfo curField = field;
                 CloseActiveFormEditor(commit: true);
                 FocusAdjacentFormField(curField, backwards ? -1 : 1);
             }
         };
-        tb.LostKeyboardFocus += (_, _) => CloseActiveFormEditor(commit: true);
+        tb.LostKeyboardFocus += (_, _) => { if (ReferenceEquals(_activeFormEditor, tb)) CloseActiveFormEditor(commit: true); }; // not the box that was opened after this one
 
         Canvas.SetLeft(tb, Math.Max(0, r.Left - 1));
         Canvas.SetTop(tb, Math.Max(0, r.Top - 1));
@@ -2026,6 +2532,7 @@ public partial class PdfViewControl
         if (next.PageIndex >= 0 && next.PageIndex < _slots.Count)
         {
             if (next.PageIndex != _currentPage - 1) ScrollToPage(next.PageIndex + 1);
+            EnsurePageRealized(next.PageIndex);
             ActivateFormField(_slots[next.PageIndex], next);
         }
     }
@@ -2044,7 +2551,7 @@ public partial class PdfViewControl
             _activeFormEditorPage = -1;
             _activeFormField = null;
 
-            if (pIdx >= 0 && pIdx < _slots.Count)
+            if (pIdx >= 0 && pIdx < _slots.Count && _slots[pIdx].IsRealized)
                 _slots[pIdx].FormLayer.Children.Remove(editor);
 
             if (commit && field is not null && editor is System.Windows.Controls.TextBox tb &&
@@ -2062,17 +2569,12 @@ public partial class PdfViewControl
     private void CommitFormEditImmediate(PdfFormFieldEdit edit, string toastMsg)
     {
         if (_engine is null) return;
-        try
-        {
-            byte[] updated = PdfFormService.ApplyFormEdits(_engine.RawBytes, _engine.OpenedPassword, [edit]);
-            DocumentEdited?.Invoke(updated, edit.PageIndex, toastMsg);
-            ShowToast($"{toastMsg} — Ctrl+S to save");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Forms", "ApplyFormEdits failed", ex);
-            MessageBox.Show($"Could not update form field: {ex.Message}", "Interactive Form", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        _ = EnqueuePdfEditAsync(
+            (latestBytes, latestPwd) => PdfFormService.ApplyFormEdits(latestBytes, latestPwd, [edit]),
+            edit.PageIndex,
+            toastMsg,
+            "Interactive Form",
+            onSuccessUi: () => ShowToast($"{toastMsg} — Ctrl+S to save"));
     }
 
     private void FormHighlightToggle_Click(object sender, RoutedEventArgs e)
@@ -2085,44 +2587,33 @@ public partial class PdfViewControl
     {
         if (_engine is null || _formFields.Count == 0) return;
         CloseActiveFormEditor(commit: false);
-        try
-        {
-            byte[] cleared = PdfFormService.ClearAllFormFields(_engine.RawBytes, _engine.OpenedPassword);
-            DocumentEdited?.Invoke(cleared, -1, "Cleared all form fields");
-            ShowToast("Cleared all editable form fields — Ctrl+Z to undo");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Forms", "ClearAllFormFields failed", ex);
-            MessageBox.Show($"Could not clear form fields: {ex.Message}", "Interactive Form", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        _ = EnqueuePdfEditAsync(
+            (bytes, pwd) => PdfFormService.ClearAllFormFields(bytes, pwd),
+            -1, "Cleared all form fields", "Interactive Form",
+            onSuccessUi: () => ShowToast("All fields emptied — Ctrl+Z to undo"));
     }
 
     private void FormFlatten_Click(object sender, RoutedEventArgs e)
     {
         if (_engine is null || _formFields.Count == 0) return;
         CloseActiveFormEditor(commit: true);
-        try
-        {
-            byte[] flattened = PdfOperations.FlattenAnnotations(_engine.RawBytes, _engine.OpenedPassword);
-            DocumentEdited?.Invoke(flattened, -1, "Flattened & locked form fields");
-            ShowToast("Form flattened & locked permanently — Ctrl+S to save");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("Forms", "Flatten form failed", ex);
-            MessageBox.Show($"Could not flatten form: {ex.Message}", "Flatten Form", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        _ = EnqueuePdfEditAsync(
+            (bytes, pwd) => PdfOperations.FlattenAnnotations(bytes, pwd),
+            -1, "Flattened & locked form fields", "Flatten Form",
+            onSuccessUi: () => ShowToast("The entries are now part of the page — Ctrl+S to save"));
     }
 
     // -----------------------------------------------------------------------
     // On-Page Interactive DSC Verification Overlays & Native XFA Form Handlers
     // -----------------------------------------------------------------------
 
-    public void ApplyVerifiedSignatures(PdfEngine expectedEngine, List<SignatureVerificationResult> verified)
+    public void ApplyVerifiedSignatures(PdfEngine expectedEngine, List<SignatureVerificationResult> verified, bool online)
     {
         if (!ReferenceEquals(_engine, expectedEngine)) return;
         _verifiedSignatures = [.. verified];
+        expectedEngine.CachedVerifiedSignatures = verified;
+        expectedEngine.SignaturesCheckedOnline = online;
+        UpdateSignedBar();
         _ = ApplyLegacyDscVisualSwapAsync(expectedEngine, _verifiedSignatures, _docCts?.Token ?? CancellationToken.None);
     }
 
@@ -2132,13 +2623,14 @@ public partial class PdfViewControl
         {
             bool swapped = await Task.Run(() => engine.ApplyVerifiedLegacyDscAppearances(verified), ct);
             if (!swapped || ct.IsCancellationRequested || !ReferenceEquals(_engine, engine)) return;
+            _pageLinksCache.Clear();
             ClearRenderedPages(blankBitmaps: false);
             ClearRenderedThumbs(blankBitmaps: false);
             SchedulePageRender();
             ScheduleThumbRender();
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex) { AppLogger.Warn("DSC", "Legacy /n1 render refresh skipped", ex.Message); }
     }
 
@@ -2146,30 +2638,90 @@ public partial class PdfViewControl
     {
         try
         {
-            string? pwd = engine.OpenedPassword;
+            bool online = PdfSignatureService.GoOnlineOnOpening;
             (List<SignatureVerificationResult> verified, bool swapped) = await Task.Run(() =>
             {
-                byte[] raw = engine.RawBytes;
-                var res = PdfSignatureService.VerifySignatures(raw, pwd, allowOnlineRevocation: !PdfSignatureService.StrictOfflineRevocation);
+                var res = PdfSignatureService.VerifySignatures(engine, allowOnlineRevocation: online);
                 bool didSwap = engine.ApplyVerifiedLegacyDscAppearances(res);
                 return (res, didSwap);
             }, ct);
+            engine.CachedVerifiedSignatures = verified;
+            engine.SignaturesCheckedOnline = online;
             if (ct.IsCancellationRequested || _engine != engine) return;
             _verifiedSignatures = verified;
+            UpdateSignedBar();
             if (swapped)
             {
+                EvictGlobalPageCacheForEngine(engine.InstanceId);
+                _pageLinksCache.Clear();
                 ClearRenderedPages(blankBitmaps: false);
                 ClearRenderedThumbs(blankBitmaps: false);
                 SchedulePageRender();
                 ScheduleThumbRender();
             }
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex)
         {
             AppLogger.Error("DSC", "Background signature overlay verification failed", ex);
         }
+    }
+
+    // The bar above a signed PDF: what is certain is said at once, going online is offered and never done unasked
+    internal void UpdateSignedBar()
+    {
+        SignedBar.Message? m = _engine is null || _engine.SignedBarClosed ? null
+            : SignedBar.For(_verifiedSignatures, _engine.SignaturesCheckedOnline, !PdfSignatureService.StrictOfflineRevocation);
+        SignedBarBorder.Visibility = m is null ? Visibility.Collapsed : Visibility.Visible;
+        if (m is null) return;
+
+        (string back, string line, string icon) = m.Tone switch
+        {
+            SignedBar.Tone.Good => ("KoraKagazSuccessSoftBrush", "KoraKagazSuccessBorderBrush", "KoraKagazSuccessBrush"),
+            SignedBar.Tone.Bad => ("KoraKagazDangerSoftBgBrush", "KoraKagazDangerSoftBorderBrush", "KoraKagazDangerFgBrush"),
+            _ => ("KoraKagazInfoSoftBrush", "KoraKagazInfoBorderBrush", "KoraKagazInfoBrush")
+        };
+        SignedBarBorder.SetResourceReference(Border.BackgroundProperty, back);
+        SignedBarBorder.SetResourceReference(Border.BorderBrushProperty, line);
+        SignedBarIcon.Content = AtelierIcons.Create(m.Tone == SignedBar.Tone.Bad ? "warning" : "verifySig", 15, icon);
+        SignedBarText.Text = m.Text;
+        SignedBarCheckBtn.Visibility = SignedBarAlwaysBtn.Visibility = m.Offer ? Visibility.Visible : Visibility.Collapsed;
+        SignedBarCheckBtn.IsEnabled = SignedBarAlwaysBtn.IsEnabled = true;
+    }
+
+    private async void SignedBarCheck_Click(object sender, RoutedEventArgs e)
+    {
+        PdfEngine? engine = _engine;
+        if (engine is null) return;
+        if (ReferenceEquals(sender, SignedBarAlwaysBtn))
+        {
+            PdfSignatureService.AlwaysCheckOnline = true;
+            PreferenceChanged?.Invoke();
+        }
+        SignedBarCheckBtn.IsEnabled = SignedBarAlwaysBtn.IsEnabled = false;
+        SignedBarText.Text = "Asking the issuer's server whether the certificate is still valid...";
+        try
+        {
+            var verified = await Task.Run(() => PdfSignatureService.VerifySignatures(engine.ReadFileBytesWithoutCaching(), engine.OpenedPassword));
+            ApplyVerifiedSignatures(engine, verified, online: true);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("DSC", "Online certificate check failed", ex.Message);
+            if (!ReferenceEquals(_engine, engine)) return;
+            UpdateSignedBar();
+            ShowToast("The online check could not be done: " + ex.Plain());
+        }
+    }
+
+    private void SignedBarDetails_Click(object sender, RoutedEventArgs e) => SignatureClicked?.Invoke(-1);
+
+    private void SignedBarClose_Click(object sender, RoutedEventArgs e)
+    {
+        if (_engine is not null) _engine.SignedBarClosed = true;
+        UpdateSignedBar();
+        StateChanged?.Invoke();
     }
 
     private void ScheduleDscHoverTip(SignatureVerificationResult sig, PageSlot slot)
@@ -2189,7 +2741,7 @@ public partial class PdfViewControl
 
     private void ShowDscHoverTipAnchored(SignatureVerificationResult sig, PageSlot slot)
     {
-        if (_engine is null || sig.VisibleRect is not PdfRect sr || !slot.Surface.IsDescendantOf(ViewportHost))
+        if (_engine is null || sig.VisibleRect is not PdfRect sr || !slot.IsRealized || !slot.Surface.IsDescendantOf(ViewportHost))
         {
             HideDscHoverTip();
             return;
@@ -2200,7 +2752,7 @@ public partial class PdfViewControl
         if (dipR.IsEmpty) { HideDscHoverTip(); return; }
 
         string timePart = string.IsNullOrWhiteSpace(sig.SigningTime) ? "" : $"  •  {sig.SigningTime}";
-        DscHoverText.Text = $"{sig.SignerName}{timePart}\n{sig.StatusSummary}\nClick to view full verification details";
+        DscHoverText.Text = $"{sig.SignerName}{timePart}\n{SignedBar.InWords(sig)}\nClick for details";
 
         // Always reset Margin before Measure because WPF DesiredSize includes Margin
         DscHoverCard.Margin = new Thickness(0);
@@ -2247,7 +2799,7 @@ public partial class PdfViewControl
 
     private void ShowLinkHoverTipAnchored(PdfPageLinkInfo link, PageSlot slot)
     {
-        if (_engine is null || !slot.Surface.IsDescendantOf(ViewportHost))
+        if (_engine is null || !slot.IsRealized || !slot.Surface.IsDescendantOf(ViewportHost))
         {
             HideDscHoverTip();
             return;
@@ -2263,8 +2815,8 @@ public partial class PdfViewControl
         _pendingHoverSlot = null;
 
         DscHoverText.Text = link.IsExternalUrl
-            ? $"{link.TargetLabel}\nCtrl+Click to open link"
-            : $"{link.TargetLabel}\nCtrl+Click to jump to page";
+            ? $"{link.TargetLabel}\nClick to open link"
+            : $"{link.TargetLabel}\nClick to jump to page";
 
         DscHoverCard.Margin = new Thickness(0);
         DscHoverCard.Visibility = Visibility.Visible;
@@ -2285,9 +2837,10 @@ public partial class PdfViewControl
     {
         try
         {
-            string? pwd = engine.OpenedPassword;
             List<UnsignedSigFieldInfo> unsigned = await Task.Run(() =>
-                PdfSignatureService.ListUnsignedSignatureFields(engine.RawBytes, pwd), ct);
+                engine.ListUnsignedSignatureFields(), ct);
+            engine.CachedUnsignedSigFields = unsigned;
+            engine.HasCachedUnsignedSigFields = true;
             if (ct.IsCancellationRequested || _engine != engine) return;
             _unsignedSigFields = unsigned;
             if (_unsignedSigFields.Count > 0)
@@ -2296,8 +2849,8 @@ public partial class PdfViewControl
                 RedrawAllAnnotOverlays();
             }
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+        catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
         catch (Exception ex)
         {
             AppLogger.Warn("DSC", "Background unsigned DSC box scan skipped", ex.Message);
@@ -2331,7 +2884,7 @@ public partial class PdfViewControl
 
     private void ShowUnsignedDscHoverTipAnchored(UnsignedSigFieldInfo uf, PageSlot slot)
     {
-        if (_engine is null || !slot.Surface.IsDescendantOf(ViewportHost))
+        if (_engine is null || !slot.IsRealized || !slot.Surface.IsDescendantOf(ViewportHost))
         {
             HideDscHoverTip();
             return;
@@ -2409,13 +2962,7 @@ public partial class PdfViewControl
 
     private void UpdateScannedBanner()
     {
-        bool looksScanned = false;
-        if (_engine is not null && _xfaForm is null && _formFields.Count == 0 && _engine.PageCount > 0)
-        {
-            int p0Chars = _engine.GetPageCharCount(0);
-            looksScanned = p0Chars < 15 ||
-                (p0Chars < 4000 && TextQualitySanitizer.EvaluateTextQuality(_engine.GetPageText(0)).NeedsOcrFallback);
-        }
+        bool looksScanned = _xfaForm is null && _formFields.Count == 0 && _engine?.FirstPageNeedsOcr == true;
         Visibility nextVis = looksScanned ? Visibility.Visible : Visibility.Collapsed;
         bool visChanged = ScannedBanner.Visibility != nextVis;
         ScannedBanner.Visibility = nextVis;
@@ -2430,8 +2977,8 @@ public partial class PdfViewControl
         XfaBanner.Visibility = nextVis;
         if (nextVis == Visibility.Visible)
         {
-            string kindLabel = _xfaForm!.IsXfaOnly ? "Dynamic XFA Form" : "Hybrid XFA + AcroForm";
-            XfaBannerText.Text = $"{kindLabel} ({_xfaForm.Fields.Count} fields) — fill native XML fields or convert to standard PDF";
+            string kindLabel = _xfaForm!.IsXfaOnly ? "This is an old kind of form, XFA" : "This form also has an old XFA part";
+            XfaBannerText.Text = $"{kindLabel} ({_xfaForm.Fields.Count} fields)";
         }
         if (visChanged) StateChanged?.Invoke();
     }
@@ -2442,7 +2989,36 @@ public partial class PdfViewControl
     private void ScannedBannerRedact_Click(object sender, RoutedEventArgs e)
         => ScannedRedactRequested?.Invoke();
 
+    internal void ShowExternalChangeBanner(string fileName, bool hasUnsavedEdits)
+    {
+        ExternalChangeBannerText.Text = hasUnsavedEdits
+            ? $"Another program changed \"{fileName}\". Loading it again discards your unsaved changes."
+            : $"Another program changed \"{fileName}\".";
+        bool visChanged = ExternalChangeBanner.Visibility != Visibility.Visible;
+        ExternalChangeBanner.Visibility = Visibility.Visible;
+        if (visChanged) StateChanged?.Invoke();
+    }
+
+    internal void HideExternalChangeBanner()
+    {
+        if (ExternalChangeBanner.Visibility == Visibility.Collapsed) return;
+        ExternalChangeBanner.Visibility = Visibility.Collapsed;
+        StateChanged?.Invoke();
+    }
+
+    private void ExternalChangeReload_Click(object sender, RoutedEventArgs e)
+        => ExternalChangeReloadRequested?.Invoke();
+
+    private void ExternalChangeKeep_Click(object sender, RoutedEventArgs e)
+    {
+        HideExternalChangeBanner();
+        ExternalChangeKeepMineRequested?.Invoke();
+    }
+
     internal bool HasContextualBannerVisible =>
+        ExternalChangeBanner.Visibility == Visibility.Visible ||
+        EraseRegionBanner.Visibility == Visibility.Visible ||
+        TableReflowBanner.Visibility == Visibility.Visible ||
         ScannedBanner.Visibility == Visibility.Visible ||
         RedactBanner.Visibility == Visibility.Visible ||
         SignatureBanner.Visibility == Visibility.Visible ||
@@ -2450,6 +3026,7 @@ public partial class PdfViewControl
         EditTextBanner.Visibility == Visibility.Visible ||
         CopyTableBanner.Visibility == Visibility.Visible ||
         FormBanner.Visibility == Visibility.Visible ||
+        AttachmentsBanner.Visibility == Visibility.Visible ||
         XfaBanner.Visibility == Visibility.Visible;
 
     private void ScannedBannerDismiss_Click(object sender, RoutedEventArgs e)
@@ -2485,7 +3062,7 @@ public partial class PdfViewControl
         catch (Exception ex)
         {
             AppLogger.Error("XFA", "XFA form action failed", ex);
-            MessageBox.Show($"Could not update XFA form: {ex.Message}", "Dynamic XFA Form", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"Could not update XFA form: {ex.Plain()}", "Dynamic XFA Form", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {
@@ -2506,7 +3083,7 @@ public partial class PdfViewControl
         catch (Exception ex)
         {
             AppLogger.Error("XFA", "ConvertXfaToStandardPdf failed", ex);
-            MessageBox.Show($"Could not convert XFA form: {ex.Message}", "Dynamic XFA Form", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"Could not convert XFA form: {ex.Plain()}", "Dynamic XFA Form", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {
@@ -2514,41 +3091,86 @@ public partial class PdfViewControl
         }
     }
 
-    private sealed class PageSlot(
-        int pageIndex,
+    private sealed class PageVisual(
         Grid container,
         Border shadowBackdrop,
         Grid surface,
         Image image,
+        Image highResImage,
         Canvas searchLayer,
         Canvas annotLayer,
         Canvas selectionLayer,
         Rectangle selectionBox,
         Canvas formLayer)
     {
-        public int PageIndex { get; } = pageIndex;
         public Grid Container { get; } = container;
         public Border ShadowBackdrop { get; } = shadowBackdrop;
         public Grid Surface { get; } = surface;
         public Image Image { get; } = image;
+        public Image HighResImage { get; } = highResImage;
         public Canvas SearchLayer { get; } = searchLayer;
         public Canvas AnnotLayer { get; } = annotLayer;
         public Canvas SelectionLayer { get; } = selectionLayer;
         public Rectangle SelectionBox { get; } = selectionBox;
         public Canvas FormLayer { get; } = formLayer;
+    }
+
+    private sealed class PageSlot(int pageIndex, double width, double height)
+    {
+        public int PageIndex { get; } = pageIndex;
+        public double Left { get; set; }
+        public double Top { get; set; }
+        public double Width { get; set; } = width;
+        public double Height { get; set; } = height;
+        public PageVisual? Visual { get; set; }
+        public bool IsRealized => Visual is not null;
+
+        public Grid Container => Visual!.Container;
+        public Border ShadowBackdrop => Visual!.ShadowBackdrop;
+        public Grid Surface => Visual!.Surface;
+        public Image Image => Visual!.Image;
+        public Image HighResImage => Visual!.HighResImage;
+        public Canvas SearchLayer => Visual!.SearchLayer;
+        public Canvas AnnotLayer => Visual!.AnnotLayer;
+        public Canvas SelectionLayer => Visual!.SelectionLayer;
+        public Rectangle SelectionBox => Visual!.SelectionBox;
+        public Canvas FormLayer => Visual!.FormLayer;
+
         public bool HasCoordMap { get; set; }
         public PageCoordMap CoordMap { get; set; }
         public double MapW { get; set; }
         public double MapH { get; set; }
         public int MapRot { get; set; }
+        public bool HasBackingBitmap { get; set; }
+        public bool OverlaysLate { get; set; }
+        public BitmapSource? Preview { get; set; }
+        public Rect HighResCropDip { get; set; } = Rect.Empty;
+        public double HighResZoom { get; set; }
     }
 
-    private sealed record ThumbSlot(
-        int PageIndex,
-        Border Outer,
-        Image Image,
-        TextBlock Label,
-        int Width,
-        int Height,
-        double EstimatedHeight);
+    private sealed class ThumbVisual(
+        Border outer,
+        Border pageBorder,
+        Image image,
+        TextBlock label)
+    {
+        public Border Outer { get; } = outer;
+        public Border PageBorder { get; } = pageBorder;
+        public Image Image { get; } = image;
+        public TextBlock Label { get; } = label;
+        public int BoundPageIndex { get; set; } = -1;
+    }
+
+    private sealed class ThumbSlot(int pageIndex, int width, int height, double estimatedHeight)
+    {
+        public int PageIndex { get; } = pageIndex;
+        public int Width { get; } = width;
+        public int Height { get; } = height;
+        public double EstimatedHeight { get; } = estimatedHeight;
+        public ThumbVisual? Visual { get; set; }
+        public bool IsRealized => Visual is not null;
+        public Border Outer => Visual!.Outer;
+        public Image Image => Visual!.Image;
+        public TextBlock Label => Visual!.Label;
+    }
 }

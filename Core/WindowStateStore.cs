@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Media;
 using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
 
 namespace KoraKagaz;
 
@@ -13,19 +14,19 @@ public sealed record PersistedWindowState(
     double Top = double.NaN,
     double Width = 1400,
     double Height = 870,
-    bool IsDarkTheme = true,
+    bool IsDarkTheme = false,
     string OcrLanguage = "auto-bilingual",
     int PageCacheBudget = 16,
     bool EnableCrashRecovery = true,
     bool DefaultSaveAsCopy = false,
     bool StrictOfflineMode = false,
-    bool AutoCheckDependencies = true,
+    bool AutoCheckDependencies = false,
     DateTime? LastDependencyCheckUtc = null,
     bool OpenEachPdfInNewWindow = false,
     bool ShowSidebarByDefault = true,
     bool ReducedMotion = false,
-    bool AutoCheckAppUpdates = true,
-    bool IncludePreReleaseUpdates = true,
+    bool AutoCheckAppUpdates = false,
+    bool IncludePreReleaseUpdates = false,
     string SkippedAppVersion = "",
     DateTime? LastAppUpdateCheckUtc = null,
     string CachedUpdateFeedUrl = "",
@@ -33,7 +34,17 @@ public sealed record PersistedWindowState(
     string LastOpenDirectory = "",
     string LastSaveDirectory = "",
     string LastOutputDirectory = "",
-    bool BackupBeforeOverwrite = false);
+    bool BackupBeforeOverwrite = false,
+    bool LockOpenFilesAgainstDelete = false,
+    string WorkspaceMode = "focused",
+    bool OnboardingCompleted = false,
+    string LastSeenWhatsNewVersion = "",
+    string UserDisplayName = "",
+    bool PromptOnCloseMultipleTabs = true,
+    bool HighClaritySupersampling = true,
+    bool AlwaysCheckSignaturesOnline = false,
+    bool HomeRecentAsPages = false,
+    bool FirstPageAlone = false);
 
 public static class WindowStateStore
 {
@@ -74,21 +85,14 @@ public static class WindowStateStore
     public static void Save(PersistedWindowState state, string? customPath = null)
     {
         string path = customPath ?? StorePath;
-        string tmp = path + $".{Guid.NewGuid():N}.tmp";
+        string payload = JsonSerializer.Serialize(state, JsonOpts);
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, JsonSerializer.Serialize(state, JsonOpts));
-            File.Move(tmp, path, overwrite: true);
+            SafeFile.WriteText(path, payload);
         }
         catch (Exception ex)
         {
             AppLogger.Warn("Settings", "Could not save window_state.json", ex.Message);
-        }
-        finally
-        {
-            if (File.Exists(tmp)) { try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ } }
         }
     }
 
@@ -113,54 +117,74 @@ public static class WindowStateStore
             }
         }
         int cacheBudget = Math.Clamp(state.PageCacheBudget, 6, 64);
-        return state with { Left = l, Top = t, Width = w, Height = h, PageCacheBudget = cacheBudget };
+        string wsMode = string.Equals(state.WorkspaceMode, "power", StringComparison.OrdinalIgnoreCase) ? "power" : "focused";
+        return state with { Left = l, Top = t, Width = w, Height = h, PageCacheBudget = cacheBudget, WorkspaceMode = wsMode };
     }
 }
 
-
 /// <summary>
-/// KoraKagaz Signature Studio Aesthetic (single opinionated identity — zero generic color-picker presets):
-/// - Dark ("Obsidian"): deep matte charcoal (#111214 desk -> #17181C chrome -> #1F2127 cards -> #23262E wells)
-/// - Light ("Paper"): tactile warm rag paper (#E7E6E2 desk -> #F5F4F0 chrome -> #FFFFFF pure sheets -> #ECEBE6 wells)
-/// - Signature Mark: KoraKagaz Crimson (#E4452B Dark / #C9361F Light) pulled straight from the folded-K badge, used with restraint.
+/// KoraKagaz v2.3.1 — Signature Studio Design Tokens (Velvet Obsidian Carbon & Crisp Cotton Studio).
+/// - Crisp Cotton Studio (Light):   #F2EFE9 chrome | #FAF8F5 surface | #FFFFFF elevated | #E2DED6 canvas | #EAE5DC well | #D4CEC3 border | #181615 ink | #C81E30 accent
+/// - Obsidian Carbon (Dark):        #080807 chrome | #100F0E surface | #161513 elevated | #040404 canvas | #0C0B0A well | #211F1C border | #DBD5CC ink | #A92E3C velvet garnet (ZERO blue tint, ZERO eye-poke)
+/// Atomically synchronizes WPF-UI ApplicationThemeManager, ApplicationAccentColorManager, and every custom + native WPF brush.
 /// </summary>
 public static class KoraKagazTheme
 {
-    public static readonly Color DarkAccent = Color.FromRgb(220, 38, 56);   // Crimson Lacquer
-    public static readonly Color LightAccent = Color.FromRgb(185, 28, 44);  // Deep Wax Crimson
+    public static readonly Color LightAccent = Color.FromRgb(0xC8, 0x1E, 0x30); // #C81E30 Deep Wax Crimson
+    public static readonly Color DarkAccent  = Color.FromRgb(0xC2, 0x2D, 0x40);
 
-    public static bool IsDark { get; private set; } = true;
+    public static bool IsDark { get; private set; }
+
+    public static event Action<bool>? ThemeChanged;
 
     public static Color GetAccentColor(bool isDark) => isDark ? DarkAccent : LightAccent;
 
     public static void Apply(bool isDark)
     {
+        // Every single colour that is set makes the whole window look up its colours again. Between these two calls it does so only once, at the end.
+        ResourceDictionary? all = Application.Current?.Resources;
+        all?.BeginInit();
+        try { SetColours(isDark); }
+        finally { all?.EndInit(); }
+    }
+
+    private static void SetColours(bool isDark)
+    {
         IsDark = isDark;
+        ApplicationTheme targetTheme = isDark ? ApplicationTheme.Dark : ApplicationTheme.Light;
         Color acc = GetAccentColor(isDark);
 
-        // Lock WPF-UI's global accent manager to KoraKagaz Crimson (never inherit Windows system blue).
+        // 1. Synchronize WPF-UI base theme FIRST so built-in control templates match target theme.
         try
         {
-            ApplicationAccentColorManager.Apply(acc, isDark ? ApplicationTheme.Dark : ApplicationTheme.Light);
+            if (ApplicationThemeManager.GetAppTheme() != targetTheme)
+                ApplicationThemeManager.Apply(targetTheme, WindowBackdropType.None, false);
         }
-        catch (Exception ex) { AppLogger.Warn("Theme", "WPF-UI accent manager apply fallback", ex.Message); }
+        catch (Exception ex) { AppLogger.Warn("Theme", "WPF-UI theme apply fallback", ex.Message); }
+
+        // 2. Lock WPF-UI accent manager to KoraKagaz Crimson (never inherit Windows system blue).
+        try
+        {
+            ApplicationAccentColorManager.Apply(acc, targetTheme);
+        }
+        catch (Exception ex) { AppLogger.Warn("Theme", "WPF-UI accent apply fallback", ex.Message); }
 
         ResourceDictionary? res = Application.Current?.Resources;
         if (res is null) return;
 
         static SolidColorBrush Br(byte a, byte r, byte g, byte b)
         {
-            var bObj = new SolidColorBrush(Color.FromArgb(a, r, g, b));
-            bObj.Freeze();
-            return bObj;
+            var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+            brush.Freeze();
+            return brush;
         }
         static SolidColorBrush BrC(Color c, byte a = 255) => Br(a, c.R, c.G, c.B);
 
-        Color accHover = isDark ? Color.FromRgb(238, 56, 74) : Color.FromRgb(155, 20, 34);
-        Color accDeep = isDark ? Color.FromRgb(185, 28, 44) : Color.FromRgb(132, 16, 28);
+        Color accHover = isDark ? Color.FromRgb(0xD4, 0x3B, 0x4E) : Color.FromRgb(0xA6, 0x16, 0x25);
+        Color accDeep  = isDark ? Color.FromRgb(0x8B, 0x23, 0x30) : Color.FromRgb(0x88, 0x12, 0x1E);
+        Color accText  = isDark ? Color.FromRgb(0xE6, 0x85, 0x90) : acc;
 
-        // Explicit WPF-UI accent resource overrides so CheckBox, RadioButton, Slider, TextBox focus,
-        // ToggleSwitch, and selection highlights stay 100% Crimson across every dialog and theme.
+        // 3. WPF-UI System Accent Overrides
         res["SystemAccentColor"] = acc;
         res["SystemAccentColorPrimary"] = acc;
         res["SystemAccentColorSecondary"] = accHover;
@@ -171,95 +195,186 @@ public static class KoraKagazTheme
         res["AccentFillColorDefaultBrush"] = BrC(acc);
         res["AccentFillColorSecondaryBrush"] = BrC(accHover);
         res["AccentFillColorTertiaryBrush"] = BrC(accDeep);
-        res["AccentFillColorSelectedTextBackgroundBrush"] = BrC(acc, isDark ? (byte)0x55 : (byte)0x38);
-        res["AccentTextFillColorPrimaryBrush"] = isDark ? Br(0xFF, 0xFF, 0x6B, 0x78) : BrC(acc);
-        res["AccentTextFillColorSecondaryBrush"] = isDark ? Br(0xFF, 0xFF, 0x85, 0x90) : BrC(accHover);
-        res["AccentTextFillColorTertiaryBrush"] = BrC(acc);
-        res["TextControlBorderBrushFocused"] = BrC(acc);
-        res[SystemColors.HighlightBrushKey] = BrC(acc, isDark ? (byte)0x8C : (byte)0x42);
-        res[SystemColors.HighlightTextBrushKey] = isDark ? Br(0xFF, 0xFF, 0xFF, 0xFF) : Br(0xFF, 0x18, 0x16, 0x15);
-        res[SystemColors.InactiveSelectionHighlightBrushKey] = BrC(acc, isDark ? (byte)0x44 : (byte)0x26);
-        res["TextControlSelectionHighlightColor"] = Color.FromArgb(isDark ? (byte)0x8C : (byte)0x46, acc.R, acc.G, acc.B);
+        res["AccentFillColorSelectedTextBackgroundBrush"] = BrC(acc, isDark ? (byte)0x52 : (byte)0x38);
+        res["AccentTextFillColorPrimaryBrush"] = BrC(accText);
+        res["AccentTextFillColorSecondaryBrush"] = isDark ? Br(0xFF, 0xE2, 0x8A, 0x94) : BrC(accHover);
+        res["AccentTextFillColorTertiaryBrush"] = BrC(accText);
+        res["TextControlBorderBrushFocused"] = isDark ? Br(0xFF, 0x7E, 0x43, 0x4A) : BrC(acc);
+        res[SystemColors.HighlightBrushKey] = BrC(acc, isDark ? (byte)0x7A : (byte)0x42);
+        res[SystemColors.HighlightTextBrushKey] = isDark ? Br(0xFF, 0xF2, 0xEC, 0xE8) : Br(0xFF, 0x18, 0x16, 0x15);
+        res[SystemColors.InactiveSelectionHighlightBrushKey] = BrC(acc, isDark ? (byte)0x3C : (byte)0x26);
+        res["TextControlSelectionHighlightColor"] = Color.FromArgb(isDark ? (byte)0x7A : (byte)0x46, acc.R, acc.G, acc.B);
 
-        // Core KoraKagaz Swiss Folio accent & semantic tokens
-        res["KoraKagazAccentBrush"] = BrC(acc);
-        res["KoraKagazAccentSoftBgBrush"] = BrC(acc, isDark ? (byte)0x24 : (byte)0x17);
-        res["KoraKagazAccentSoftHoverBrush"] = BrC(acc, isDark ? (byte)0x3D : (byte)0x28);
-        res["KoraKagazAccentSoftBorderBrush"] = BrC(acc, isDark ? (byte)0x7E : (byte)0x68);
-        res["KoraKagazBetaFgBrush"] = isDark ? Br(0xFF, 0xFF, 0x6B, 0x78) : Br(0xFF, 0xA6, 0x18, 0x26);
-        res["KoraKagazOnAccentTextBrush"] = Br(0xFF, 0xFF, 0xFF, 0xFF);
-        res["KoraKagazIconDuotoneFillBrush"] = Br(isDark ? (byte)0x24 : (byte)0x16, acc.R, acc.G, acc.B);
-        res["KoraKagazFocusRingBrush"] = BrC(acc);
-        res["KoraKagazSuccessBrush"] = isDark ? Br(0xFF, 0x34, 0xC7, 0x96) : Br(0xFF, 0x13, 0x85, 0x5D);
-        res["KoraKagazSuccessSoftBgBrush"] = isDark ? Br(0x22, 0x34, 0xC7, 0x96) : Br(0x18, 0x13, 0x85, 0x5D);
-        res["KoraKagazSuccessSoftBorderBrush"] = isDark ? Br(0x66, 0x34, 0xC7, 0x96) : Br(0x55, 0x13, 0x85, 0x5D);
-        res["KoraKagazWarningFgBrush"] = isDark ? Br(0xFF, 0xFB, 0xBF, 0x24) : Br(0xFF, 0xA1, 0x5C, 0x07);
-        res["KoraKagazWarningSoftBgBrush"] = isDark ? Br(0x22, 0xF5, 0x9E, 0x0B) : Br(0x1A, 0xD9, 0x77, 0x06);
-        res["KoraKagazWarningSoftBorderBrush"] = isDark ? Br(0x66, 0xF5, 0x9E, 0x0B) : Br(0x5A, 0xD9, 0x77, 0x06);
-        res["KoraKagazDangerFgBrush"] = isDark ? Br(0xFF, 0xFF, 0x75, 0x82) : Br(0xFF, 0xB9, 0x1C, 0x2C);
-        res["KoraKagazDangerSoftBgBrush"] = isDark ? Br(0x26, 0xDC, 0x26, 0x38) : Br(0x18, 0xDC, 0x26, 0x38);
-        res["KoraKagazDangerSoftBorderBrush"] = isDark ? Br(0x78, 0xDC, 0x26, 0x38) : Br(0x60, 0xDC, 0x26, 0x38);
-        var heroGlow = new RadialGradientBrush
-        {
-            Center = new Point(0.5, 0.5),
-            GradientOrigin = new Point(0.5, 0.5),
-            RadiusX = 0.5,
-            RadiusY = 0.5
-        };
-        heroGlow.GradientStops.Add(new GradientStop(Color.FromArgb(isDark ? (byte)0x44 : (byte)0x2C, acc.R, acc.G, acc.B), 0.0));
-        heroGlow.GradientStops.Add(new GradientStop(Color.FromArgb(isDark ? (byte)0x1C : (byte)0x12, acc.R, acc.G, acc.B), 0.55));
-        heroGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, acc.R, acc.G, acc.B), 1.0));
-        heroGlow.Freeze();
-        res["KoraKagazHeroGlowBrush"] = heroGlow;
-        res["KoraKagazPageBrush"] = Br(0xFF, 0xF6, 0xF2, 0xE9);
-        res["KoraKagazPageBackBrush"] = isDark ? Br(0xFF, 0xD8, 0xD3, 0xC8) : Br(0xFF, 0xDF, 0xDA, 0xD0);
-        res["KoraKagazPageInkBrush"] = Br(0xFF, 0x25, 0x26, 0x29);
+        // 4. Harmonized Studio Semantic Tokens (Blended Luxury Dark & Crisp Cotton Light)
+        SolidColorBrush accentBrush       = BrC(acc);
+        SolidColorBrush accentHoverBrush  = BrC(accHover);
+        SolidColorBrush accentTextBrush   = BrC(accText);
+        SolidColorBrush accentSoftBrush   = isDark ? Br(0x3D, 0xC8, 0x35, 0x48) : BrC(acc, 0x17);
+        SolidColorBrush accentSoftHover   = isDark ? Br(0x52, 0xC8, 0x35, 0x48) : BrC(acc, 0x2A);
+        SolidColorBrush accentBorderBrush = isDark ? Br(0x9E, 0xC8, 0x44, 0x54) : BrC(acc, 0x68);
+        SolidColorBrush accentFgBrush     = isDark ? Br(0xFF, 0xF2, 0xEC, 0xE8) : Br(0xFF, 0xFF, 0xFF, 0xFF);
+
+        res["KoraKagazAccentBrush"]           = accentBrush;
+        res["KoraKagazAccentHoverBrush"]      = accentHoverBrush;
+        res["KoraKagazAccentTextBrush"]       = accentTextBrush;
+        res["KoraKagazAccentSoftBrush"]       = accentSoftBrush;
+        res["KoraKagazAccentSoftBgBrush"]     = accentSoftBrush;
+        res["KoraKagazAccentSoftHoverBrush"]  = accentSoftHover;
+        res["KoraKagazAccentBorderBrush"]     = accentBorderBrush;
+        res["KoraKagazAccentSoftBorderBrush"] = accentBorderBrush;
+        res["KoraKagazAccentFgBrush"]         = accentFgBrush;
+        res["KoraKagazOnAccentTextBrush"]     = accentFgBrush;
+        res["KoraKagazBetaFgBrush"]           = accentTextBrush;
+        res["KoraKagazFocusRingBrush"]        = isDark ? Br(0xFF, 0x9C, 0x3D, 0x48) : accentBrush;
+
+        // Blended Button & Active Toggle Brushes (zero harsh boxy outlines or neon red glare in Dark Mode)
+        res["KoraKagazBtnBgBrush"]              = isDark ? Br(0xFF, 0x2A, 0x27, 0x24) : Br(0xFF, 0xFF, 0xFF, 0xFF);
+        res["KoraKagazBtnBorderBrush"]          = isDark ? Br(0xFF, 0x3E, 0x39, 0x35) : Br(0xFF, 0xCF, 0xC8, 0xBC);
+        res["KoraKagazBtnHoverBgBrush"]         = isDark ? Br(0xFF, 0x34, 0x30, 0x2C) : Br(0xFF, 0xF6, 0xF3, 0xEE);
+        res["KoraKagazBtnHoverBorderBrush"]     = isDark ? Br(0xFF, 0x57, 0x50, 0x49) : Br(0xFF, 0xB5, 0xAC, 0xA0);
+        res["KoraKagazToggleActiveBgBrush"]     = isDark ? Br(0xFF, 0x38, 0x16, 0x1C) : BrC(acc, 0x19);
+        res["KoraKagazToggleActiveBorderBrush"] = isDark ? Br(0xFF, 0xA8, 0x3B, 0x4A) : BrC(acc, 0x62);
+        res["KoraKagazToggleActiveFgBrush"]     = isDark ? Br(0xFF, 0xF4, 0xA4, 0xAE) : accentBrush;
+
+        SolidColorBrush successBrush       = isDark ? Br(0xFF, 0x52, 0xA6, 0x7E) : Br(0xFF, 0x0F, 0x7B, 0x52);
+        SolidColorBrush successSoftBrush   = isDark ? Br(0x1C, 0x52, 0xA6, 0x7E) : Br(0x1A, 0x0F, 0x7B, 0x52);
+        SolidColorBrush successBorderBrush = isDark ? Br(0x4C, 0x52, 0xA6, 0x7E) : Br(0x55, 0x0F, 0x7B, 0x52);
+
+        SolidColorBrush infoBrush          = isDark ? Br(0xFF, 0x6E, 0x94, 0xC4) : Br(0xFF, 0x1D, 0x4E, 0xD8);
+        SolidColorBrush infoSoftBrush      = isDark ? Br(0x1C, 0x6E, 0x94, 0xC4) : Br(0x18, 0x1D, 0x4E, 0xD8);
+        SolidColorBrush infoBorderBrush    = isDark ? Br(0x4A, 0x6E, 0x94, 0xC4) : Br(0x52, 0x1D, 0x4E, 0xD8);
+
+        SolidColorBrush warnBrush          = isDark ? Br(0xFF, 0xC8, 0x9B, 0x54) : Br(0xFF, 0xB4, 0x53, 0x09);
+        SolidColorBrush warnSoftBrush      = isDark ? Br(0x1E, 0xC8, 0x9B, 0x54) : Br(0x1C, 0xD9, 0x77, 0x06);
+        SolidColorBrush warnBorderBrush    = isDark ? Br(0x4E, 0xC8, 0x9B, 0x54) : Br(0x5A, 0xD9, 0x77, 0x06);
+
+        res["KoraKagazSuccessBrush"]           = successBrush;
+        res["KoraKagazSuccessSoftBrush"]       = successSoftBrush;
+        res["KoraKagazSuccessSoftBgBrush"]     = successSoftBrush;
+        res["KoraKagazSuccessBorderBrush"]     = successBorderBrush;
+        res["KoraKagazSuccessSoftBorderBrush"] = successBorderBrush;
+
+        res["KoraKagazInfoBrush"]              = infoBrush;
+        res["KoraKagazInfoSoftBrush"]          = infoSoftBrush;
+        res["KoraKagazInfoBorderBrush"]        = infoBorderBrush;
+
+        res["KoraKagazWarnBrush"]              = warnBrush;
+        res["KoraKagazWarningFgBrush"]         = warnBrush;
+        res["KoraKagazWarnSoftBrush"]          = warnSoftBrush;
+        res["KoraKagazWarningSoftBgBrush"]     = warnSoftBrush;
+        res["KoraKagazWarnBorderBrush"]        = warnBorderBrush;
+        res["KoraKagazWarningSoftBorderBrush"] = warnBorderBrush;
+
+        res["KoraKagazDangerFgBrush"]          = BrC(accText);
+        res["KoraKagazDangerSoftBgBrush"]      = accentSoftBrush;
+        res["KoraKagazDangerSoftBorderBrush"]  = accentBorderBrush;
+
+        // 5. High-Contrast Layered Surface, Border & Ink Tokens
+        SolidColorBrush chrome, surface, surfaceElev, canvas, well, border, borderStrong;
+        SolidColorBrush hover, activeBg, ink, ink2, ink3, glass, dim, scrollThumb;
 
         if (isDark)
         {
-            // Warm Obsidian Stationery (Swiss Folio Dark)
-            res["KoraKagazDeskBrush"] = Br(0xFF, 0x0C, 0x0B, 0x0C);
-            res["KoraKagazChromeBrush"] = Br(0xFF, 0x13, 0x12, 0x14);
-            res["KoraKagazSurfaceBrush"] = Br(0xFF, 0x1A, 0x18, 0x1B);
-            res["KoraKagazSurfaceHoverBrush"] = Br(0xFF, 0x23, 0x20, 0x25);
-            res["KoraKagazWellBrush"] = Br(0xFF, 0x15, 0x14, 0x17);
-            res["KoraKagazFloatingHudBrush"] = Br(0xFA, 0x18, 0x16, 0x1A);
-            res["KoraKagazBorderBrush"] = Br(0xFF, 0x2B, 0x28, 0x2F);
-            res["KoraKagazDividerBrush"] = Br(0xFF, 0x20, 0x1E, 0x24);
-            res["KoraKagazHoverBrush"] = Br(0xFF, 0x25, 0x22, 0x27);
-            res["KoraKagazPressedBrush"] = Br(0xFF, 0x2E, 0x2B, 0x31);
-            res["KoraKagazHoverBorderBrush"] = Br(0xFF, 0x3D, 0x37, 0x41);
-            res["KoraKagazActiveTabBrush"] = Br(0xFF, 0x1A, 0x18, 0x1B);
-            res["KoraKagazSubtleIconFillBrush"] = Br(0x1C, 0xFF, 0xFF, 0xFF);
-            res["KoraKagazScrollThumbBrush"] = Br(0x38, 0xFF, 0xFF, 0xFF);
-            res["KoraKagazScrollThumbHoverBrush"] = Br(0x74, 0xDC, 0x26, 0x38);
-            res["KoraKagazTextSecondaryBrush"] = Br(0xFF, 0xAC, 0xA6, 0xA0);
-            res["KoraKagazTextTertiaryBrush"] = Br(0xFF, 0x91, 0x8B, 0x85);
-            res["KoraKagazHeroBrush"] = Br(0xFF, 0x15, 0x13, 0x17);
-            res["KoraKagazHeroOutlineBrush"] = Br(0xFF, 0x32, 0x28, 0x2D);
+            // Warm charcoal: each layer is a visible step lighter than the one below, so panels need no hard lines
+            canvas       = Br(0xFF, 0x0F, 0x0E, 0x0D);
+            chrome       = Br(0xFF, 0x16, 0x14, 0x13);
+            well         = Br(0xFF, 0x19, 0x17, 0x16);
+            surface      = Br(0xFF, 0x1D, 0x1B, 0x19);
+            surfaceElev  = Br(0xFF, 0x26, 0x23, 0x21);
+            border       = Br(0xFF, 0x33, 0x2F, 0x2C);
+            borderStrong = Br(0xFF, 0x48, 0x43, 0x3E);
+            hover        = Br(0x11, 0xFF, 0xF5, 0xE8); // delicate champagne-glass micro hover
+            activeBg     = Br(0x1C, 0xFF, 0xF5, 0xE8);
+            ink          = Br(0xFF, 0xEC, 0xE7, 0xE0);
+            ink2         = Br(0xFF, 0xB4, 0xAC, 0xA2);
+            ink3         = Br(0xFF, 0x93, 0x8B, 0x81);
+            glass        = Br(0xF8, 0x26, 0x23, 0x21);
+            dim          = Br(0xD2, 0x00, 0x00, 0x00);
+            scrollThumb  = Br(0x30, 0xFF, 0xF3, 0xE4);
         }
         else
         {
-            // Warm Cotton Rag Stationery (Swiss Folio Light)
-            res["KoraKagazDeskBrush"] = Br(0xFF, 0xE6, 0xE2, 0xD9);
-            res["KoraKagazChromeBrush"] = Br(0xFF, 0xF0, 0xED, 0xE7);
-            res["KoraKagazSurfaceBrush"] = Br(0xFF, 0xFA, 0xF9, 0xF6);
-            res["KoraKagazSurfaceHoverBrush"] = Br(0xFF, 0xF3, 0xF0, 0xEA);
-            res["KoraKagazWellBrush"] = Br(0xFF, 0xE8, 0xE4, 0xDC);
-            res["KoraKagazFloatingHudBrush"] = Br(0xFC, 0xFA, 0xF9, 0xF6);
-            res["KoraKagazBorderBrush"] = Br(0xFF, 0xD4, 0xCE, 0xC3);
-            res["KoraKagazDividerBrush"] = Br(0xFF, 0xE1, 0xDC, 0xD2);
-            res["KoraKagazHoverBrush"] = Br(0xFF, 0xE4, 0xDF, 0xD6);
-            res["KoraKagazPressedBrush"] = Br(0xFF, 0xDA, 0xD4, 0xC9);
-            res["KoraKagazHoverBorderBrush"] = Br(0xFF, 0xC4, 0xBD, 0xB0);
-            res["KoraKagazActiveTabBrush"] = Br(0xFF, 0xFA, 0xF9, 0xF6);
-            res["KoraKagazSubtleIconFillBrush"] = Br(0x12, 0x18, 0x16, 0x15);
-            res["KoraKagazScrollThumbBrush"] = Br(0x36, 0x1A, 0x17, 0x15);
-            res["KoraKagazScrollThumbHoverBrush"] = Br(0x74, 0xB9, 0x1C, 0x2C);
-            res["KoraKagazTextSecondaryBrush"] = Br(0xFF, 0x58, 0x53, 0x4E);
-            res["KoraKagazTextTertiaryBrush"] = Br(0xFF, 0x5E, 0x58, 0x52);
-            res["KoraKagazHeroBrush"] = Br(0xFF, 0xF5, 0xF2, 0xEC);
-            res["KoraKagazHeroOutlineBrush"] = Br(0xFF, 0xDB, 0xD4, 0xC8);
+            // Crisp Cotton Studio (clean white elevated cards over sculpted ivory chrome & desk)
+            chrome       = Br(0xFF, 0xF2, 0xEF, 0xE9); // #F2EFE9
+            surface      = Br(0xFF, 0xFA, 0xF8, 0xF5); // #FAF8F5
+            surfaceElev  = Br(0xFF, 0xFF, 0xFF, 0xFF); // #FFFFFF
+            canvas       = Br(0xFF, 0xE2, 0xDE, 0xD6); // #E2DED6
+            well         = Br(0xFF, 0xEA, 0xE5, 0xDC); // #EAE5DC
+            border       = Br(0xFF, 0xD4, 0xCE, 0xC3); // #D4CEC3
+            borderStrong = Br(0xFF, 0xB8, 0xB0, 0xA3); // #B8B0A3
+            hover        = Br(0x10, 0x18, 0x16, 0x15);
+            activeBg     = Br(0x1A, 0x18, 0x16, 0x15);
+            ink          = Br(0xFF, 0x18, 0x16, 0x15); // #181615
+            ink2         = Br(0xFF, 0x57, 0x52, 0x4B); // #57524B
+            ink3         = Br(0xFF, 0x7B, 0x75, 0x6C); // #7B756C
+            glass        = Br(0xF5, 0xFF, 0xFD, 0xFA);
+            dim          = Br(0x78, 0x12, 0x12, 0x15);
+            scrollThumb  = Br(0xFF, 0xB8, 0xB0, 0xA3);
         }
+
+        // Exact Studio Surface Keys
+        res["KoraKagazChromeBrush"]       = chrome;
+        res["KoraKagazSurfaceBrush"]      = surface;
+        res["KoraKagazSurfaceElevBrush"]  = surfaceElev;
+        res["KoraKagazCanvasBrush"]       = canvas;
+        res["KoraKagazWellBrush"]         = well;
+        res["KoraKagazBorderBrush"]       = border;
+        res["KoraKagazBorderStrongBrush"] = borderStrong;
+        res["KoraKagazHoverBrush"]        = hover;
+        res["KoraKagazActiveBgBrush"]     = activeBg;
+        res["KoraKagazInkBrush"]          = ink;
+        res["KoraKagazInk2Brush"]         = ink2;
+        res["KoraKagazInk3Brush"]         = ink3;
+        res["KoraKagazGlassBrush"]        = glass;
+        res["KoraKagazDimBrush"]          = dim;
+        res["KoraKagazScrollThumbBrush"]  = scrollThumb;
+        res["KoraKagazIconDuotoneFillBrush"] = isDark ? Br(0x26, 0xA9, 0x2E, 0x3C) : Br(0x22, 0xC8, 0x1E, 0x30);
+        res["KoraKagazSubtleIconFillBrush"]  = isDark ? Br(0x14, 0xFF, 0xF4, 0xE6) : Br(0x12, 0x18, 0x16, 0x15);
+        res["KoraKagazCardTopRimBrush"]      = isDark ? Br(0x12, 0xFF, 0xF4, 0xE6) : Br(0xE8, 0xFF, 0xFF, 0xFF);
+        res["KoraKagazCardHoverBgBrush"]     = isDark ? Br(0xFF, 0x2D, 0x2A, 0x27) : Br(0xFF, 0xFF, 0xFF, 0xFF);
+
+        // Fixed Signature Paper Brushes (consistent warm cotton folio across BOTH Dark & Light themes)
+        res["KoraKagazPageBrush"]     = Br(0xFF, 0xF8, 0xF4, 0xEC);
+        res["KoraKagazPageBackBrush"] = Br(0xFF, 0xDF, 0xDA, 0xD0);
+        res["KoraKagazPageInkBrush"]  = Br(0xFF, 0x23, 0x20, 0x1E);
+
+        // Semantic Compatibility Aliases (for rendering/code-behind files)
+        res["KoraKagazDeskBrush"]          = canvas;
+        res["KoraKagazDividerBrush"]       = border;
+        res["KoraKagazHoverBorderBrush"]   = borderStrong;
+        res["KoraKagazSurfaceHoverBrush"]  = isDark ? Br(0xFF, 0x2A, 0x27, 0x24) : Br(0xFF, 0xF3, 0xEF, 0xE8);
+        res["KoraKagazPressedBrush"]       = activeBg;
+        res["KoraKagazActiveTabBrush"]     = isDark ? surfaceElev : surface;
+        res["KoraKagazFloatingHudBrush"]   = glass;
+        res["KoraKagazTextPrimaryBrush"]   = ink;
+        res["KoraKagazTextSecondaryBrush"] = ink2;
+        res["KoraKagazTextTertiaryBrush"]  = ink3;
+        res["KoraKagazScrollThumbHoverBrush"] = Br(0x7E, acc.R, acc.G, acc.B);
+
+        // 6. Lock WPF-UI Native Control Brushes so Light & Dark NEVER desync
+        res["TextFillColorPrimaryBrush"]            = ink;
+        res["TextFillColorSecondaryBrush"]          = ink2;
+        res["TextFillColorTertiaryBrush"]           = ink3;
+        res["ApplicationBackgroundBrush"]           = chrome;
+        res["SolidBackgroundFillColorBaseBrush"]    = chrome;
+        res["SolidBackgroundFillColorSecondaryBrush"] = surface;
+        res["SolidBackgroundFillColorTertiaryBrush"]  = well;
+        res["CardBackgroundFillColorDefaultBrush"]  = surfaceElev;
+        res["CardStrokeColorDefaultBrush"]          = border;
+        res["ControlFillColorDefaultBrush"]         = surfaceElev;
+        res["ControlFillColorSecondaryBrush"]       = well;
+        res["ControlFillColorTertiaryBrush"]        = chrome;
+        res["ControlStrokeColorDefaultBrush"]       = borderStrong;
+        res["ControlStrokeColorSecondaryBrush"]     = border;
+        res["ControlElevationBorderBrush"]          = borderStrong;
+        res["TextControlBackground"]                = surfaceElev;
+        res["TextControlBackgroundPointerOver"]     = surfaceElev;
+        res["TextControlBackgroundFocused"]         = surfaceElev;
+        res["TextControlBorderBrush"]               = borderStrong;
+        res["TextControlForeground"]                = ink;
+        res["TextControlForegroundFocused"]         = ink;
+        res["TextControlPlaceholderForeground"]     = ink3;
+
+        ThemeChanged?.Invoke(isDark);
     }
 }

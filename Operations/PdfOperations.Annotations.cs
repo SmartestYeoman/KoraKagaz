@@ -505,9 +505,8 @@ public static partial class PdfOperations
                     if (!PdfiumNative.FPDFImageObj_SetBitmap(IntPtr.Zero, 0, imgObj, fpdfBmp))
                         throw new InvalidOperationException("PDFium failed to assign bitmap to image object.");
 
-                    double rectW = norm.Right - norm.Left;
-                    double rectH = norm.Top - norm.Bottom;
-                    PdfiumNative.FPDFImageObj_SetMatrix(imgObj, rectW, 0, 0, rectH, norm.Left, norm.Bottom);
+                    UprightBox up = UprightLocked(page, norm);
+                    PdfiumNative.FPDFImageObj_SetMatrix(imgObj, up.A * up.Width, up.B * up.Width, up.C * up.Height, up.D * up.Height, up.E, up.F);
                     if (!PdfiumNative.FPDFAnnot_AppendObject(annot, imgObj))
                         throw new InvalidOperationException("PDFium failed to append image object to annotation.");
                     appended = true;
@@ -528,6 +527,107 @@ public static partial class PdfOperations
             AppLogger.Action("Annotate", $"Placed Image '{displayLabel}' ({w}x{h}px) on page {pageIndex + 1} (native vector-preserving) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
+    }
+
+    /// <summary>
+    /// Permanently embeds an image directly into the PDF page content stream (FPDFPage_InsertObject + FPDFPage_GenerateContent)
+    /// as part of the paper itself rather than an interactive annotation. Cannot be dragged/deleted as an annotation,
+    /// prints even when annotations are disabled, and keeps all surrounding PDF text 100% crisp vector.
+    /// </summary>
+    public static byte[] EmbedImageIntoPageContent(
+        byte[] pdfBytes,
+        string? password,
+        int pageIndex,
+        PdfRect targetRect,
+        BitmapSource image,
+        bool removeWhiteBg = false,
+        double opacity = 1.0,
+        string? label = null)
+    {
+        var sw = Stopwatch.StartNew();
+        PdfRect norm = NormalizeRect(targetRect, minSize: 16.0);
+        BitmapSource prepared = PrepareImageForOverlay(image, removeWhiteBg, opacity);
+        int w = prepared.PixelWidth;
+        int h = prepared.PixelHeight;
+        int srcStride = w * 4;
+        byte[] bgraPixels = new byte[srcStride * h];
+        prepared.CopyPixels(bgraPixels, srcStride, 0);
+
+        string displayLabel = string.IsNullOrWhiteSpace(label) ? "Embedded Image" : label.Trim();
+
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdfBytes, password);
+            if (pageIndex < 0 || pageIndex >= src.PageCount)
+                throw new ArgumentOutOfRangeException(nameof(pageIndex));
+
+            IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
+            if (page == IntPtr.Zero)
+                throw new InvalidOperationException($"Failed to load page {pageIndex + 1}.");
+
+            IntPtr fpdfBmp = IntPtr.Zero;
+            try
+            {
+                fpdfBmp = PdfiumNative.FPDFBitmap_Create(w, h, alpha: 1);
+                if (fpdfBmp == IntPtr.Zero)
+                    throw new InvalidOperationException("PDFium failed to allocate image bitmap.");
+
+                IntPtr destBuf = PdfiumNative.FPDFBitmap_GetBuffer(fpdfBmp);
+                int destStride = PdfiumNative.FPDFBitmap_GetStride(fpdfBmp);
+                for (int row = 0; row < h; row++)
+                    Marshal.Copy(bgraPixels, row * srcStride, IntPtr.Add(destBuf, row * destStride), srcStride);
+
+                IntPtr imgObj = PdfiumNative.FPDFPageObj_NewImageObj(src.Doc);
+                if (imgObj == IntPtr.Zero)
+                    throw new InvalidOperationException("PDFium failed to create image page object.");
+
+                bool inserted = false;
+                try
+                {
+                    if (!PdfiumNative.FPDFImageObj_SetBitmap(IntPtr.Zero, 0, imgObj, fpdfBmp))
+                        throw new InvalidOperationException("PDFium failed to assign bitmap to image object.");
+
+                    UprightBox up = UprightLocked(page, norm);
+                    PdfiumNative.FPDFImageObj_SetMatrix(imgObj, up.A * up.Width, up.B * up.Width, up.C * up.Height, up.D * up.Height, up.E, up.F);
+                    PdfiumNative.FPDFPage_InsertObject(page, imgObj);
+                    inserted = true;
+                    PdfiumNative.FPDFPage_GenerateContent(page);
+                }
+                finally
+                {
+                    if (!inserted) PdfiumNative.FPDFPageObj_Destroy(imgObj);
+                }
+            }
+            finally
+            {
+                if (fpdfBmp != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(fpdfBmp);
+                PdfiumNative.FPDF_ClosePage(page);
+            }
+
+            byte[] result = QpdfGraphicsStates.Keep(pdfBytes, SavePdfiumDocLocked(src.Doc), password);
+            AppLogger.Action("Annotate", $"Permanently embedded image '{displayLabel}' ({w}x{h}px) into page {pageIndex + 1} content stream in {sw.ElapsedMilliseconds}ms");
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Converts an existing interactive image/stamp annotation on a page into a permanent part of the page content stream,
+    /// removing the annotation wrapper so it behaves as part of the paper.
+    /// </summary>
+    public static byte[] EmbedExistingImageAnnotationPermanently(
+        byte[] pdfBytes,
+        string? password,
+        int pageIndex,
+        int annotIndex,
+        PdfRect targetRect,
+        string? label = null)
+    {
+        BitmapSource? extracted = ExtractImageAnnotationBitmap(pdfBytes, password, pageIndex, annotIndex);
+        if (extracted is null)
+            throw new InvalidOperationException("Could not extract bitmap from the selected image annotation.");
+
+        byte[] withoutAnnot = DeleteAnnotation(pdfBytes, password, pageIndex, annotIndex);
+        return EmbedImageIntoPageContent(withoutAnnot, password, pageIndex, targetRect, extracted, removeWhiteBg: false, opacity: 1.0, label: label);
     }
 
     public static BitmapSource? ExtractImageAnnotationBitmap(byte[] pdfBytes, string? password, int pageIndex, int annotIndex)
@@ -1097,6 +1197,28 @@ public static partial class PdfOperations
         }
     }
 
+    /// <summary>A box as the reader sees it: its size, and the matrix that puts things drawn upright from its lower left corner onto the page, also when the page is stored sideways.</summary>
+    private readonly record struct UprightBox(double Width, double Height, double A, double B, double C, double D, double E, double F)
+    {
+        internal PdfRect OnPage(double left, double bottom, double right, double top)
+        {
+            (double x0, double y0, double x1, double y1) = (A * left + C * bottom + E, B * left + D * bottom + F, A * right + C * top + E, B * right + D * top + F);
+            return new PdfRect(Math.Min(x0, x1), Math.Max(y0, y1), Math.Max(x0, x1), Math.Min(y0, y1));
+        }
+    }
+
+    private static UprightBox UprightLocked(IntPtr page, PdfRect r)
+    {
+        double w = r.Right - r.Left, h = r.Top - r.Bottom;
+        return (((PdfiumNative.FPDFPage_GetRotation(page) % 4) + 4) % 4) switch
+        {
+            1 => new(h, w, 0, 1, -1, 0, r.Right, r.Bottom),
+            2 => new(w, h, -1, 0, 0, -1, r.Right, r.Top),
+            3 => new(h, w, 0, -1, 1, 0, r.Left, r.Top),
+            _ => new(w, h, 1, 0, 0, 1, r.Left, r.Bottom),
+        };
+    }
+
     private static void CreateTypewriterStampAnnotLocked(
         IntPtr doc,
         IntPtr page,
@@ -1109,20 +1231,15 @@ public static partial class PdfOperations
         Color? camouflageBgColor = null)
     {
         float fs = Math.Clamp(fontSize, 8f, 28f);
-        double boxW = Math.Max(48.0, rect.Right - rect.Left);
+        UprightBox up = UprightLocked(page, rect);
+        double boxW = Math.Max(48.0, up.Width);
         var wrappedLines = WrapTextForPdfWidth(text, boxW - 12.0, fs);
         double lineStep = fs * 1.30;
-        double neededH = Math.Max(rect.Top - rect.Bottom, wrappedLines.Count * lineStep + 12.0);
-        double top = rect.Top;
+        double neededH = Math.Max(up.Height, wrappedLines.Count * lineStep + 12.0);
+        // Longer text grows downwards from the upper edge
+        double top = up.Height;
         double bottom = top - neededH;
-
-        var fsr = new PdfiumNative.FS_RECTF
-        {
-            Left = (float)rect.Left,
-            Right = (float)(rect.Left + boxW),
-            Top = (float)top,
-            Bottom = (float)bottom
-        };
+        var fsr = ToFsRect(up.OnPage(0, bottom, boxW, top));
 
         IntPtr annot = PdfiumNative.FPDFPage_CreateAnnot(page, PdfiumNative.FPDF_ANNOT_STAMP);
         if (annot == IntPtr.Zero)
@@ -1167,11 +1284,10 @@ public static partial class PdfOperations
                     if (curY < bottom + 2.0) break;
                     if (!string.IsNullOrEmpty(line))
                     {
-                        IntPtr txtObj = PdfiumNative.FPDFPageObj_CreateTextObj(doc, font, fs);
-                        PdfiumNative.FPDFText_SetText(txtObj, line);
-                        PdfiumNative.FPDFPageObj_SetFillColor(txtObj, color.R, color.G, color.B, 255);
-                        PdfiumNative.FPDFPageObj_Transform(txtObj, 1, 0, 0, 1, rect.Left + 6.0, curY);
-                        PdfiumNative.FPDFAnnot_AppendObject(annot, txtObj);
+                        var typed = new ShapedText.Placed(doc, font, fs, line, bold: false, color, 255);
+                        typed.Transform(1, 0, 0, 1, 6.0, curY);
+                        typed.Transform(up.A, up.B, up.C, up.D, up.E, up.F);
+                        typed.AppendTo(annot);
                     }
                     curY -= lineStep;
                 }
@@ -1205,25 +1321,19 @@ public static partial class PdfOperations
         }
 
         IntPtr annot = IntPtr.Zero;
-        IntPtr mainTxt = IntPtr.Zero;
-        IntPtr subTxt = IntPtr.Zero;
-        bool mainAppended = false, subAppended = false;
+        ShapedText.Placed? mainTxt = null, subTxt = null;
         try
         {
-            mainTxt = PdfiumNative.FPDFPageObj_CreateTextObj(doc, boldFont, 15f);
-            PdfiumNative.FPDFText_SetText(mainTxt, label);
-            PdfiumNative.FPDFPageObj_SetFillColor(mainTxt, stamp.Color.R, stamp.Color.G, stamp.Color.B, 235);
-            PdfiumNative.FPDFPageObj_GetBounds(mainTxt, out float ml, out float mb, out float mr, out float mt);
+            mainTxt = new ShapedText.Placed(doc, boldFont, 15f, label, bold: true, stamp.Color, 235);
+            mainTxt.Bounds(out float ml, out float mb, out float mr, out float mt);
             float mainW = Math.Max(20f, mr - ml);
             float mainH = Math.Max(11f, mt - mb);
 
             float subW = 0f, subH = 0f, sl = 0f, sb = 0f;
             if (subtitle is not null)
             {
-                subTxt = PdfiumNative.FPDFPageObj_CreateTextObj(doc, regFont, 8.5f);
-                PdfiumNative.FPDFText_SetText(subTxt, subtitle);
-                PdfiumNative.FPDFPageObj_SetFillColor(subTxt, stamp.Color.R, stamp.Color.G, stamp.Color.B, 225);
-                PdfiumNative.FPDFPageObj_GetBounds(subTxt, out sl, out sb, out float sr, out float st);
+                subTxt = new ShapedText.Placed(doc, regFont, 8.5f, subtitle, bold: false, stamp.Color, 225);
+                subTxt.Bounds(out sl, out sb, out float sr, out float st);
                 subW = Math.Max(12f, sr - sl);
                 subH = Math.Max(7f, st - sb);
             }
@@ -1270,6 +1380,12 @@ public static partial class PdfOperations
                 PdfiumNative.FPDFPageObj_Transform(obj, cos, sin, -sin, cos, cx, cy);
                 PdfiumNative.FPDFAnnot_AppendObject(annot, obj);
             }
+            void PlaceText(ShapedText.Placed t, double localOffsetX, double localOffsetY)
+            {
+                t.Transform(1, 0, 0, 1, localOffsetX, localOffsetY);
+                t.Transform(cos, sin, -sin, cos, cx, cy);
+                t.AppendTo(annot);
+            }
 
             IntPtr outer = PdfiumNative.FPDFPageObj_CreateNewRect(-boxW / 2f, -boxH / 2f, boxW, boxH);
             PdfiumNative.FPDFPageObj_SetFillColor(outer, stamp.Color.R, stamp.Color.G, stamp.Color.B, 28);
@@ -1284,16 +1400,16 @@ public static partial class PdfOperations
             PdfiumNative.FPDFPath_SetDrawMode(inner, 0, true);
             PlaceObj(inner, 0, 0);
 
-            if (subtitle is not null)
+            if (subTxt is not null)
             {
                 double mainY = (boxH / 2.0) - 6.0 - mainH - mb;
                 double subY = (-boxH / 2.0) + 6.0 - sb;
-                PlaceObj(mainTxt, -ml - mainW / 2.0, mainY); mainAppended = true;
-                PlaceObj(subTxt, -sl - subW / 2.0, subY); subAppended = true;
+                PlaceText(mainTxt, -ml - mainW / 2.0, mainY);
+                PlaceText(subTxt, -sl - subW / 2.0, subY);
             }
             else
             {
-                PlaceObj(mainTxt, -ml - mainW / 2.0, -mb - mainH / 2.0); mainAppended = true;
+                PlaceText(mainTxt, -ml - mainW / 2.0, -mb - mainH / 2.0);
             }
 
             if (customRect is PdfRect targetR && (targetR.Right - targetR.Left) >= 36.0 && (targetR.Top - targetR.Bottom) >= 18.0)
@@ -1304,8 +1420,8 @@ public static partial class PdfOperations
         }
         finally
         {
-            if (!mainAppended && mainTxt != IntPtr.Zero) PdfiumNative.FPDFPageObj_Destroy(mainTxt);
-            if (!subAppended && subTxt != IntPtr.Zero) PdfiumNative.FPDFPageObj_Destroy(subTxt);
+            mainTxt?.Discard();
+            subTxt?.Discard();
             if (annot != IntPtr.Zero) PdfiumNative.FPDFPage_CloseAnnot(annot);
             PdfiumNative.FPDFFont_Close(boldFont);
             PdfiumNative.FPDFFont_Close(regFont);
@@ -1532,51 +1648,23 @@ public static partial class PdfOperations
         return Encoding.Unicode.GetString(buf, 0, (int)written - 2);
     }
 
-    public static void SaveAtomic(string filePath, byte[] bytes, bool createBackup = false)
+    public static void SaveAtomic(string filePath, byte[] bytes, bool createBackup = false, string? password = null, int? expectedPageCount = null)
     {
-        // An atomic replace is only a safety feature if the payload is valid: refuse to swap an
-        // existing file for zero bytes (an upstream bug must never become silent data loss).
         if (bytes is null || bytes.Length == 0)
             throw new ArgumentException("Refusing to overwrite a file with empty content.", nameof(bytes));
-
-        string? dir = Path.GetDirectoryName(filePath);
-        if (string.IsNullOrEmpty(dir)) dir = Directory.GetCurrentDirectory();
-        Directory.CreateDirectory(dir);
-        string tmp = Path.Combine(dir, $".{Path.GetFileName(filePath)}.{Guid.NewGuid():N}.tmp");
-        try
+        if (SafeFile.LooksLikePdf(filePath, bytes))
         {
-            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+            // A damaged file can open and still leave a tool with a result that no other program would accept. It is put right here, for every tool
+            if (QpdfNativeOptimizer.TryValidateStructure(bytes, password, out _, out string? error, out bool locked) && !locked && error is not null
+                && QpdfNativeOptimizer.TryRepair(bytes, password, out int pages) is { } sound && pages > 0 && (expectedPageCount ?? pages) == pages)
             {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
+                AppLogger.Info("File", "The result of a damaged file was put right before saving", error);
+                bytes = sound;
             }
-
-            if (createBackup && File.Exists(filePath))
-            {
-                string bakPath = filePath + ".bak";
-                string bakTmp = Path.Combine(dir, $".{Path.GetFileName(filePath)}.{Guid.NewGuid():N}.bak.tmp");
-                try
-                {
-                    File.Copy(filePath, bakTmp, overwrite: true);
-                    File.Move(bakTmp, bakPath, overwrite: true);
-                    AppLogger.Info("File", $"Created safety backup '{bakPath}'");
-                }
-                catch (Exception bakEx)
-                {
-                    AppLogger.Warn("File", $"Pre-overwrite backup skipped for '{filePath}'", bakEx.Message);
-                    if (File.Exists(bakTmp)) { try { File.Delete(bakTmp); } catch { } }
-                }
-            }
-
-            File.Move(tmp, filePath, overwrite: true);
-            AppLogger.Action("File", $"Saved '{filePath}' ({bytes.Length / 1024} KB)");
+            SafeFile.WritePdfBytes(filePath, bytes, createBackup: createBackup, password: password, expectedPageCount: expectedPageCount);
         }
-        finally
-        {
-            if (File.Exists(tmp))
-            {
-                try { File.Delete(tmp); } catch (Exception) { /* Best-effort temp file cleanup */ }
-            }
-        }
+        else
+            SafeFile.WriteBytes(filePath, bytes, createBackup: createBackup, allowEmpty: false);
+        AppLogger.Action("File", $"Saved '{filePath}' ({bytes.Length / 1024} KB)");
     }
 }

@@ -1,10 +1,7 @@
-using System.Security.Cryptography;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows;
-using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -13,24 +10,175 @@ namespace KoraKagaz;
 public sealed partial class PdfEngine
 {
 
-    public BitmapSource RenderPage(int pageIndex, int pixelWidth, int pixelHeight, int rotationSteps = 0, double dpi = 96.0, bool forPrint = false, bool lcdText = true, bool nightMode = false, bool renderAnnotations = true)
+    // 256-byte monotonic stem-darkening LUT (gamma 1.26): strengthens the edges of thin fonts & 0.5pt table borders
+    // while keeping pure white (255) and pure black (0) exact with zero blur or subpixel distortion.
+    private static readonly byte[] ContrastGammaLut = BuildContrastGammaLut(1.26);
+
+    private static byte[] BuildContrastGammaLut(double gamma)
     {
+        var lut = new byte[256];
+        for (int i = 0; i < 256; i++)
+            lut[i] = (byte)Math.Clamp((int)Math.Round(255.0 * Math.Pow(i / 255.0, gamma)), 0, 255);
+        lut[0] = 0;
+        lut[255] = 255;
+        return lut;
+    }
+
+    public BitmapSource RenderPage(int pageIndex, int pixelWidth, int pixelHeight, int rotationSteps = 0, double dpi = 96.0, bool forPrint = false, bool lcdText = true, bool nightMode = false, bool renderAnnotations = true, bool enhanceContrast = false, CancellationToken ct = default)
+    {
+        return RenderPageClippedCore(
+            pageIndex,
+            fullPixelWidth: Math.Max(1, pixelWidth),
+            fullPixelHeight: Math.Max(1, pixelHeight),
+            cropX: 0,
+            cropY: 0,
+            cropWidth: Math.Max(1, pixelWidth),
+            cropHeight: Math.Max(1, pixelHeight),
+            rotationSteps: rotationSteps,
+            dpi: dpi,
+            forPrint: forPrint,
+            lcdText: lcdText,
+            nightMode: nightMode,
+            renderAnnotations: renderAnnotations,
+            enhanceContrast: enhanceContrast,
+            coordDipW: 0,
+            coordDipH: 0,
+            coordMap: out _, ct: ct);
+    }
+
+    /// <summary>Renders a full page and computes its DIP↔PDF PageCoordMap in a single FPDF_LoadPage call.</summary>
+    public (BitmapSource Bitmap, PageCoordMap CoordMap) RenderPageWithCoordMap(
+        int pageIndex,
+        int pixelWidth,
+        int pixelHeight,
+        double dipWidth,
+        double dipHeight,
+        int rotationSteps = 0,
+        double dpi = 96.0,
+        bool forPrint = false,
+        bool lcdText = true,
+        bool nightMode = false,
+        bool renderAnnotations = true,
+        bool enhanceContrast = false,
+        CancellationToken ct = default)
+    {
+        BitmapSource bmp = RenderPageClippedCore(
+            pageIndex,
+            fullPixelWidth: Math.Max(1, pixelWidth),
+            fullPixelHeight: Math.Max(1, pixelHeight),
+            cropX: 0,
+            cropY: 0,
+            cropWidth: Math.Max(1, pixelWidth),
+            cropHeight: Math.Max(1, pixelHeight),
+            rotationSteps: rotationSteps,
+            dpi: dpi,
+            forPrint: forPrint,
+            lcdText: lcdText,
+            nightMode: nightMode,
+            renderAnnotations: renderAnnotations,
+            enhanceContrast: enhanceContrast,
+            coordDipW: dipWidth,
+            coordDipH: dipHeight,
+            coordMap: out PageCoordMap map,
+            ct: ct);
+        return (bmp, map);
+    }
+
+    /// <summary>Renders a 1:1 viewport crop and optionally computes PageCoordMap in a single FPDF_LoadPage call.</summary>
+    public (BitmapSource Bitmap, PageCoordMap CoordMap) RenderPageClippedWithCoordMap(
+        int pageIndex,
+        int fullPixelWidth,
+        int fullPixelHeight,
+        int cropX,
+        int cropY,
+        int cropWidth,
+        int cropHeight,
+        double dipWidth,
+        double dipHeight,
+        int rotationSteps = 0,
+        double dpi = 96.0,
+        bool forPrint = false,
+        bool lcdText = true,
+        bool nightMode = false,
+        bool renderAnnotations = true,
+        bool enhanceContrast = false,
+        CancellationToken ct = default)
+    {
+        BitmapSource bmp = RenderPageClippedCore(
+            pageIndex, fullPixelWidth, fullPixelHeight, cropX, cropY, cropWidth, cropHeight,
+            rotationSteps, dpi, forPrint, lcdText, nightMode, renderAnnotations, enhanceContrast,
+            coordDipW: dipWidth, coordDipH: dipHeight, coordMap: out PageCoordMap map, ct: ct);
+        return (bmp, map);
+    }
+
+    /// <summary>
+    /// Renders either a full page or a 1:1 device-pixel viewport crop of a high-zoom page
+    /// via negative startX/startY offsets on FPDF_RenderPageBitmap, keeping
+    /// FPDF_LCD_TEXT razor-sharp with bounded bitmap memory.
+    /// </summary>
+    public BitmapSource RenderPageClipped(
+        int pageIndex,
+        int fullPixelWidth,
+        int fullPixelHeight,
+        int cropX,
+        int cropY,
+        int cropWidth,
+        int cropHeight,
+        int rotationSteps = 0,
+        double dpi = 96.0,
+        bool forPrint = false,
+        bool lcdText = true,
+        bool nightMode = false,
+        bool renderAnnotations = true,
+        bool enhanceContrast = false)
+        => RenderPageClippedCore(
+            pageIndex, fullPixelWidth, fullPixelHeight, cropX, cropY, cropWidth, cropHeight,
+            rotationSteps, dpi, forPrint, lcdText, nightMode, renderAnnotations, enhanceContrast,
+            coordDipW: 0, coordDipH: 0, coordMap: out _);
+
+    private BitmapSource RenderPageClippedCore(
+        int pageIndex,
+        int fullPixelWidth,
+        int fullPixelHeight,
+        int cropX,
+        int cropY,
+        int cropWidth,
+        int cropHeight,
+        int rotationSteps,
+        double dpi,
+        bool forPrint,
+        bool lcdText,
+        bool nightMode,
+        bool renderAnnotations,
+        bool enhanceContrast,
+        double coordDipW,
+        double coordDipH,
+        out PageCoordMap coordMap,
+        CancellationToken ct = default)
+    {
+        coordMap = default;
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (pageIndex < 0 || pageIndex >= PageCount)
             throw new ArgumentOutOfRangeException(nameof(pageIndex));
 
-        int w = Math.Max(1, pixelWidth);
-        int h = Math.Max(1, pixelHeight);
+        int fullW = Math.Max(1, fullPixelWidth);
+        int fullH = Math.Max(1, fullPixelHeight);
+        int cx = Math.Clamp(cropX, 0, Math.Max(0, fullW - 1));
+        int cy = Math.Clamp(cropY, 0, Math.Max(0, fullH - 1));
+        int w = Math.Clamp(cropWidth, 1, fullW - cx);
+        int h = Math.Clamp(cropHeight, 1, fullH - cy);
         int rot = NormalizeRot(rotationSteps);
 
         lock (PdfiumNative.SyncRoot)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested(); // while this one waited its turn the reader may have moved on
             IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, pageIndex);
             if (page == IntPtr.Zero)
                 throw new InvalidOperationException($"Failed to load page {pageIndex + 1}.");
 
             IntPtr bitmap = IntPtr.Zero;
+            KeepCorners(page, pageIndex, NormalizeRot(rotationSteps));
             try
             {
                 // alpha=0 (opaque BGRx32) enables PDFium's RGB LCD subpixel text rendering (FPDF_LCD_TEXT).
@@ -44,9 +192,10 @@ public sealed partial class PdfEngine
                     PdfiumNative.FORM_OnAfterLoadPage(page, _formHandle);
                 try
                 {
-                    PdfiumNative.FPDF_RenderPageBitmap(bitmap, page, 0, 0, w, h, rot, flags);
+                    if (ct.CanBeCanceled) DrawUntilCancelled(bitmap, page, -cx, -cy, fullW, fullH, rot, flags, ct);
+                    else PdfiumNative.FPDF_RenderPageBitmap(bitmap, page, -cx, -cy, fullW, fullH, rot, flags);
                     if (_formHandle != IntPtr.Zero && renderAnnotations)
-                        PdfiumNative.FPDF_FFLDraw(_formHandle, bitmap, page, 0, 0, w, h, rot, flags);
+                        PdfiumNative.FPDF_FFLDraw(_formHandle, bitmap, page, -cx, -cy, fullW, fullH, rot, flags);
                 }
                 finally
                 {
@@ -62,21 +211,17 @@ public sealed partial class PdfEngine
                 int totalBytes = (int)byteCountLong;
 
                 BitmapSource bmp;
-                if (nightMode && !forPrint)
+                if (!forPrint && (nightMode || enhanceContrast))
                 {
-                    // Eye-friendly soft charcoal dark paper (#1E2024) + warm off-white text (#EAECEF), 1:1 pixel sharp.
-                    var px = new byte[totalBytes];
-                    Marshal.Copy(buffer, px, 0, totalBytes);
-                    for (int row = 0; row < h; row++)
+                    var raw = new byte[totalBytes];
+                    Marshal.Copy(buffer, raw, 0, totalBytes);
+                    byte[] px = TuneForScreen(raw, w, h, stride, nightMode, enhanceContrast);
+                    foreach (Int32Rect r in PicturesOnPage(page, -cx, -cy, fullW, fullH, rot, w, h))
                     {
-                        int rowStart = row * stride;
-                        int rowEnd = rowStart + w * 4;
-                        for (int i = rowStart; i < rowEnd; i += 4)
-                        {
-                            px[i] = (byte)(36 + ((255 - px[i]) * 204) / 255);         // B -> 36..240
-                            px[i + 1] = (byte)(32 + ((255 - px[i + 1]) * 204) / 255); // G -> 32..236
-                            px[i + 2] = (byte)(30 + ((255 - px[i + 2]) * 204) / 255); // R -> 30..234
-                        }
+                        // A photo keeps its own look, also on dark pages. A signature or table that was put in as a picture is dark on white and goes with the page.
+                        if (nightMode && IsMostlyPaper(raw, stride, r)) continue;
+                        for (int y = r.Y; y < r.Y + r.Height; y++)
+                            Buffer.BlockCopy(raw, y * stride + r.X * 4, px, y * stride + r.X * 4, r.Width * 4);
                     }
                     bmp = BitmapSource.Create(w, h, dpi, dpi, PixelFormats.Bgr32, null, px, stride);
                 }
@@ -84,6 +229,17 @@ public sealed partial class PdfEngine
                 {
                     bmp = BitmapSource.Create(w, h, dpi, dpi, PixelFormats.Bgr32, null, buffer, totalBytes, stride);
                 }
+                if (coordDipW > 0.5 && coordDipH > 0.5)
+                {
+                    double effScale = Math.Min(CoordScale, 10_000_000.0 / Math.Max(1.0, Math.Max(coordDipW, coordDipH)));
+                    int sw = Math.Max(10, (int)Math.Round(coordDipW * effScale));
+                    int sh = Math.Max(10, (int)Math.Round(coordDipH * effScale));
+                    PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, rot, 0, 0, out double ox, out double oy);
+                    PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, rot, sw, 0, out double xx, out double xy);
+                    PdfiumNative.FPDF_DeviceToPage(page, 0, 0, sw, sh, rot, 0, sh, out double yx, out double yy);
+                    coordMap = new PageCoordMap(coordDipW, coordDipH, new Point(ox, oy), new Point(xx, xy), new Point(yx, yy));
+                }
+
                 bmp.Freeze();
                 return bmp;
             }
@@ -94,6 +250,101 @@ public sealed partial class PdfEngine
                 PdfiumNative.FPDF_ClosePage(page);
             }
         }
+    }
+
+    private static void DrawUntilCancelled(IntPtr bitmap, IntPtr page, int x, int y, int fullW, int fullH, int rot, int flags, CancellationToken ct)
+    {
+        PdfiumNative.NeedToPauseNow stop = _ => ct.IsCancellationRequested ? 1 : 0;
+        var pause = new PdfiumNative.IFSDK_PAUSE { Version = 1, NeedToPauseNow = Marshal.GetFunctionPointerForDelegate(stop) };
+        int state = PdfiumNative.FPDF_RenderPageBitmap_Start(bitmap, page, x, y, fullW, fullH, rot, flags, ref pause);
+        PdfiumNative.FPDF_RenderPage_Close(page);
+        GC.KeepAlive(stop);
+        if (state == PdfiumNative.FPDF_RENDER_TOBECONTINUED) throw new OperationCanceledException(ct);
+    }
+
+    /// <summary>
+    /// Thin letters and lines get darker edges, areas of one colour keep exactly the colour of the PDF. For dark pages light and dark
+    /// change places while the hue stays: a red stamp stays red, a yellow marking stays yellow.
+    /// </summary>
+    private static byte[] TuneForScreen(byte[] raw, int w, int h, int stride, bool night, bool enhance)
+    {
+        var px = new byte[raw.Length];
+        byte[] lut = ContrastGammaLut;
+        int row4 = stride / 4;
+        ReadOnlySpan<uint> src = MemoryMarshal.Cast<byte, uint>(raw);
+        Span<uint> dst = MemoryMarshal.Cast<byte, uint>(px.AsSpan());
+        const uint Paper = 30u << 16 | 32u << 8 | 36u; // #1E2024
+        for (int y = 0; y < h; y++)
+        {
+            for (int i = y * row4, end = i + w, first = i; i < end; i++)
+            {
+                uint c = src[i];
+                if ((c & 0xFFFFFF) == 0xFFFFFF) { dst[i] = night ? Paper : c; continue; }
+                int b = (int)(c & 255), g = (int)(c >> 8 & 255), r = (int)(c >> 16 & 255);
+                if (enhance)
+                {
+                    bool oneColour = i > first && i + 1 < end && y > 0 && y + 1 < h && src[i - 1] == c && src[i + 1] == c && src[i - row4] == c && src[i + row4] == c;
+                    if (!oneColour) { b = lut[b]; g = lut[g]; r = lut[r]; }
+                }
+                if (night)
+                {
+                    int turn = 255 - Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b));
+                    b = 36 + (b + turn) * 204 / 255; g = 32 + (g + turn) * 204 / 255; r = 30 + (r + turn) * 204 / 255;
+                }
+                dst[i] = (uint)(r << 16 | g << 8 | b);
+            }
+        }
+        return px;
+    }
+
+    // Where the photos and logos of this page are in the drawn picture. A page that is a scan as a whole, also one cut into strips, has none.
+    private static List<Int32Rect> PicturesOnPage(IntPtr page, int x, int y, int fullW, int fullH, int rot, int w, int h)
+    {
+        const int Image = 3, Form = 5, MostObjects = 4000;
+        var found = new List<Int32Rect>();
+        double area = 0;
+        int seen = 0;
+
+        void Look(IntPtr obj, PdfiumNative.FS_MATRIX at, int depth)
+        {
+            if (obj == IntPtr.Zero || ++seen > MostObjects) return;
+            int type = PdfiumNative.FPDFPageObj_GetType(obj);
+            if (type == Form && depth < 4)
+            {
+                if (!PdfiumNative.FPDFPageObj_GetMatrix(obj, out PdfiumNative.FS_MATRIX own)) return;
+                PdfiumNative.FS_MATRIX inner = PdfiumNative.FS_MATRIX.Multiply(own, at);
+                int n = PdfiumNative.FPDFFormObj_CountObjects(obj);
+                for (int i = 0; i < n && seen <= MostObjects; i++) Look(PdfiumNative.FPDFFormObj_GetObject(obj, i), inner, depth + 1);
+                return;
+            }
+            if (type != Image || !PdfiumNative.FPDFPageObj_GetBounds(obj, out float l, out float bt, out float r, out float tp)) return;
+            int x0 = int.MaxValue, y0 = int.MaxValue, x1 = int.MinValue, y1 = int.MinValue;
+            foreach ((float px, float py) in new[] { (l, bt), (l, tp), (r, bt), (r, tp) })
+            {
+                PdfiumNative.FPDF_PageToDevice(page, x, y, fullW, fullH, rot, px * at.A + py * at.C + at.E, px * at.B + py * at.D + at.F, out int dx, out int dy);
+                x0 = Math.Min(x0, dx); x1 = Math.Max(x1, dx); y0 = Math.Min(y0, dy); y1 = Math.Max(y1, dy);
+            }
+            area += (double)(x1 - x0) * (y1 - y0);
+            x0 = Math.Max(0, x0); y0 = Math.Max(0, y0); x1 = Math.Min(w, x1); y1 = Math.Min(h, y1);
+            if (x1 - x0 >= 4 && y1 - y0 >= 4) found.Add(new Int32Rect(x0, y0, x1 - x0, y1 - y0));
+        }
+
+        int count = PdfiumNative.FPDFPage_CountObjects(page);
+        for (int i = 0; i < count && seen <= MostObjects; i++)
+            Look(PdfiumNative.FPDFPage_GetObject(page, i), new PdfiumNative.FS_MATRIX { A = 1, D = 1 }, 0);
+        return area > 0.8 * fullW * fullH ? [] : found;
+    }
+
+    private static bool IsMostlyPaper(byte[] raw, int stride, Int32Rect r)
+    {
+        int light = 0, all = 0;
+        for (int y = r.Y; y < r.Y + r.Height; y += 3)
+            for (int x = r.X; x < r.X + r.Width; x += 3, all++)
+            {
+                int i = y * stride + x * 4;
+                if (raw[i] >= 232 && raw[i + 1] >= 232 && raw[i + 2] >= 232) light++;
+            }
+        return light * 2 > all;
     }
 
     public static Size GetPaperSizePt(PrintPaperSize paper) => paper switch
@@ -177,36 +428,6 @@ public sealed partial class PdfEngine
         double fw = (rot % 2 == 1) ? fsz.HeightPt : fsz.WidthPt;
         double fh = (rot % 2 == 1) ? fsz.WidthPt : fsz.HeightPt;
         return slots is 2 or 6 ? (fh >= fw) : (fw > fh);
-    }
-
-    /// <summary>Returns a concise human label for a physical sheet (e.g. "S1: p.1 | p.2" or "S1: [4|1] / [2|3]").</summary>
-    public static string DescribePhysicalSheetLabel(PrintJobOptions options, int physicalSheetIndex)
-    {
-        List<int> stream = BuildEffectivePrintStream(options);
-        if (stream.Count == 0) return $"S{physicalSheetIndex + 1}";
-        int slots = GetEffectiveSlotsPerSide(options);
-        bool isDuplex = options.DuplexMode is 1 or 2 || options.LayoutMode == PrintLayoutMode.Booklet;
-
-        string DescribeSide(int sideIdx)
-        {
-            int start = sideIdx * slots;
-            if (start >= stream.Count) return "—";
-            var nums = new List<string>(slots);
-            for (int k = 0; k < slots && start + k < stream.Count; k++)
-            {
-                int p = stream[start + k];
-                nums.Add(p >= 0 ? (p + 1).ToString(CultureInfo.InvariantCulture) : "·");
-            }
-            if (nums.Count == 1) return $"p.{nums[0]}";
-            if (nums.Count == 2) return $"[{nums[0]}|{nums[1]}]";
-            return $"p.{nums[0]}..{nums[^1]}";
-        }
-
-        if (!isDuplex)
-            return $"S{physicalSheetIndex + 1}: {DescribeSide(physicalSheetIndex)}";
-        int frontSide = physicalSheetIndex * 2;
-        int backSide = frontSide + 1;
-        return $"S{physicalSheetIndex + 1}: {DescribeSide(frontSide)} / {DescribeSide(backSide)}";
     }
 
     /// <summary>Renders a crisp HiDPI single-side preview bitmap, optionally reusing cached rendered PDF pages for <8ms updates.</summary>
@@ -306,7 +527,7 @@ public sealed partial class PdfEngine
             using (DrawingContext dc = dvS.RenderOpen())
             {
                 dc.DrawRectangle(new SolidColorBrush(bgCol), null, new Rect(0, 0, totW, totH));
-                string hdr = $"ONE-SIDED  •  {options.PaperSize} {(land ? "LANDSCAPE" : "PORTRAIT")}  •  {DescribePhysicalSheetLabel(options, safeSide)}";
+                string hdr = $"One side  •  {options.PaperSize}, {(land ? "landscape" : "portrait")}";
                 var hFt = new FormattedText(hdr, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 12.5, new SolidColorBrush(txtCol), 1.0);
                 dc.DrawText(hFt, new Point((totW - hFt.Width) * 0.5, 10));
 
@@ -315,7 +536,7 @@ public sealed partial class PdfEngine
                 dc.DrawImage(sheetBmp, r);
                 dc.DrawRectangle(null, new Pen(new SolidColorBrush(Color.FromArgb(185, 115, 124, 138)), Math.Clamp(sheetW / 440.0, 1.3, 2.0)), r);
 
-                string foot = $"Sheet {safeSide + 1} of {totalSides}  •  Front Only (Back stays blank)";
+                string foot = $"Sheet {safeSide + 1} of {totalSides}";
                 var fFt = new FormattedText(foot, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, subFace, 11.5, new SolidColorBrush(subCol), 1.0);
                 dc.DrawText(fFt, new Point((totW - fFt.Width) * 0.5, r.Bottom + 7));
             }
@@ -359,14 +580,14 @@ public sealed partial class PdfEngine
             var subBrush = new SolidColorBrush(subCol);
             var hingeBrush = new SolidColorBrush(hingeCol);
 
-            string orientTag = landscape ? "LANDSCAPE" : "PORTRAIT";
+            string orientTag = landscape ? "landscape" : "portrait";
             string modeTitle = options.LayoutMode == PrintLayoutMode.Booklet
-                ? $"BOOKLET SPREAD ({options.PaperSize} {orientTag})  •  Fold Down Center Spine After Duplex Printing"
+                ? $"Booklet  •  {options.PaperSize}, {orientTag}  •  fold in the middle"
                 : isShortEdge
                     ? (invertBack
-                        ? $"SHORT-EDGE FLIP ({options.PaperSize} {orientTag})  •  Back Prints 180° Inverted So Flipping Up Makes It Upright"
-                        : $"SHORT-EDGE FLIP ({options.PaperSize} {orientTag})  •  Reading View (Top Hinge — Physically Prints Back 180°)")
-                    : $"LONG-EDGE FLIP ({options.PaperSize} {orientTag})  •  Book Style (Both Sides Upright, Left/Right Spine)";
+                        ? $"Both sides, turned upwards  •  {options.PaperSize}, {orientTag}  •  the back is printed upside down"
+                        : $"Both sides, turned upwards  •  {options.PaperSize}, {orientTag}")
+                    : $"Both sides, turned like a book  •  {options.PaperSize}, {orientTag}";
             var titleFt = new FormattedText(modeTitle, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 12.2, hingeBrush, 1.0);
             dc.DrawText(titleFt, new Point(Math.Max(10, (totalW - titleFt.Width) * 0.5), 11));
 
@@ -438,9 +659,9 @@ public sealed partial class PdfEngine
                 dc.DrawText(flipLbl, new Point(midX - flipLbl.Width * 0.5, midY + 24));
             }
 
-            string fLabel = $"FRONT  •  Side {frontSide + 1} of {totalSides}";
+            string fLabel = $"Front  ·  side {frontSide + 1} of {totalSides}";
             string bLabel = hasBack
-                ? (invertBack ? $"BACK  •  Side {backSide + 1} (Printed 180°)" : $"BACK  •  Side {backSide + 1} of {totalSides}")
+                ? (invertBack ? $"Back  ·  side {backSide + 1} (Printed 180°)" : $"Back  ·  side {backSide + 1} of {totalSides}")
                 : "BACK  •  Blank";
             var fFt = new FormattedText(fLabel, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 11.8, txtBrush, 1.0);
             var bFt = new FormattedText(bLabel, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, typeface, 11.8, subBrush, 1.0);
@@ -696,7 +917,7 @@ public sealed partial class PdfEngine
     }
 
     /// <summary>Saves the exact imposed print layout (Booklet / N-Up / Gutter / Toner Saver / Crop Marks) as a standalone PDF file.</summary>
-    public byte[] ExportImposedPrintPdf(PrintJobOptions options, int viewRotationSteps, int dpi = 200)
+    public byte[] ExportImposedPrintPdf(PrintJobOptions options, int viewRotationSteps, int dpi = 200, Action<int, int>? onPage = null, CancellationToken ct = default)
     {
         int totalSides = ComputeTotalPrintSides(options);
         if (totalSides == 0)
@@ -711,6 +932,8 @@ public sealed partial class PdfEngine
 
         for (int s = 0; s < totalSides; s++)
         {
+            ct.ThrowIfCancellationRequested();
+            onPage?.Invoke(s + 1, totalSides);
             bool landscape = ResolveSheetLandscape(this, options, s, rot);
             double paperW = landscape ? basePaper.Height : basePaper.Width;
             double paperH = landscape ? basePaper.Width : basePaper.Height;
@@ -754,6 +977,17 @@ public sealed partial class PdfEngine
         using var outMs = new MemoryStream();
         outDoc.Save(outMs, closeStream: false);
         return outMs.ToArray();
+    }
+
+    public BitmapSource RenderThumbnail(int pageIndex, int maxSidePx = 220, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        int idx = Math.Clamp(pageIndex, 0, Math.Max(0, PageCount - 1));
+        PdfPageSize sz = PageSizes[idx];
+        double scale = Math.Max(16, maxSidePx) / Math.Max(1.0, Math.Max(sz.WidthPt, sz.HeightPt));
+        int w = Math.Max(16, (int)Math.Round(sz.WidthPt * scale));
+        int h = Math.Max(16, (int)Math.Round(sz.HeightPt * scale));
+        return RenderPage(idx, w, h, rotationSteps: 0, dpi: 96, forPrint: false, lcdText: false);
     }
 
     private static int NormalizeRot(int rotationSteps) => ((rotationSteps % 4) + 4) % 4;

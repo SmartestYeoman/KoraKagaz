@@ -1,28 +1,34 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: SmartestYeoman.KoraKagaz
-PackageVersion: 2.2.0
+PackageVersion: 2.3.0
 PackageLocale: en-US
 Publisher: SmartestYeoman
+PublisherUrl: https://github.com/SmartestYeoman
+PublisherSupportUrl: https://github.com/SmartestYeoman/KoraKagaz/issues
+PrivacyUrl: https://github.com/SmartestYeoman/KoraKagaz/blob/main/PRIVACY.md
 Author: SmartestYeoman
 PackageName: KoraKagaz
+PackageUrl: https://github.com/SmartestYeoman/KoraKagaz
 License: MIT
+LicenseUrl: https://github.com/SmartestYeoman/KoraKagaz/blob/main/LICENSE
 Copyright: Copyright (c) 2026 SmartestYeoman
-ShortDescription: Open-source, local-first native PDF studio for Windows.
+ShortDescription: Free, open-source PDF editor for Windows that works offline.
 Description: >-
-  KoraKagaz is a fast, local-first native PDF studio for Windows built on .NET 10 (WPF),
-  PDFium, and QPDF. Includes viewing, split view, page organization, hybrid lossless/smart
-  compression, permanent PII redaction, digital signatures (DSC/LTV), offline bilingual OCR,
-  Word/Excel/PowerPoint/HTML/Markdown conversion, PDF/A archival, Annexure Compiler,
-  Document Reconciliation, and opt-in Privacy-Firewall AI & local MCP server support.
+  Merge, split, compress, edit, read scans (OCR in English and Hindi), redact private data,
+  sign with a certificate and convert PDFs to and from Word, Excel and PowerPoint.
+  Everything runs on your own computer, without an account.
 Moniker: korakagaz
 Tags:
   - pdf
   - pdf-editor
   - pdf-viewer
+  - pdf-merge
+  - pdf-compressor
   - ocr
   - redaction
   - digital-signature
   - offline
   - open-source
+ReleaseNotesUrl: https://github.com/SmartestYeoman/KoraKagaz/releases/tag/v2.3.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

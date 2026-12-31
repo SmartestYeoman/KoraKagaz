@@ -23,9 +23,27 @@ public sealed record PdfAValidationReport(
     bool IsEncrypted,
     List<string> Issues)
 {
+    /// <summary>For the window: what is missing in everyday words. The exact terms are in <see cref="Summary"/>.</summary>
+    public string InWords
+    {
+        get
+        {
+            if (IsCompliant) return $"This PDF already is {DeclaredConformance}.";
+            var parts = new List<string>();
+            if (!HasXmpMetadata || !HasPdfAId) parts.Add("the PDF/A mark");
+            if (!HasOutputIntentSrgb) parts.Add("the colour profile");
+            if (Issues.Any(i => i.StartsWith("Fonts not embedded", StringComparison.Ordinal))) parts.Add("some fonts");
+            string missing = parts.Count switch { 0 => "", 1 => parts[0], _ => $"{string.Join(", ", parts.Take(parts.Count - 1))} and {parts[^1]}" };
+            string text = "Not PDF/A yet." + (missing.Length > 0 ? $" Missing: {missing}. They are added now." : "");
+            if (HasProhibitedActions) text += " Scripts and sounds are removed, PDF/A does not allow them.";
+            if (IsEncrypted) text += " The password is removed, PDF/A does not allow one.";
+            return text;
+        }
+    }
+
     public string Summary => IsCompliant
         ? $"Compliant {DeclaredConformance} — XMP PDF/A ID + sRGB ICC OutputIntent verified, zero prohibited scripts/encryption."
-        : $"Not PDF/A compliant ({Issues.Count} issue(s)): {string.Join("; ", Issues)}";
+        : $"Not PDF/A compliant ({Words.N(Issues.Count, "issue")}): {string.Join("; ", Issues)}";
 }
 
 /// <summary>
@@ -43,7 +61,8 @@ public static class PdfArchivalService
         PdfAConformance conformance = PdfAConformance.PdfA2b,
         bool flattenAnnotations = true,
         string? titleOverride = null,
-        string? authorOverride = null)
+        string? authorOverride = null,
+        CancellationToken ct = default)
     {
         if (pdfBytes is null || pdfBytes.Length == 0)
             throw new ArgumentException("PDF bytes cannot be empty.", nameof(pdfBytes));
@@ -51,8 +70,9 @@ public static class PdfArchivalService
         var sw = Stopwatch.StartNew();
 
         byte[] working = flattenAnnotations
-            ? PdfOperations.FlattenAnnotations(pdfBytes, password)
+            ? PdfOperations.FlattenAnnotations(pdfBytes, password, ct: ct)
             : pdfBytes;
+        ct.ThrowIfCancellationRequested();
 
         // FlattenAnnotations saves via PDFium FPDF_SaveAsCopy, which preserves encryption.
         // Always unlock whenever the PDF is encrypted (PDF/A strictly forbids encryption), skipping Unlock only on unencrypted PDFs.
@@ -99,6 +119,8 @@ public static class PdfArchivalService
                 doc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
 
                 StripProhibitedArchivalEntries(doc, conformance);
+                List<string> foreign = PdfFontEmbedder.EmbedMissingFonts(doc, CharactersOf(working));
+                if (foreign.Count > 0) AppLogger.Warn("Archive", $"{foreign.Count} font(s) could not be embedded, so the copy is not marked as PDF/A");
 
                 DateTime utcNow = DateTime.UtcNow;
                 string title = !string.IsNullOrWhiteSpace(titleOverride) ? titleOverride.Trim() : (doc.Info.Title ?? string.Empty).Trim();
@@ -112,7 +134,7 @@ public static class PdfArchivalService
                 doc.Info.CreationDate = utcNow;
                 doc.Info.ModificationDate = utcNow;
 
-                string xmpXml = BuildPdfAXmpPacket(conformance, title, author, creatorTool, producer, utcNow);
+                string xmpXml = BuildPdfAXmpPacket(foreign.Count == 0 ? conformance : null, title, author, creatorTool, producer, utcNow);
                 var xmpStream = new PdfDictionary(doc);
                 xmpStream.Elements["/Type"] = new PdfName("/Metadata");
                 xmpStream.Elements["/Subtype"] = new PdfName("/XML");
@@ -138,6 +160,9 @@ public static class PdfArchivalService
                 doc.Internals.Catalog.Elements["/OutputIntents"] = new PdfArray(doc, outputIntent.Reference!);
 
                 int archivedPages = doc.PageCount;
+                using (PdfEngine source = PdfEngine.OpenBytes(pdfBytes, "pdfa_src.pdf", "pdfa_src.pdf", password))
+                    if (source.PageCount != archivedPages)
+                        throw new InvalidDataException($"This PDF is damaged: only {archivedPages} of its {source.PageCount} pages can be read, so no archive copy was made.");
                 using var outMs = new MemoryStream();
                 doc.Save(outMs, closeStream: false);
                 byte[] savedBytes = outMs.ToArray();
@@ -191,7 +216,7 @@ public static class PdfArchivalService
                 hasXmp = true;
                 byte[] decodedMeta;
                 try { decodedMeta = metaDict.Stream.UnfilteredValue ?? rawMeta; }
-                catch { decodedMeta = rawMeta; }
+                catch { /* Undecodable XMP: inspect the raw bytes instead. */ decodedMeta = rawMeta; }
                 string xml = Encoding.UTF8.GetString(decodedMeta);
                 var mPart = System.Text.RegularExpressions.Regex.Match(xml, @"pdfaid:part\s*(?:=\s*[""'](\d)[""']|>\s*(\d)\s*<)");
                 var mConf = System.Text.RegularExpressions.Regex.Match(xml, @"pdfaid:conformance\s*(?:=\s*[""']([ABUabu])[""']|>\s*([ABUabu])\s*<)");
@@ -248,6 +273,8 @@ public static class PdfArchivalService
                     }
                 }
             }
+            List<string> notEmbedded = PdfFontEmbedder.MissingFonts(doc);
+            if (notEmbedded.Count > 0) issues.Add($"Fonts not embedded: {string.Join(", ", notEmbedded.Take(5))}{(notEmbedded.Count > 5 ? $" and {notEmbedded.Count - 5} more" : "")}");
             if (hasProhibited) issues.Add("Contains prohibited JavaScript, Additional Actions (/AA), or multimedia annotations");
         }
         catch (Exception ex)
@@ -257,6 +284,14 @@ public static class PdfArchivalService
 
         bool compliant = !isEncrypted && hasXmp && hasPdfAId && hasOutputIntent && !hasProhibited && issues.Count == 0;
         return new PdfAValidationReport(compliant, declared, hasXmp, hasPdfAId, hasOutputIntent, hasProhibited, isEncrypted, issues);
+    }
+
+    private static HashSet<int> CharactersOf(byte[] pdf)
+    {
+        var used = new HashSet<int>(Enumerable.Range(32, 224));
+        using var engine = PdfEngine.OpenBytes(pdf, "pdfa_text.pdf", "pdfa_text.pdf");
+        for (int p = 0; p < engine.PageCount; p++) foreach (Rune r in engine.GetPageText(p).EnumerateRunes()) if (!Rune.IsControl(r)) used.Add(r.Value);
+        return used;
     }
 
     private static void StripProhibitedArchivalEntries(PdfDocument doc, PdfAConformance conformance)
@@ -304,10 +339,10 @@ public static class PdfArchivalService
         }
     }
 
-    private static string BuildPdfAXmpPacket(PdfAConformance conformance, string title, string author, string creatorTool, string producer, DateTime utcNow)
+    private static string BuildPdfAXmpPacket(PdfAConformance? conformance, string title, string author, string creatorTool, string producer, DateTime utcNow)
     {
         string part = conformance == PdfAConformance.PdfA1b ? "1" : "2";
-        string isoDate = utcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+        string isoDate = utcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
         string safeTitle = WebUtility.HtmlEncode(string.IsNullOrEmpty(title) ? "Untitled Document" : title);
         string safeAuthor = WebUtility.HtmlEncode(author);
         string safeCreator = WebUtility.HtmlEncode(creatorTool);
@@ -319,10 +354,13 @@ public static class PdfArchivalService
         sb.AppendLine("<?xpacket begin=\"\uFEFF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>");
         sb.AppendLine("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">");
         sb.AppendLine("  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">");
-        sb.AppendLine("    <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">");
-        sb.AppendLine($"      <pdfaid:part>{part}</pdfaid:part>");
-        sb.AppendLine("      <pdfaid:conformance>B</pdfaid:conformance>");
-        sb.AppendLine("    </rdf:Description>");
+        if (conformance is not null) // never claim a standard the file does not meet
+        {
+            sb.AppendLine("    <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">");
+            sb.AppendLine($"      <pdfaid:part>{part}</pdfaid:part>");
+            sb.AppendLine("      <pdfaid:conformance>B</pdfaid:conformance>");
+            sb.AppendLine("    </rdf:Description>");
+        }
         sb.AppendLine("    <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">");
         sb.AppendLine("      <dc:format>application/pdf</dc:format>");
         sb.AppendLine($"      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{safeTitle}</rdf:li></rdf:Alt></dc:title>");
@@ -392,12 +430,18 @@ public static class PdfArchivalService
             Buffer.BlockCopy(txt, 0, t, 12, txt.Length);
             return t;
         }
-        static byte[] MakeGammaCurvTag(double gamma)
+        // The exact sRGB curve. A plain power of 2.2 comes close, but made pages up to 7 of 255 steps darker.
+        static byte[] MakeSrgbCurveTag()
         {
-            byte[] t = new byte[14];
+            const int points = 1024;
+            byte[] t = new byte[12 + points * 2];
             WriteAscii(t, 0, "curv");
-            WriteBE32(t, 8, 1);
-            WriteBE16(t, 12, (ushort)Math.Round(gamma * 256.0));
+            WriteBE32(t, 8, points);
+            for (int i = 0; i < points; i++)
+            {
+                double v = i / (points - 1.0);
+                WriteBE16(t, 12 + i * 2, (ushort)Math.Round(65535 * (v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4))));
+            }
             return t;
         }
 
@@ -407,7 +451,7 @@ public static class PdfArchivalService
         byte[] rXYZ = MakeXyzTag(0.43607, 0.22249, 0.01392);
         byte[] gXYZ = MakeXyzTag(0.38515, 0.71687, 0.09708);
         byte[] bXYZ = MakeXyzTag(0.14307, 0.06061, 0.71410);
-        byte[] trc = MakeGammaCurvTag(2.2);
+        byte[] trc = MakeSrgbCurveTag();
 
         (string Sig, byte[] Data, bool ShareLast)[] tags =
         [
@@ -474,7 +518,7 @@ public static class PdfArchivalService
     private static PdfDocument? TryOpenModify(byte[] bytes)
     {
         try { return PdfReader.Open(new MemoryStream(bytes, writable: false), PdfDocumentOpenMode.Modify); }
-        catch { return null; }
+        catch { /* Null tells the caller that PDFsharp cannot open this file. */ return null; }
     }
 
     /// <summary>
@@ -498,7 +542,7 @@ public static class PdfArchivalService
                 {
                     byte[] decoded;
                     try { decoded = md.Stream.UnfilteredValue ?? raw; }
-                    catch { decoded = raw; }
+                    catch { /* Undecodable XMP: inspect the raw bytes instead. */ decoded = raw; }
                     string curXml = Encoding.UTF8.GetString(decoded);
                     if (curXml.Contains("pdfaid:part", StringComparison.OrdinalIgnoreCase))
                         return savedBytes;

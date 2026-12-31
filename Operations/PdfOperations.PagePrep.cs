@@ -38,13 +38,13 @@ public static partial class PdfOperations
             .Trim();
     }
 
-    public static byte[] AddHeadersFootersOrBates(byte[] pdfBytes, string? password, HeaderFooterOptions opts)
+    public static byte[] AddHeadersFootersOrBates(byte[] pdfBytes, string? password, HeaderFooterOptions opts, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         Color col = opts.TextColor ?? Color.FromRgb(45, 48, 54);
-        float fontSize = Math.Clamp(opts.FontSizePt, 6f, 20f);
-        double margin = Math.Clamp(opts.MarginPt, 10.0, 96.0);
-        int batesDigits = Math.Clamp(opts.BatesDigits, 2, 10);
+        float fontSize = Math.Clamp(opts.FontSizePt, 6f, 36f);
+        double margin = Math.Clamp(opts.MarginPt, 8.0, 144.0);
+        int batesDigits = Math.Clamp(opts.BatesDigits, 1, 10);
         string dateStr = WindowsDateTime.FormatDate(DateTime.Now);
 
         lock (PdfiumNative.SyncRoot)
@@ -66,6 +66,7 @@ public static partial class PdfOperations
             {
                 foreach (int pIdx in targetPages)
                 {
+                    ct.ThrowIfCancellationRequested();
                     IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pIdx);
                     if (page == IntPtr.Zero) continue;
                     try
@@ -79,14 +80,11 @@ public static partial class PdfOperations
 
                         void PlaceSlot(string raw, bool isHeader, int align)
                         {
-                            string resolved = FormatHeaderFooterTemplate(raw, pageNum, src.PageCount, bates, opts.SourceFileName, dateStr);
+                            string resolved = FormatHeaderFooterTemplate(raw, pageNum, opts.TotalPages > 0 ? opts.TotalPages : src.PageCount, bates, opts.SourceFileName, dateStr);
                             if (string.IsNullOrEmpty(resolved)) return;
 
-                            IntPtr tObj = PdfiumNative.FPDFPageObj_CreateTextObj(src.Doc, font, fontSize);
-                            if (tObj == IntPtr.Zero) return;
-                            PdfiumNative.FPDFText_SetText(tObj, resolved);
-                            PdfiumNative.FPDFPageObj_SetFillColor(tObj, col.R, col.G, col.B, 255);
-                            PdfiumNative.FPDFPageObj_GetBounds(tObj, out float tl, out float tb, out float tr, out float tt);
+                            var tObj = new ShapedText.Placed(src.Doc, font, fontSize, resolved, bold: false, col, 255);
+                            tObj.Bounds(out float tl, out float tb, out float tr, out float tt);
                             double tw = Math.Max(4.0, tr - tl);
                             double th = Math.Max(fontSize, tt - tb);
 
@@ -97,23 +95,23 @@ public static partial class PdfOperations
                                 _ => margin
                             };
                             double vy = isHeader ? (visH - margin - th) : margin;
-                            PdfiumNative.FPDFPageObj_Transform(tObj, 1, 0, 0, 1, -tl, -tb);
+                            tObj.Transform(1, 0, 0, 1, -tl, -tb);
                             switch (pageRot)
                             {
                                 case 1:
-                                    PdfiumNative.FPDFPageObj_Transform(tObj, 0, 1, -1, 0, bR - vy, bB + vx);
+                                    tObj.Transform(0, 1, -1, 0, bR - vy, bB + vx);
                                     break;
                                 case 2:
-                                    PdfiumNative.FPDFPageObj_Transform(tObj, -1, 0, 0, -1, bR - vx, bT - vy);
+                                    tObj.Transform(-1, 0, 0, -1, bR - vx, bT - vy);
                                     break;
                                 case 3:
-                                    PdfiumNative.FPDFPageObj_Transform(tObj, 0, -1, 1, 0, bL + vy, bT - vx);
+                                    tObj.Transform(0, -1, 1, 0, bL + vy, bT - vx);
                                     break;
                                 default:
-                                    PdfiumNative.FPDFPageObj_Transform(tObj, 1, 0, 0, 1, bL + vx, bB + vy);
+                                    tObj.Transform(1, 0, 0, 1, bL + vx, bB + vy);
                                     break;
                             }
-                            PdfiumNative.FPDFPage_InsertObject(page, tObj);
+                            tObj.InsertInto(page);
                         }
 
                         PlaceSlot(opts.HeaderLeft, isHeader: true, align: 0);
@@ -137,13 +135,13 @@ public static partial class PdfOperations
                 PdfiumNative.FPDFFont_Close(font);
             }
 
-            byte[] result = SavePdfiumDocLocked(src.Doc);
+            byte[] result = QpdfGraphicsStates.Keep(pdfBytes, SavePdfiumDocLocked(src.Doc), password);
             AppLogger.Action("PagePrep", $"Added headers/footers/Bates on {seq} page(s) (native vector) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
     }
 
-    public static byte[] AddWatermark(byte[] pdfBytes, string? password, WatermarkOptions opts)
+    public static byte[] AddWatermark(byte[] pdfBytes, string? password, WatermarkOptions opts, CancellationToken ct = default)
     {
         string text = (opts.Text ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(text))
@@ -151,7 +149,7 @@ public static partial class PdfOperations
 
         var sw = Stopwatch.StartNew();
         Color col = opts.TextColor ?? Color.FromRgb(180, 40, 40);
-        float fontSize = Math.Clamp(opts.FontSizePt, 14f, 144f);
+        float fontSize = Math.Clamp(opts.FontSizePt, 12f, 144f);
         uint alpha = (uint)Math.Clamp(Math.Round(Math.Clamp(opts.Opacity, 0.06, 0.95) * 255.0), 15, 245);
         double rad = opts.AngleDegrees * Math.PI / 180.0;
         double cos = Math.Cos(rad);
@@ -173,8 +171,10 @@ public static partial class PdfOperations
 
             try
             {
+                using var once = new ShapedText.Shared();
                 foreach (int pIdx in targetPages)
                 {
+                    ct.ThrowIfCancellationRequested();
                     IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pIdx);
                     if (page == IntPtr.Zero) continue;
                     try
@@ -184,11 +184,8 @@ public static partial class PdfOperations
                         double cy = (bB + bT) * 0.5;
                         double diagMax = Math.Min(bR - bL, bT - bB) * 0.92;
 
-                        IntPtr tObj = PdfiumNative.FPDFPageObj_CreateTextObj(src.Doc, font, fontSize);
-                        if (tObj == IntPtr.Zero) continue;
-                        PdfiumNative.FPDFText_SetText(tObj, text);
-                        PdfiumNative.FPDFPageObj_SetFillColor(tObj, col.R, col.G, col.B, alpha);
-                        PdfiumNative.FPDFPageObj_GetBounds(tObj, out float tl, out float tb, out float tr, out float tt);
+                        var tObj = new ShapedText.Placed(src.Doc, font, fontSize, text, bold: true, col, alpha, targetPages.Count > 1 ? once : null);
+                        tObj.Bounds(out float tl, out float tb, out float tr, out float tt);
 
                         double tw = Math.Max(8.0, tr - tl);
                         double fitScale = tw > diagMax ? (diagMax / tw) : 1.0;
@@ -206,8 +203,8 @@ public static partial class PdfOperations
                         double e = cx - (a * midX + c * midY);
                         double f = cy - (b * midX + d * midY);
 
-                        PdfiumNative.FPDFPageObj_Transform(tObj, a, b, c, d, e, f);
-                        PdfiumNative.FPDFPage_InsertObject(page, tObj);
+                        tObj.Transform(a, b, c, d, e, f);
+                        tObj.InsertInto(page);
                         PdfiumNative.FPDFPage_GenerateContent(page);
                     }
                     finally
@@ -221,8 +218,8 @@ public static partial class PdfOperations
                 PdfiumNative.FPDFFont_Close(font);
             }
 
-            byte[] result = SavePdfiumDocLocked(src.Doc);
-            AppLogger.Action("PagePrep", $"Applied watermark '{text}' to {targetPages.Count} page(s) (native vector, alpha={alpha}) in {sw.ElapsedMilliseconds}ms");
+            byte[] result = QpdfGraphicsStates.Keep(pdfBytes, SavePdfiumDocLocked(src.Doc), password);
+            AppLogger.Action("PagePrep", $"Applied a watermark to {targetPages.Count} page(s) (native vector, alpha={alpha}) in {sw.ElapsedMilliseconds}ms");
             return result;
         }
     }
@@ -268,10 +265,18 @@ public static partial class PdfOperations
                     else
                     {
                         GetVisiblePageBoxLocked(page, out double curL, out double curB, out double curR, out double curT);
-                        double nl = curL + Math.Max(0, trimLeftPt);
-                        double nr = curR - Math.Max(0, trimRightPt);
-                        double nb = curB + Math.Max(0, trimBottomPt);
-                        double nt = curT - Math.Max(0, trimTopPt);
+                        // The sides are meant as the page is seen; a page stored sideways has them elsewhere
+                        (double cutL, double cutT, double cutR, double cutB) = (((PdfiumNative.FPDFPage_GetRotation(page) % 4) + 4) % 4) switch
+                        {
+                            1 => (trimTopPt, trimRightPt, trimBottomPt, trimLeftPt),
+                            2 => (trimRightPt, trimBottomPt, trimLeftPt, trimTopPt),
+                            3 => (trimBottomPt, trimLeftPt, trimTopPt, trimRightPt),
+                            _ => (trimLeftPt, trimTopPt, trimRightPt, trimBottomPt),
+                        };
+                        double nl = curL + Math.Max(0, cutL);
+                        double nr = curR - Math.Max(0, cutR);
+                        double nb = curB + Math.Max(0, cutB);
+                        double nt = curT - Math.Max(0, cutT);
 
                         if (nr - nl < 72.0 || nt - nb < 72.0)
                             throw new ArgumentOutOfRangeException(nameof(trimLeftPt), $"Crop margins on page {pIdx + 1} leave less than 1 inch (72 pt) of content.");
@@ -291,9 +296,45 @@ public static partial class PdfOperations
         }
     }
 
-    public static byte[] FlattenAnnotations(byte[] pdfBytes, string? password, IReadOnlyList<int>? pageIndices = null)
+    /// <summary>Turned pages with a note that readers show upright all the same.</summary>
+    private static List<int> PagesWithUprightNotes(byte[] pdfBytes, string? password, IReadOnlyList<int>? pageIndices)
+    {
+        const int noRotate = 16;
+        var found = new List<int>();
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdfBytes, password);
+            for (int p = 0; p < src.PageCount; p++)
+            {
+                if (pageIndices is { Count: > 0 } && !pageIndices.Contains(p)) continue;
+                IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, p);
+                if (page == IntPtr.Zero) continue;
+                try
+                {
+                    if (PdfiumNative.FPDFPage_GetRotation(page) == 0) continue;
+                    for (int i = PdfiumNative.FPDFPage_GetAnnotCount(page) - 1; i >= 0; i--)
+                    {
+                        IntPtr note = PdfiumNative.FPDFPage_GetAnnot(page, i);
+                        if (note == IntPtr.Zero) continue;
+                        bool upright = (PdfiumNative.FPDFAnnot_GetFlags(note) & noRotate) != 0;
+                        PdfiumNative.FPDFPage_CloseAnnot(note);
+                        if (upright) { found.Add(p); break; }
+                    }
+                }
+                finally { PdfiumNative.FPDF_ClosePage(page); }
+            }
+        }
+        return found;
+    }
+
+    public static byte[] FlattenAnnotations(byte[] pdfBytes, string? password, IReadOnlyList<int>? pageIndices = null, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
+        if (PagesWithUprightNotes(pdfBytes, password, pageIndices) is { Count: > 0 } turned)
+        {
+            try { if (PdfComposer.StandNotesUp(PdfComposer.Prepare(pdfBytes, password), turned) is { } stood) (pdfBytes, password) = (stood, null); }
+            catch (InvalidDataException ex) { AppLogger.Warn("PagePrep", "Note icons on turned pages are flattened as they lie", ex.Message); }
+        }
         lock (PdfiumNative.SyncRoot)
         {
             using var src = new PdfiumDocHandle(pdfBytes, password);
@@ -317,6 +358,7 @@ public static partial class PdfOperations
                 }
                 foreach (int pIdx in targets)
                 {
+                    ct.ThrowIfCancellationRequested();
                     IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pIdx);
                     if (page == IntPtr.Zero) continue;
                     if (hForm != IntPtr.Zero)
@@ -370,40 +412,31 @@ public static partial class PdfOperations
         string? password,
         bool stripMetadata = true,
         bool removeBookmarks = false,
-        bool flattenAnnotations = false)
+        bool flattenAnnotations = false,
+        bool removeAttachments = true,
+        bool removeScripts = true)
     {
         var sw = Stopwatch.StartNew();
         byte[] working = flattenAnnotations ? FlattenAnnotations(pdfBytes, password) : pdfBytes;
         // FlattenAnnotations saves via PDFium FPDF_SaveAsCopy, which preserves encryption on password-protected PDFs.
         string? workPwd = password;
 
-        if (!stripMetadata && !removeBookmarks)
+        if (!stripMetadata && !removeBookmarks && !removeAttachments && !removeScripts)
             return working;
 
-        if (!removeBookmarks)
+        try
         {
-            PdfDocument? modDoc = TryOpenSharpModify(working, workPwd);
-            if (modDoc is not null)
-            {
-                using (modDoc)
-                {
-                    if (stripMetadata)
-                    {
-                        modDoc.Info.Elements.Clear();
-                        modDoc.Info.Title = string.Empty;
-                        modDoc.Info.Author = string.Empty;
-                        modDoc.Info.Subject = string.Empty;
-                        modDoc.Info.Keywords = string.Empty;
-                        modDoc.Info.Creator = string.Empty;
-                        modDoc.Internals.Catalog.Elements.Remove("/Metadata");
-                        for (int pi = 0; pi < modDoc.PageCount; pi++)
-                            modDoc.Pages[pi].Elements.Remove("/Thumb");
-                    }
-                    byte[] modOut = SaveSharpToBytes(modDoc);
-                    AppLogger.Action("PagePrep", $"Sanitized PDF in-place (meta={stripMetadata}, bookmarksKept=True, flatten={flattenAnnotations}) in {sw.ElapsedMilliseconds}ms");
-                    return modOut;
-                }
-            }
+            // Comes back without encryption; saving the document protects it again with its own passwords.
+            byte[] done = PdfComposer.Clean(PdfComposer.Prepare(working, workPwd), stripMetadata, removeBookmarks, removeAttachments, removeScripts);
+            AppLogger.Action("PagePrep", $"Sanitized PDF (hidden data={stripMetadata}, attachments={removeAttachments}, scripts={removeScripts}, bookmarks={removeBookmarks}, flatten={flattenAnnotations}) in {sw.ElapsedMilliseconds}ms");
+            return done;
+        }
+        catch (InvalidDataException ex)
+        {
+            AppLogger.Warn("PagePrep", "Unusual document structure, sanitizing by copying the pages", ex.Message);
+            // Copying the pages leaves everything else behind. That must not happen silently to somebody who wants to keep it.
+            if (!removeAttachments || !removeScripts)
+                throw new InvalidOperationException("This PDF has an unusual structure, so it can only be cleaned together with its attached files and scripts. Choose to remove both, or keep the file as it is. Nothing was changed.");
         }
 
         List<EditableBookmark>? preservedBms = null;
@@ -435,6 +468,69 @@ public static partial class PdfOperations
         return cleaned;
     }
 
+    /// <summary>Turns pages on which at least two thirds of the letters run in another direction than left to right. Returns the same bytes when there are none.</summary>
+    internal static byte[] TurnTextUpright(byte[] pdfBytes, string? password, IReadOnlyList<int> pages)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdfBytes, password);
+            int turned = 0;
+            foreach (int p in pages.Distinct().Where(p => p >= 0 && p < src.PageCount))
+            {
+                IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, p);
+                if (page == IntPtr.Zero) continue;
+                try
+                {
+                    int now = ((PdfiumNative.FPDFPage_GetRotation(page) % 4) + 4) % 4;
+                    if (MainTextQuarterLocked(page) is int upright && upright != now)
+                    {
+                        PdfiumNative.FPDFPage_SetRotation(page, upright);
+                        turned++;
+                    }
+                }
+                finally { PdfiumNative.FPDF_ClosePage(page); }
+            }
+            return turned == 0 ? pdfBytes : SavePdfiumDocLocked(src.Doc);
+        }
+    }
+
+    /// <summary>The page rotation (in quarter turns) that makes most letters read upright; null when there is too little text or no clear direction.</summary>
+    private static int? MainTextQuarterLocked(IntPtr page)
+    {
+        IntPtr text = PdfiumNative.FPDFText_LoadPage(page);
+        if (text == IntPtr.Zero) return null;
+        try
+        {
+            var quarters = new int[4];
+            int letters = 0, count = PdfiumNative.FPDFText_CountChars(text);
+            // A few thousand letters show the direction of any page.
+            for (int i = 0, step = Math.Max(1, count / 4000); i < count; i += step)
+            {
+                uint c = PdfiumNative.FPDFText_GetUnicode(text, i);
+                if (c <= 32) continue;
+                letters++;
+                double turn = PdfiumNative.FPDFText_GetCharAngle(text, i) / (Math.PI / 2), near = Math.Round(turn);
+                if (Math.Abs(turn - near) < 0.12) quarters[((-(int)near % 4) + 4) % 4]++; // PDFium counts clockwise
+            }
+            int best = Array.IndexOf(quarters, quarters.Max());
+            return letters >= 12 && quarters[best] * 3 >= letters * 2 ? best : null;
+        }
+        finally { PdfiumNative.FPDFText_ClosePage(text); }
+    }
+
+    /// <summary>Quarter turns to the right with which the page is shown.</summary>
+    internal static int PageTurn(byte[] pdf, string? password, int page)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var doc = new PdfiumDocHandle(pdf, password);
+            IntPtr p = PdfiumNative.FPDF_LoadPage(doc.Doc, page);
+            if (p == IntPtr.Zero) return 0;
+            try { return ((PdfiumNative.FPDFPage_GetRotation(p) % 4) + 4) % 4; }
+            finally { PdfiumNative.FPDF_ClosePage(p); }
+        }
+    }
+
     private static void GetVisiblePageBoxLocked(IntPtr page, out double left, out double bottom, out double right, out double top)
     {
         if (PdfiumNative.FPDFPage_GetCropBox(page, out float cl, out float cb, out float cr, out float ct) && cr > cl + 1f && ct > cb + 1f)
@@ -463,6 +559,7 @@ public static partial class PdfOperations
 
     private static PdfDocument? TryOpenSharpModify(byte[] pdfBytes, string? password)
     {
+        pdfBytes = QpdfPageTree.ForEditing(pdfBytes, password);
         try
         {
             var ms = new MemoryStream(pdfBytes, 0, pdfBytes.Length, writable: false, publiclyVisible: true);
@@ -479,6 +576,7 @@ public static partial class PdfOperations
 
     private static PdfDocument? TryOpenSharpImport(byte[] pdfBytes, string? password)
     {
+        pdfBytes = QpdfPageTree.ForEditing(pdfBytes, password);
         try
         {
             var ms = new MemoryStream(pdfBytes, 0, pdfBytes.Length, writable: false, publiclyVisible: true);
@@ -597,84 +695,42 @@ public static partial class PdfOperations
     {
         if (!normalizeToA4 && !autoDeskewScans && !enhanceScanContrast) return pdfBytes;
         var sw = Stopwatch.StartNew();
-
-        using var eng = PdfEngine.OpenBytes(pdfBytes, "norm.pdf", "norm.pdf", password);
-        HashSet<int> targets = targetPageIndices is { Count: > 0 }
-            ? targetPageIndices.Where(i => i >= 0 && i < eng.PageCount).ToHashSet()
-            : Enumerable.Range(0, eng.PageCount).ToHashSet();
-
-        List<BookmarkItem> origBookmarks = eng.GetBookmarks();
-
-        byte[] cleanFormBytes = string.IsNullOrEmpty(password) ? pdfBytes : Unlock(pdfBytes, password);
-        MemoryStream formMs = new(cleanFormBytes, writable: false);
-        XPdfForm xpForm;
-        try
+        const double A4Short = 595.28, A4Long = 841.89;
+        int straightened = 0;
+        var fits = new Dictionary<int, PageFit>();
+        using (var eng = PdfEngine.OpenBytes(pdfBytes, "norm.pdf", "norm.pdf", password))
         {
-            xpForm = XPdfForm.FromStream(formMs);
-        }
-        catch
-        {
-            formMs.Dispose();
-            cleanFormBytes = Unlock(pdfBytes, password);
-            formMs = new MemoryStream(cleanFormBytes, writable: false);
-            xpForm = XPdfForm.FromStream(formMs);
-        }
-        using var _disposeFormMs = formMs;
-        using var _disposeXpForm = xpForm;
-        using var outDoc = CreateCompactSharpDocument();
-        outDoc.Info.Creator = $"KoraKagaz v{AppUpdaterService.CurrentVersion}";
-
-        int deskewedCount = 0;
-        const double A4Short = 595.28;
-        const double A4Long = 841.89;
-
-        for (int p = 0; p < eng.PageCount; p++)
-        {
-            ct.ThrowIfCancellationRequested();
-            PdfPageSize sz = eng.PageSizes[p];
-            bool isLandscape = sz.WidthPt > sz.HeightPt;
-            double destW = normalizeToA4 && targets.Contains(p) ? (isLandscape ? A4Long : A4Short) : sz.WidthPt;
-            double destH = normalizeToA4 && targets.Contains(p) ? (isLandscape ? A4Short : A4Long) : sz.HeightPt;
-
-            PdfPage dstPage = outDoc.AddPage();
-            dstPage.Width = XUnit.FromPoint(destW);
-            dstPage.Height = XUnit.FromPoint(destH);
-
-            bool isLikelyScan = targets.Contains(p) && eng.GetPageText(p).Trim().Length < 25;
-            double detectedSkewDeg = 0.0;
-            if (autoDeskewScans && isLikelyScan)
-                detectedSkewDeg = DetectPageSkewDegrees(eng, p);
-
-            bool applyScanRasterClean = Math.Abs(detectedSkewDeg) >= 0.5 || (enhanceScanContrast && isLikelyScan);
-            using XGraphics gfx = XGraphics.FromPdfPage(dstPage);
-            if (applyScanRasterClean)
+            foreach (int p in targetPageIndices is { Count: > 0 } ? targetPageIndices.Where(i => i >= 0 && i < eng.PageCount).Distinct() : Enumerable.Range(0, eng.PageCount))
             {
-                if (Math.Abs(detectedSkewDeg) >= 0.5) deskewedCount++;
-                (int rW, int rH) = ComputeUniformPixelSize(sz.WidthPt, sz.HeightPt, 200.0, minPx: 400, maxPx: 2600);
-                BitmapSource bmp = eng.RenderPage(p, rW, rH, rotationSteps: 0, dpi: 200, forPrint: true, lcdText: false);
-                if (enhanceScanContrast) bmp = EnhanceScannedBitmapContrast(bmp);
-                byte[] jpegBytes = RotateBitmapToJpegBytes(bmp, -detectedSkewDeg, quality: 88);
-                using var imgMs = new MemoryStream(jpegBytes, writable: false);
-                using var xImg = XImage.FromStream(imgMs);
-                double scale = Math.Min(destW / Math.Max(1.0, sz.WidthPt), destH / Math.Max(1.0, sz.HeightPt));
-                double drawW = sz.WidthPt * scale;
-                double drawH = sz.HeightPt * scale;
-                gfx.DrawImage(xImg, (destW - drawW) * 0.5, (destH - drawH) * 0.5, drawW, drawH);
-            }
-            else
-            {
-                xpForm.PageNumber = p + 1;
-                double scale = Math.Min(destW / Math.Max(1.0, sz.WidthPt), destH / Math.Max(1.0, sz.HeightPt));
-                double drawW = sz.WidthPt * scale;
-                double drawH = sz.HeightPt * scale;
-                gfx.DrawImage(xpForm, (destW - drawW) * 0.5, (destH - drawH) * 0.5, drawW, drawH);
+                ct.ThrowIfCancellationRequested();
+                PdfPageSize sz = eng.PageSizes[p];
+                bool wide = sz.WidthPt > sz.HeightPt;
+                (double w, double h) = wide ? (A4Long, A4Short) : (A4Short, A4Long);
+                bool resize = normalizeToA4 && (Math.Abs(sz.WidthPt - w) > 0.5 || Math.Abs(sz.HeightPt - h) > 0.5);
+
+                int letters = eng.GetPageText(p).Trim().Length;
+                var pictures = eng.ReadPictures(p);
+                bool scan = letters < 25 || pictures.Covered >= 0.8; // also a scan whose text was recognised before
+                double tilt = autoDeskewScans && scan ? DetectPageSkewDegrees(eng, p) : 0.0;
+                if (Math.Abs(tilt) < 0.5) tilt = 0; else straightened++;
+                (byte[] Data, int W, int H, bool Grey)? cleaned = null;
+                // A pure black and white scan has no paper colour to take away; a drawing is no scan
+                if (enhanceScanContrast && scan && pictures is { Covered: >= 0.4, BlackAndWhite: false })
+                {
+                    double sharp = Math.Clamp(pictures.Dpi, 120, 300);
+                    (int rW, int rH) = ComputeUniformPixelSize(sz.WidthPt, sz.HeightPt, sharp, minPx: 400, maxPx: 3600);
+                    // Notes and form fields are not part of the scan: they stay on top of it
+                    BitmapSource clean = EnhanceScannedBitmapContrast(eng.RenderPage(p, rW, rH, dpi: sharp, forPrint: true, lcdText: false, renderAnnotations: false));
+                    bool grey = IsGrey(clean);
+                    cleaned = (ToJpegBytes(clean, sharp > 180 ? 75 : 85, grey), rW, rH, grey);
+                }
+                if (resize || tilt != 0 || cleaned is not null)
+                    fits[p] = new PageFit(resize ? w : null, resize ? h : null, tilt, cleaned?.Data, cleaned?.W ?? 0, cleaned?.H ?? 0, cleaned?.Grey ?? false, KeepWords: letters > 0);
             }
         }
-
-        CopyBookmarkTree(outDoc.Outlines, origBookmarks, outDoc);
-
-        byte[] result = SaveSharpToBytes(outDoc);
-        AppLogger.Action("PagePrep", $"NormalizeA4={normalizeToA4}, Deskewed={deskewedCount}/{eng.PageCount} page(s) in {sw.ElapsedMilliseconds}ms");
+        if (fits.Count == 0) return pdfBytes;
+        byte[] result = PdfComposer.Fit(PdfComposer.Prepare(pdfBytes, password), fits, ct);
+        AppLogger.Action("PagePrep", $"Fitted {fits.Count} page(s), straightened {straightened}, in {sw.ElapsedMilliseconds}ms");
         return result;
     }
 
@@ -735,26 +791,27 @@ public static partial class PdfOperations
                 bestAngle = a;
             }
         }
-        return bestScore >= zeroScore * 1.06 ? bestAngle : 0.0;
+        if (bestScore < zeroScore * 1.06) return 0.0;
+        for (double a = bestAngle - 0.4, middle = bestAngle; a <= middle + 0.41; a += 0.1)
+            if (ScoreAngle(a) is double sc && sc > bestScore) { bestScore = sc; bestAngle = Math.Round(a, 1); }
+        return bestAngle;
     }
 
-    private static byte[] RotateBitmapToJpegBytes(BitmapSource src, double angleDeg, int quality)
+    private static bool IsGrey(BitmapSource bgra)
     {
-        int w = src.PixelWidth, h = src.PixelHeight;
-        var dv = new DrawingVisual();
-        using (DrawingContext dc = dv.RenderOpen())
-        {
-            dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, w, h));
-            dc.PushTransform(new RotateTransform(angleDeg, w * 0.5, h * 0.5));
-            dc.DrawImage(src, new Rect(0, 0, w, h));
-            dc.Pop();
-        }
-        var rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
-        rtb.Render(dv);
-        rtb.Freeze();
+        byte[] px = new byte[bgra.PixelWidth * bgra.PixelHeight * 4];
+        bgra.CopyPixels(px, bgra.PixelWidth * 4, 0);
+        int coloured = 0;
+        for (int i = 0; i < px.Length; i += 4)
+            if (Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])) - Math.Min(px[i], Math.Min(px[i + 1], px[i + 2])) > 24) coloured++;
+        return coloured < px.Length / 4 / 20_000; // a few specks are no colour, a small stamp is
+    }
+
+    private static byte[] ToJpegBytes(BitmapSource picture, int quality, bool grey)
+    {
         using var ms = new MemoryStream();
-        var enc = new JpegBitmapEncoder { QualityLevel = Math.Clamp(quality, 60, 95) };
-        enc.Frames.Add(BitmapFrame.Create(rtb));
+        var enc = new JpegBitmapEncoder { QualityLevel = quality };
+        enc.Frames.Add(BitmapFrame.Create(new FormatConvertedBitmap(picture, grey ? PixelFormats.Gray8 : PixelFormats.Bgr24, null, 0)));
         enc.Save(ms);
         return ms.ToArray();
     }
@@ -856,6 +913,378 @@ public static partial class PdfOperations
             list.Add(new PdfPageLinkInfo(i, pageIndex, rect, isUrl, label, uri, targetPg));
         }
         return list;
+    }
+
+    /// <summary>
+    /// Extended statutory PDF link &amp; PushButton action resolver (handles ITD 143(1) "Click here for English version"
+    /// and similar government/form PDFs): resolves /Link annotations AND /Widget PushButtons carrying /GoTo,
+    /// Named /Dest, /Named (NextPage/PrevPage/FirstPage/LastPage), /URI, or safe page-jump /JavaScript
+    /// (this.pageNum = N, gotoNamedDest('...')) without executing arbitrary JS or materializing RawBytes on streamed PDFs.
+    /// </summary>
+    internal static List<PdfPageLinkInfo> ResolveExtendedPageLinks(PdfEngine engine, int pageIndex)
+    {
+        var list = new List<PdfPageLinkInfo>();
+        if (engine is null || pageIndex < 0 || pageIndex >= engine.PageCount) return list;
+
+        PdfDocument? doc = null;
+        Stream? stream = null;
+        try
+        {
+            if (engine.HasMaterializedRawBytes)
+            {
+                doc = OpenSharpWithFallback(engine.RawBytes, engine.OpenedPassword, PdfDocumentOpenMode.Import);
+            }
+            else if (!string.IsNullOrWhiteSpace(engine.FilePath) && File.Exists(engine.FilePath))
+            {
+                stream = new FileStream(engine.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.RandomAccess);
+                doc = string.IsNullOrEmpty(engine.OpenedPassword)
+                    ? PdfReader.Open(stream, PdfDocumentOpenMode.Import)
+                    : PdfReader.Open(stream, engine.OpenedPassword, PdfDocumentOpenMode.Import);
+            }
+            else
+            {
+                return list;
+            }
+
+            if (doc is null || pageIndex >= doc.PageCount) return list;
+            PdfPage page = doc.Pages[pageIndex];
+            PdfArray? annots = page.Elements.GetArray("/Annots");
+            if (annots is null || annots.Elements.Count == 0) return list;
+
+            Dictionary<string, PdfArray>? namedDestsCache = null;
+
+            Dictionary<string, PdfArray> GetNamedDests()
+            {
+                if (namedDestsCache is not null) return namedDestsCache;
+                namedDestsCache = new Dictionary<string, PdfArray>(StringComparer.Ordinal);
+                try
+                {
+                    PdfDictionary catalog = doc.Internals.Catalog;
+                    // 1. Legacy PDF 1.1 /Dests dictionary on Catalog
+                    if (ResolveSharpItem(catalog.Elements["/Dests"]) is PdfDictionary legacyDests)
+                    {
+                        foreach (string key in legacyDests.Elements.Keys)
+                        {
+                            string cleanKey = key.StartsWith('/') ? key[1..] : key;
+                            if (ExtractDestArray(ResolveSharpItem(legacyDests.Elements[key])) is PdfArray da)
+                                namedDestsCache[cleanKey] = da;
+                        }
+                    }
+                    // 2. Standard PDF 1.2+ /Names -> /Dests name tree
+                    if (ResolveSharpItem(catalog.Elements["/Names"]) is PdfDictionary namesDict &&
+                        ResolveSharpItem(namesDict.Elements["/Dests"]) is PdfDictionary destsTree)
+                    {
+                        CollectNameTreeDests(destsTree, namedDestsCache, depth: 0);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("Links", "Named destinations table parse partial", ex.Message);
+                }
+                return namedDestsCache;
+            }
+
+            for (int i = 0; i < annots.Elements.Count; i++)
+            {
+                if (annots.Elements.GetObject(i) is not PdfDictionary dict) continue;
+                string subtype = dict.Elements.GetName("/Subtype");
+                bool isLink = string.Equals(subtype, "/Link", StringComparison.Ordinal);
+                bool isPushButton = false;
+                if (!isLink && string.Equals(subtype, "/Widget", StringComparison.Ordinal))
+                {
+                    string ft = dict.Elements.GetName("/FT");
+                    if (string.IsNullOrEmpty(ft) && ResolveSharpItem(dict.Elements["/Parent"]) is PdfDictionary parentDict)
+                        ft = parentDict.Elements.GetName("/FT");
+                    if (string.Equals(ft, "/Btn", StringComparison.Ordinal))
+                    {
+                        int ff = dict.Elements.GetInteger("/Ff");
+                        if (ff == 0 && ResolveSharpItem(dict.Elements["/Parent"]) is PdfDictionary p2)
+                            ff = p2.Elements.GetInteger("/Ff");
+                        // Bit 17 (0x10000) = Pushbutton, or has /A or /AA action
+                        isPushButton = (ff & 0x10000) != 0 || dict.Elements.ContainsKey("/A") || dict.Elements.ContainsKey("/AA");
+                    }
+                }
+                if (!isLink && !isPushButton) continue;
+
+                if (dict.Elements.GetArray("/Rect") is not PdfArray rArr || rArr.Elements.Count < 4) continue;
+                double x1 = rArr.Elements.GetReal(0), y1 = rArr.Elements.GetReal(1);
+                double x2 = rArr.Elements.GetReal(2), y2 = rArr.Elements.GetReal(3);
+                double l = Math.Min(x1, x2), r = Math.Max(x1, x2), b = Math.Min(y1, y2), t = Math.Max(y1, y2);
+                if (r - l < 2.0 || t - b < 2.0) continue;
+                var rect = new PdfRect(l, t, r, b);
+
+                string? uri = null;
+                int targetPg = -1;
+                double targetY = double.NaN;
+                string? customLabel = null;
+
+                // Collect candidate action dictionaries: /A, /AA /U (MouseUp), /AA /D (MouseDown)
+                var actions = new List<PdfDictionary>(3);
+                if (ResolveSharpItem(dict.Elements["/A"]) is PdfDictionary aDict) actions.Add(aDict);
+                if (ResolveSharpItem(dict.Elements["/AA"]) is PdfDictionary aaDict)
+                {
+                    if (ResolveSharpItem(aaDict.Elements["/U"]) is PdfDictionary uDict) actions.Add(uDict);
+                    if (ResolveSharpItem(aaDict.Elements["/D"]) is PdfDictionary dDict) actions.Add(dDict);
+                }
+
+                foreach (PdfDictionary act in actions)
+                {
+                    string sType = act.Elements.GetName("/S");
+                    if (string.Equals(sType, "/URI", StringComparison.Ordinal))
+                    {
+                        string u = act.Elements.GetString("/URI").Trim();
+                        if (!string.IsNullOrWhiteSpace(u)) { uri = u; break; }
+                    }
+                    else if (string.Equals(sType, "/GoTo", StringComparison.Ordinal))
+                    {
+                        if (TryResolveDestItem(doc, engine, act.Elements["/D"], GetNamedDests, out targetPg, out targetY))
+                            break;
+                    }
+                    else if (string.Equals(sType, "/Named", StringComparison.Ordinal))
+                    {
+                        string n = act.Elements.GetName("/N");
+                        targetPg = n switch
+                        {
+                            "/NextPage" => Math.Min(doc.PageCount - 1, pageIndex + 1),
+                            "/PrevPage" => Math.Max(0, pageIndex - 1),
+                            "/FirstPage" => 0,
+                            "/LastPage" => doc.PageCount - 1,
+                            _ => -1
+                        };
+                        if (targetPg >= 0) { customLabel = $"Go to Page {targetPg + 1}"; break; }
+                    }
+                    else if (string.Equals(sType, "/JavaScript", StringComparison.Ordinal))
+                    {
+                        string js = ExtractPdfStringOrStreamText(ResolveSharpItem(act.Elements["/JS"]));
+                        if (!string.IsNullOrWhiteSpace(js))
+                        {
+                            if (TryParseSafeJsNavigation(js, doc.PageCount, pageIndex, engine, GetNamedDests, out targetPg, out targetY, out uri))
+                                break;
+                        }
+                    }
+                }
+
+                // Direct /Dest on the annotation itself (array or named string/name)
+                if (uri is null && targetPg < 0 && dict.Elements.ContainsKey("/Dest"))
+                {
+                    TryResolveDestItem(doc, engine, dict.Elements["/Dest"], GetNamedDests, out targetPg, out targetY);
+                }
+
+                if (!string.IsNullOrWhiteSpace(uri))
+                {
+                    list.Add(new PdfPageLinkInfo(i, pageIndex, rect, true, uri, uri, -1));
+                }
+                else if (targetPg >= 0 && targetPg < engine.PageCount)
+                {
+                    string lbl = customLabel ?? $"Go to Page {targetPg + 1}";
+                    list.Add(new PdfPageLinkInfo(i, pageIndex, rect, false, lbl, null, targetPg, targetY));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Links", $"Extended link resolver skipped on page {pageIndex + 1}", ex.Message);
+        }
+        finally
+        {
+            try { doc?.Dispose(); } catch (Exception) { /* Best-effort PDFsharp teardown */ }
+            try { stream?.Dispose(); } catch (Exception) { /* Best-effort stream teardown */ }
+        }
+        return list;
+    }
+
+    private static PdfItem? ResolveSharpItem(PdfItem? item)
+        => item is PdfSharp.Pdf.Advanced.PdfReference pref ? pref.Value : item;
+
+    private static PdfArray? ExtractDestArray(PdfItem? item)
+    {
+        if (item is PdfArray arr) return arr;
+        if (item is PdfDictionary d && ResolveSharpItem(d.Elements["/D"]) is PdfArray arr2) return arr2;
+        return null;
+    }
+
+    private static void CollectNameTreeDests(PdfDictionary node, Dictionary<string, PdfArray> dests, int depth)
+    {
+        if (depth > 16) return;
+        if (ResolveSharpItem(node.Elements["/Names"]) is PdfArray namesArr)
+        {
+            for (int i = 0; i + 1 < namesArr.Elements.Count; i += 2)
+            {
+                string? key = namesArr.Elements[i] is PdfString ps ? ps.Value : (namesArr.Elements[i] is PdfName pn ? pn.Value.TrimStart('/') : null);
+                if (string.IsNullOrEmpty(key)) continue;
+                if (ExtractDestArray(ResolveSharpItem(namesArr.Elements[i + 1])) is PdfArray da)
+                    dests[key] = da;
+            }
+        }
+        if (ResolveSharpItem(node.Elements["/Kids"]) is PdfArray kidsArr)
+        {
+            for (int i = 0; i < kidsArr.Elements.Count; i++)
+            {
+                if (ResolveSharpItem(kidsArr.Elements[i]) is PdfDictionary kid)
+                    CollectNameTreeDests(kid, dests, depth + 1);
+            }
+        }
+    }
+
+    private static bool TryResolveDestItem(
+        PdfDocument doc,
+        PdfEngine engine,
+        PdfItem? rawDest,
+        Func<Dictionary<string, PdfArray>> getNamedDests,
+        out int pageIndex,
+        out double targetY)
+    {
+        pageIndex = -1;
+        targetY = double.NaN;
+        PdfItem? item = ResolveSharpItem(rawDest);
+        if (item is null) return false;
+
+        if (item is PdfString ps || item is PdfName pn)
+        {
+            string name = item is PdfString s ? s.Value : ((PdfName)item).Value.TrimStart('/');
+            if (string.IsNullOrWhiteSpace(name)) return false;
+
+            // Fast native PDFium lookup first
+            (int pNative, double yNative) = engine.TryResolveNamedDestViaPdfium(name);
+            if (pNative >= 0 && pNative < doc.PageCount)
+            {
+                pageIndex = pNative;
+                targetY = yNative;
+                return true;
+            }
+
+            Dictionary<string, PdfArray> map = getNamedDests();
+            if (map.TryGetValue(name, out PdfArray? mappedArr))
+                return TryParseDestArray(doc, mappedArr, out pageIndex, out targetY);
+            return false;
+        }
+
+        if (ExtractDestArray(item) is PdfArray arr)
+            return TryParseDestArray(doc, arr, out pageIndex, out targetY);
+        return false;
+    }
+
+    private static bool TryParseDestArray(PdfDocument doc, PdfArray destArr, out int pageIndex, out double targetY)
+    {
+        pageIndex = -1;
+        targetY = double.NaN;
+        if (destArr.Elements.Count == 0) return false;
+
+        PdfItem first = destArr.Elements[0];
+        if (first is PdfSharp.Pdf.Advanced.PdfReference pref)
+        {
+            for (int p = 0; p < doc.PageCount; p++)
+            {
+                if (ReferenceEquals(doc.Pages[p], pref.Value) || (doc.Pages[p].Reference is { } pageRef && pref.ObjectID == pageRef.ObjectID))
+                {
+                    pageIndex = p;
+                    break;
+                }
+            }
+        }
+        else if (first is PdfInteger pi)
+        {
+            pageIndex = Math.Clamp(pi.Value, 0, Math.Max(0, doc.PageCount - 1));
+        }
+
+        if (pageIndex < 0) return false;
+
+        // Parse optional Y coordinate from /XYZ [page /XYZ left top zoom], /FitH [page /FitH top], /FitBH [page /FitBH top]
+        if (destArr.Elements.Count >= 2 && destArr.Elements[1] is PdfName modeName)
+        {
+            string m = modeName.Value;
+            if (string.Equals(m, "/XYZ", StringComparison.Ordinal) && destArr.Elements.Count >= 4)
+            {
+                if (destArr.Elements[3] is PdfReal pr) targetY = pr.Value;
+                else if (destArr.Elements[3] is PdfInteger py) targetY = py.Value;
+            }
+            else if ((string.Equals(m, "/FitH", StringComparison.Ordinal) || string.Equals(m, "/FitBH", StringComparison.Ordinal)) && destArr.Elements.Count >= 3)
+            {
+                if (destArr.Elements[2] is PdfReal pr) targetY = pr.Value;
+                else if (destArr.Elements[2] is PdfInteger py) targetY = py.Value;
+            }
+        }
+        return true;
+    }
+
+    private static string ExtractPdfStringOrStreamText(PdfItem? item)
+    {
+        if (item is PdfString ps) return ps.Value ?? string.Empty;
+        if (item is PdfDictionary d && d.Stream?.Value is byte[] raw && raw.Length > 0)
+        {
+            try
+            {
+                byte[] unzipped = d.Stream.TryUncompress() ? (d.Stream.Value ?? raw) : raw;
+                return unzipped.Length >= 2 && unzipped[0] == 0xFE && unzipped[1] == 0xFF
+                    ? Encoding.BigEndianUnicode.GetString(unzipped, 2, unzipped.Length - 2)
+                    : Encoding.UTF8.GetString(unzipped);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Links", "Could not decode /JS stream text", ex.Message);
+            }
+        }
+        return string.Empty;
+    }
+
+    private static bool TryParseSafeJsNavigation(
+        string js,
+        int pageCount,
+        int currentPageIndex,
+        PdfEngine engine,
+        Func<Dictionary<string, PdfArray>> getNamedDests,
+        out int targetPage,
+        out double targetY,
+        out string? url)
+    {
+        targetPage = -1;
+        targetY = double.NaN;
+        url = null;
+
+        // 1. this.pageNum = N (0-based in Acrobat JS)
+        var mPage = System.Text.RegularExpressions.Regex.Match(js, @"\bpageNum\s*=\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(150));
+        if (mPage.Success && int.TryParse(mPage.Groups[1].Value, out int p0) && p0 >= 0 && p0 < pageCount)
+        {
+            targetPage = p0;
+            return true;
+        }
+        // 2. this.pageNum++ / this.pageNum--
+        if (System.Text.RegularExpressions.Regex.IsMatch(js, @"\bpageNum\s*\+\+", System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(150)))
+        {
+            targetPage = Math.Min(pageCount - 1, currentPageIndex + 1);
+            return true;
+        }
+        if (System.Text.RegularExpressions.Regex.IsMatch(js, @"\bpageNum\s*--", System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(150)))
+        {
+            targetPage = Math.Max(0, currentPageIndex - 1);
+            return true;
+        }
+        // 3. gotoNamedDest("DestName")
+        var mDest = System.Text.RegularExpressions.Regex.Match(js, @"gotoNamedDest\s*\(\s*['""]([^'""]+)['""]\s*\)", System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(150));
+        if (mDest.Success)
+        {
+            string dn = mDest.Groups[1].Value;
+            (int pNative, double yNative) = engine.TryResolveNamedDestViaPdfium(dn);
+            if (pNative >= 0 && pNative < pageCount)
+            {
+                targetPage = pNative;
+                targetY = yNative;
+                return true;
+            }
+            if (getNamedDests().TryGetValue(dn, out PdfArray? da) && da.Elements.Count > 0 && da.Elements[0] is PdfInteger pi)
+            {
+                targetPage = Math.Clamp(pi.Value, 0, pageCount - 1);
+                return true;
+            }
+        }
+        // 4. app.launchURL("https://...")
+        var mUrl = System.Text.RegularExpressions.Regex.Match(js, @"launchURL\s*\(\s*['""](https?://[^'""]+)['""]", System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(150));
+        if (mUrl.Success)
+        {
+            url = mUrl.Groups[1].Value.Trim();
+            return true;
+        }
+        return false;
     }
 
     public static byte[] AddPageLink(
@@ -987,7 +1416,7 @@ public static partial class PdfOperations
         return output;
     }
 
-    private static byte[] SaveSharpToBytes(PdfDocument doc)
+    internal static byte[] SaveSharpToBytes(PdfDocument doc)
     {
         using var ms = new MemoryStream();
         doc.Save(ms, closeStream: false);

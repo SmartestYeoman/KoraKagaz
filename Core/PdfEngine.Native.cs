@@ -20,13 +20,11 @@ internal static class PdfiumNative
     public static extern void FPDF_InitLibrary();
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDF_DestroyLibrary();
-
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern uint FPDF_GetLastError();
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDF_LoadMemDocument(IntPtr dataBuf, int size, [MarshalAs(UnmanagedType.LPUTF8Str)] string? password);
+    [DllImport(Dll, EntryPoint = "FPDF_LoadMemDocument", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDF_LoadMemDocument_Raw(IntPtr dataBuf, int size, [MarshalAs(UnmanagedType.LPUTF8Str)] string? password);
+    public static IntPtr FPDF_LoadMemDocument(IntPtr dataBuf, int size, string? password) { IntPtr h = FPDF_LoadMemDocument_Raw(dataBuf, size, password); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumDocAcquire(); return h; }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     public delegate int GetBlockCallback(IntPtr param, uint position, IntPtr pBuf, uint size);
@@ -39,11 +37,13 @@ internal static class PdfiumNative
         public IntPtr Param;
     }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDF_LoadCustomDocument(IntPtr pFileAccess, [MarshalAs(UnmanagedType.LPUTF8Str)] string? password);
+    [DllImport(Dll, EntryPoint = "FPDF_LoadCustomDocument", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDF_LoadCustomDocument_Raw(IntPtr pFileAccess, [MarshalAs(UnmanagedType.LPUTF8Str)] string? password);
+    public static IntPtr FPDF_LoadCustomDocument(IntPtr pFileAccess, string? password) { IntPtr h = FPDF_LoadCustomDocument_Raw(pFileAccess, password); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumDocAcquire(); return h; }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDF_CloseDocument(IntPtr document);
+    [DllImport(Dll, EntryPoint = "FPDF_CloseDocument", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDF_CloseDocument_Raw(IntPtr document);
+    public static void FPDF_CloseDocument(IntPtr document) { if (document == IntPtr.Zero) return; FPDF_CloseDocument_Raw(document); NativeResourceTracker.OnPdfiumDocRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDF_GetSecurityHandlerRevision(IntPtr document);
@@ -57,11 +57,13 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDF_GetPageSizeByIndex(IntPtr document, int pageIndex, out double width, out double height);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDF_LoadPage(IntPtr document, int pageIndex);
+    [DllImport(Dll, EntryPoint = "FPDF_LoadPage", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDF_LoadPage_Raw(IntPtr document, int pageIndex);
+    public static IntPtr FPDF_LoadPage(IntPtr document, int pageIndex) { IntPtr h = FPDF_LoadPage_Raw(document, pageIndex); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumPageAcquire(); return h; }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDF_ClosePage(IntPtr page);
+    [DllImport(Dll, EntryPoint = "FPDF_ClosePage", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDF_ClosePage_Raw(IntPtr page);
+    public static void FPDF_ClosePage(IntPtr page) { if (page == IntPtr.Zero) return; FPDF_ClosePage_Raw(page); NativeResourceTracker.OnPdfiumPageRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern double FPDF_GetPageWidth(IntPtr page);
@@ -69,14 +71,35 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern double FPDF_GetPageHeight(IntPtr page);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFBitmap_Create(int width, int height, int alpha);
+    [DllImport(Dll, EntryPoint = "FPDFBitmap_Create", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFBitmap_Create_Raw(int width, int height, int alpha);
+    public static IntPtr FPDFBitmap_Create(int width, int height, int alpha) { IntPtr h = FPDFBitmap_Create_Raw(width, height, alpha); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumBitmapAcquire(); return h; }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void FPDFBitmap_FillRect(IntPtr bitmap, int left, int top, int width, int height, uint color);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void FPDF_RenderPageBitmap(IntPtr bitmap, IntPtr page, int startX, int startY, int sizeX, int sizeY, int rotate, int flags);
+
+    // Drawing in steps (fpdf_progressive.h): PDFium asks between two steps whether it should stop
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate int NeedToPauseNow(IntPtr pause);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IFSDK_PAUSE { public int Version; public IntPtr NeedToPauseNow; public IntPtr User; }
+
+    public const int FPDF_RENDER_TOBECONTINUED = 1;
+    public const int FPDF_RENDER_DONE = 2;
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int FPDF_RenderPageBitmap_Start(IntPtr bitmap, IntPtr page, int startX, int startY, int sizeX, int sizeY, int rotate, int flags, ref IFSDK_PAUSE pause);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void FPDF_RenderPage_Close(IntPtr page);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDF_PageToDevice(IntPtr page, int startX, int startY, int sizeX, int sizeY, int rotate, double pageX, double pageY, out int deviceX, out int deviceY);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFBitmap_GetBuffer(IntPtr bitmap);
@@ -93,17 +116,23 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDFBitmap_GetFormat(IntPtr bitmap);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDFBitmap_Destroy(IntPtr bitmap);
+    [DllImport(Dll, EntryPoint = "FPDFBitmap_Destroy", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDFBitmap_Destroy_Raw(IntPtr bitmap);
+    public static void FPDFBitmap_Destroy(IntPtr bitmap) { if (bitmap == IntPtr.Zero) return; FPDFBitmap_Destroy_Raw(bitmap); NativeResourceTracker.OnPdfiumBitmapRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void FPDF_DeviceToPage(IntPtr page, int startX, int startY, int sizeX, int sizeY, int rotate, int deviceX, int deviceY, out double pageX, out double pageY);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFText_LoadPage(IntPtr page);
+    [DllImport(Dll, EntryPoint = "FPDFText_LoadPage", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFText_LoadPage_Raw(IntPtr page);
+    public static IntPtr FPDFText_LoadPage(IntPtr page) { IntPtr h = FPDFText_LoadPage_Raw(page); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumTextPageAcquire(); return h; }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDFText_ClosePage(IntPtr textPage);
+    [DllImport(Dll, EntryPoint = "FPDFText_GetCharAngle", CallingConvention = CallingConvention.Cdecl)]
+    public static extern float FPDFText_GetCharAngle(IntPtr textPage, int index);
+
+    [DllImport(Dll, EntryPoint = "FPDFText_ClosePage", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDFText_ClosePage_Raw(IntPtr textPage);
+    public static void FPDFText_ClosePage(IntPtr textPage) { if (textPage == IntPtr.Zero) return; FPDFText_ClosePage_Raw(textPage); NativeResourceTracker.OnPdfiumTextPageRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDFText_CountChars(IntPtr textPage);
@@ -186,7 +215,38 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDFDest_GetDestPageIndex(IntPtr document, IntPtr dest);
 
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFDest_GetLocationInPage(
+        IntPtr dest,
+        [MarshalAs(UnmanagedType.Bool)] out bool hasXVal,
+        [MarshalAs(UnmanagedType.Bool)] out bool hasYVal,
+        [MarshalAs(UnmanagedType.Bool)] out bool hasZoomVal,
+        out float x,
+        out float y,
+        out float zoom);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr FPDF_GetNamedDestByName(IntPtr document, [MarshalAs(UnmanagedType.LPStr)] string name);
+
     // --- Native Lossless Document Creation, Import & Save (fpdf_ppo.h, fpdf_save.h) ---
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDF_GetPageBoundingBox(IntPtr page, out FS_RECTF rect);
+
+    /// <summary>The area an object is cut to. Belongs to the object and is not closed.</summary>
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr FPDFPageObj_GetClipPath(IntPtr pageObject);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int FPDFClipPath_CountPaths(IntPtr clipPath);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int FPDFClipPath_CountPathSegments(IntPtr clipPath, int pathIndex);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr FPDFClipPath_GetPathSegment(IntPtr clipPath, int pathIndex, int segmentIndex);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FS_RECTF
@@ -243,8 +303,9 @@ internal static class PdfiumNative
     public const int FPDF_ANNOT_APPEARANCEMODE_NORMAL = 0;
     public const int FPDF_FILLMODE_ALTERNATE = 1;
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDF_CreateNewDocument();
+    [DllImport(Dll, EntryPoint = "FPDF_CreateNewDocument", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDF_CreateNewDocument_Raw();
+    public static IntPtr FPDF_CreateNewDocument() { IntPtr h = FPDF_CreateNewDocument_Raw(); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumDocAcquire(); return h; }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -276,6 +337,14 @@ internal static class PdfiumNative
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFPageObj_CreateNewPath(float x, float y);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFPath_MoveTo(IntPtr path, float x, float y);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFPath_BezierTo(IntPtr path, float x1, float y1, float x2, float y2, float x3, float y3);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -312,15 +381,17 @@ internal static class PdfiumNative
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FPDFPath_SetDrawMode(IntPtr path, int fillmode, [MarshalAs(UnmanagedType.Bool)] bool stroke);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFText_LoadStandardFont(IntPtr document, [MarshalAs(UnmanagedType.LPStr)] string font);
+    [DllImport(Dll, EntryPoint = "FPDFText_LoadStandardFont", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFText_LoadStandardFont_Raw(IntPtr document, [MarshalAs(UnmanagedType.LPStr)] string font);
+    public static IntPtr FPDFText_LoadStandardFont(IntPtr document, string font) { IntPtr h = FPDFText_LoadStandardFont_Raw(document, font); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumFontAcquire(); return h; }
 
     public const int FPDF_FONT_TYPE1 = 1;
     public const int FPDF_FONT_TRUETYPE = 2;
     public const int FPDF_PAGEOBJ_TEXT = 1;
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFText_LoadFont(IntPtr document, byte[] data, uint size, int fontType, [MarshalAs(UnmanagedType.Bool)] bool cid);
+    [DllImport(Dll, EntryPoint = "FPDFText_LoadFont", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFText_LoadFont_Raw(IntPtr document, byte[] data, uint size, int fontType, [MarshalAs(UnmanagedType.Bool)] bool cid);
+    public static IntPtr FPDFText_LoadFont(IntPtr document, byte[] data, uint size, int fontType, bool cid) { IntPtr h = FPDFText_LoadFont_Raw(document, data, size, fontType, cid); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumFontAcquire(); return h; }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -337,7 +408,12 @@ internal static class PdfiumNative
     public static extern uint FPDFTextObj_GetText(IntPtr textObject, IntPtr textPage, [Out] ushort[]? buffer, uint length);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDFFont_Close(IntPtr font);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFFont_GetGlyphWidth(IntPtr font, uint glyph, float fontSize, out float width);
+
+    [DllImport(Dll, EntryPoint = "FPDFFont_Close", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDFFont_Close_Raw(IntPtr font);
+    public static void FPDFFont_Close(IntPtr font) { if (font == IntPtr.Zero) return; FPDFFont_Close_Raw(font); NativeResourceTracker.OnPdfiumFontRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFPageObj_CreateTextObj(IntPtr document, IntPtr font, float fontSize);
@@ -398,6 +474,7 @@ internal static class PdfiumNative
     public const int FPDF_FORMFLAG_READONLY = 1 << 0;
     public const int FPDF_FORMFLAG_TEXT_MULTILINE = 1 << 12;
     public const int FPDF_PAGEOBJ_IMAGE = 3;
+    public const int FPDF_PAGEOBJ_SHADING = 4;
 
     // Size=512 (zero-initialized) safely covers full PDFium v161+ FPDF_FORMFILLINFO (v1 + v2/XFA callback slots)
     [StructLayout(LayoutKind.Explicit, Size = 512)]
@@ -409,11 +486,13 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDF_GetFormType(IntPtr document);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFDOC_InitFormFillEnvironment(IntPtr document, IntPtr formInfo);
+    [DllImport(Dll, EntryPoint = "FPDFDOC_InitFormFillEnvironment", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFDOC_InitFormFillEnvironment_Raw(IntPtr document, IntPtr formInfo);
+    public static IntPtr FPDFDOC_InitFormFillEnvironment(IntPtr document, IntPtr formInfo) { IntPtr h = FPDFDOC_InitFormFillEnvironment_Raw(document, formInfo); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumFormAcquire(); return h; }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDFDOC_ExitFormFillEnvironment(IntPtr hHandle);
+    [DllImport(Dll, EntryPoint = "FPDFDOC_ExitFormFillEnvironment", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDFDOC_ExitFormFillEnvironment_Raw(IntPtr hHandle);
+    public static void FPDFDOC_ExitFormFillEnvironment(IntPtr hHandle) { if (hHandle == IntPtr.Zero) return; FPDFDOC_ExitFormFillEnvironment_Raw(hHandle); NativeResourceTracker.OnPdfiumFormRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void FORM_OnAfterLoadPage(IntPtr page, IntPtr hHandle);
@@ -490,11 +569,13 @@ internal static class PdfiumNative
     public const int FPDFBitmap_BGRx = 3;
     public const int FPDFBitmap_BGRA = 4;
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFImageObj_GetRenderedBitmap(IntPtr document, IntPtr page, IntPtr image_object);
+    [DllImport(Dll, EntryPoint = "FPDFImageObj_GetRenderedBitmap", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFImageObj_GetRenderedBitmap_Raw(IntPtr document, IntPtr page, IntPtr image_object);
+    public static IntPtr FPDFImageObj_GetRenderedBitmap(IntPtr document, IntPtr page, IntPtr image_object) { IntPtr h = FPDFImageObj_GetRenderedBitmap_Raw(document, page, image_object); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumBitmapAcquire(); return h; }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFImageObj_GetBitmap(IntPtr image_object);
+    [DllImport(Dll, EntryPoint = "FPDFImageObj_GetBitmap", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFImageObj_GetBitmap_Raw(IntPtr image_object);
+    public static IntPtr FPDFImageObj_GetBitmap(IntPtr image_object) { IntPtr h = FPDFImageObj_GetBitmap_Raw(image_object); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumBitmapAcquire(); return h; }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -517,13 +598,19 @@ internal static class PdfiumNative
     public static extern int FPDFPage_GetAnnotCount(IntPtr page);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFPage_GetAnnot(IntPtr page, int index);
+    public static extern int FPDFAnnot_GetFlags(IntPtr annot);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFPage_CreateAnnot(IntPtr page, int subtype);
+    [DllImport(Dll, EntryPoint = "FPDFPage_GetAnnot", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFPage_GetAnnot_Raw(IntPtr page, int index);
+    public static IntPtr FPDFPage_GetAnnot(IntPtr page, int index) { IntPtr h = FPDFPage_GetAnnot_Raw(page, index); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumAnnotAcquire(); return h; }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void FPDFPage_CloseAnnot(IntPtr annot);
+    [DllImport(Dll, EntryPoint = "FPDFPage_CreateAnnot", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFPage_CreateAnnot_Raw(IntPtr page, int subtype);
+    public static IntPtr FPDFPage_CreateAnnot(IntPtr page, int subtype) { IntPtr h = FPDFPage_CreateAnnot_Raw(page, subtype); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumAnnotAcquire(); return h; }
+
+    [DllImport(Dll, EntryPoint = "FPDFPage_CloseAnnot", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void FPDFPage_CloseAnnot_Raw(IntPtr annot);
+    public static void FPDFPage_CloseAnnot(IntPtr annot) { if (annot == IntPtr.Zero) return; FPDFPage_CloseAnnot_Raw(annot); NativeResourceTracker.OnPdfiumAnnotRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -625,6 +712,13 @@ internal static class PdfiumNative
     public const int FPDF_TEXTRENDERMODE_FILL_STROKE = 2;
     public const int FPDF_TEXTRENDERMODE_INVISIBLE = 3;
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FPDF_IMAGEOBJ_METADATA { public uint Width, Height; public float HorizontalDpi, VerticalDpi; public uint BitsPerPixel; public int ColorSpace, MarkedContentId; }
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFImageObj_GetImageMetadata(IntPtr imageObject, IntPtr page, out FPDF_IMAGEOBJ_METADATA metadata);
+
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFTextObj_GetFont(IntPtr textObject);
 
@@ -697,6 +791,22 @@ internal static class PdfiumNative
             F = m1.E * m2.B + m1.F * m2.D + m2.F
         };
     }
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint FPDF_GetPageLabel(IntPtr document, int pageIndex, [Out] byte[]? buffer, uint size);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int FPDFDoc_GetAttachmentCount(IntPtr document);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr FPDFDoc_GetAttachment(IntPtr document, int index);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint FPDFAttachment_GetName(IntPtr attachment, [Out] byte[]? buffer, uint size);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFAttachment_GetFile(IntPtr attachment, [Out] byte[]? buffer, uint size, out uint needed);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDFPage_CountObjects(IntPtr page);
@@ -779,5 +889,15 @@ internal static class PdfiumNative
     public static extern uint FPDFAction_GetURIPath(IntPtr document, IntPtr action, [Out] byte[]? buffer, uint buflen);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern IntPtr FPDFPage_New(IntPtr document, int pageIndex, double width, double height);
+    public static extern IntPtr FPDF_NewXObjectFromPage(IntPtr dest, IntPtr source, int pageIndex);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void FPDF_CloseXObject(IntPtr xobject);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr FPDF_NewFormObjectFromXObject(IntPtr xobject);
+
+    [DllImport(Dll, EntryPoint = "FPDFPage_New", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr FPDFPage_New_Raw(IntPtr document, int pageIndex, double width, double height);
+    public static IntPtr FPDFPage_New(IntPtr document, int pageIndex, double width, double height) { IntPtr h = FPDFPage_New_Raw(document, pageIndex, width, height); if (h != IntPtr.Zero) NativeResourceTracker.OnPdfiumPageAcquire(); return h; }
 }

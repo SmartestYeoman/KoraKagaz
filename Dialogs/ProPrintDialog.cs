@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Printing;
 using System.Windows;
@@ -109,7 +108,7 @@ public sealed class PrintPreviewDialog : FluentWindow
 
         Style? segStyle = TryFindResource("ProPrintCardToggle") as Style;
 
-        Grid body = DialogChrome.CreateShell(this, $"Pro Print Studio — {engine.FileName}", 1000, 696, resizable: true);
+        Grid body = DialogChrome.CreateShell(this, $"Print — {engine.FileName}", 1060, 680, resizable: true, iconKey: "print");
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -127,8 +126,8 @@ public sealed class PrintPreviewDialog : FluentWindow
             BorderThickness = new Thickness(1),
             Padding = new Thickness(10)
         };
-        previewCard.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
-        previewCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        previewCard.SetResourceReference(Border.BackgroundProperty, "KoraKagazSurfaceBrush");
+        previewCard.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
 
         var prevGrid = new Grid();
         prevGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -159,8 +158,8 @@ public sealed class PrintPreviewDialog : FluentWindow
         _zoomFitBtn = MakeStageToggle("Fit", "Fit sheet automatically to the preview window", true);
         _zoom150Btn = MakeStageToggle("150%", "Zoom preview to 150%");
         _zoom200Btn = MakeStageToggle("200%", "Zoom preview to 200%");
-        _guidesToggle = MakeStageToggle("Guides", "Show printable margin, binding gutter & 2-hole punch clearance", true);
-        _readingViewToggle = MakeStageToggle("Un-flip Back", "Temporarily rotate Short-Edge Back upright for easier reading (physical printer still prints 180° inverted)", false);
+        _guidesToggle = MakeStageToggle("Guides", "Shows the margin of the printer and the space for binding", true);
+        _readingViewToggle = MakeStageToggle("Turn Back Side", "Shows the back side upright here. The print stays as it is.", false);
 
         stageRight.Children.Add(_zoomFitBtn);
         stageRight.Children.Add(_zoom150Btn);
@@ -190,8 +189,8 @@ public sealed class PrintPreviewDialog : FluentWindow
             BorderThickness = new Thickness(1),
             ClipToBounds = true
         };
-        stageFrame.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorBaseBrush");
-        stageFrame.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        stageFrame.SetResourceReference(Border.BackgroundProperty, "KoraKagazCanvasBrush");
+        stageFrame.SetResourceReference(Border.BorderBrushProperty, "KoraKagazBorderBrush");
 
         _previewScroll = new ScrollViewer
         {
@@ -215,8 +214,8 @@ public sealed class PrintPreviewDialog : FluentWindow
 
         // Sheet Prev / Next Navigation
         var navRow = new DockPanel { Margin = new Thickness(0, 4, 0, 3) };
-        _prevSheetBtn = new Button { Content = "Prev Sheet", Padding = new Thickness(12, 4, 12, 4), FontSize = 11.5 };
-        _nextSheetBtn = new Button { Content = "Next Sheet", Padding = new Thickness(12, 4, 12, 4), FontSize = 11.5 };
+        _prevSheetBtn = new Button { Content = "Prev Sheet", Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
+        _nextSheetBtn = new Button { Content = "Next Sheet", Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
         DockPanel.SetDock(_prevSheetBtn, Dock.Left);
         DockPanel.SetDock(_nextSheetBtn, Dock.Right);
         _sheetLabel = new TextBlock
@@ -235,7 +234,7 @@ public sealed class PrintPreviewDialog : FluentWindow
 
         _summaryText = new TextBlock
         {
-            Text = "Preparing crisp print preview...",
+            Text = "Preparing the preview...",
             FontSize = 11.5,
             Opacity = 0.78,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -276,8 +275,8 @@ public sealed class PrintPreviewDialog : FluentWindow
             return tb;
         }
 
-        _tabSetupBtn = MakeSegBtn("Print Setup", true);
-        _tabLayoutBtn = MakeSegBtn("Layout & Finishing", false);
+        _tabSetupBtn = MakeSegBtn("Printer and Pages", true);
+        _tabLayoutBtn = MakeSegBtn("Layout", false);
         Grid.SetColumn(_tabSetupBtn, 0);
         Grid.SetColumn(_tabLayoutBtn, 2);
         tabStrip.Children.Add(_tabSetupBtn);
@@ -308,11 +307,12 @@ public sealed class PrintPreviewDialog : FluentWindow
         statusRow.Children.Add(_printerStatusText);
         DockPanel.SetDock(statusRow, Dock.Right);
         prHdr.Children.Add(statusRow);
-        prHdr.Children.Add(new TextBlock { Text = "Destination Printer:", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        prHdr.Children.Add(new TextBlock { Text = "Printer", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         _tabSetupPane.Children.Add(prHdr);
 
         _printerCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 6) };
-        _printerCombo.Items.Add("Loading installed printers...");
+        System.Windows.Automation.AutomationProperties.SetName(_printerCombo, "Printer");
+        _printerCombo.Items.Add("Looking for printers...");
         _printerCombo.SelectedIndex = 0;
         _tabSetupPane.Children.Add(_printerCombo);
 
@@ -323,9 +323,9 @@ public sealed class PrintPreviewDialog : FluentWindow
         prActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         prActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var addPrinterBtn = new Button { Content = "+ Add Printer", Padding = new Thickness(6, 4, 6, 4), FontSize = 11.5, ToolTip = "Open Windows Printers & Scanners to install a USB, Wi-Fi or network printer" };
-        var refreshPrintersBtn = new Button { Content = "Refresh", Padding = new Thickness(6, 4, 6, 4), FontSize = 11.5, ToolTip = "Re-scan installed printers & live status" };
-        var driverPropsBtn = new Button { Content = "Properties...", Padding = new Thickness(6, 4, 6, 4), FontSize = 11.5, ToolTip = "Open native Windows printer driver preferences" };
+        var addPrinterBtn = new Button { Content = "+ Add Printer", ToolTip = "Opens the printer settings of Windows", Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
+        var refreshPrintersBtn = new Button { Content = "Refresh", ToolTip = "Look for printers again", Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
+        var driverPropsBtn = new Button { Content = "Properties...", ToolTip = "Settings of the printer itself", Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
         Grid.SetColumn(addPrinterBtn, 0);
         Grid.SetColumn(refreshPrintersBtn, 2);
         Grid.SetColumn(driverPropsBtn, 4);
@@ -335,7 +335,7 @@ public sealed class PrintPreviewDialog : FluentWindow
         _tabSetupPane.Children.Add(prActions);
 
         // Pages & Order
-        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Pages & Print Order:"));
+        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Pages"));
         var rangeRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
         _rbAll = new RadioButton { Content = $"All (1-{engine.PageCount})", IsChecked = true, Margin = new Thickness(0, 0, 10, 3) };
         _rbCurrent = new RadioButton { Content = $"Current ({_currentPage1Based})", Margin = new Thickness(0, 0, 10, 3) };
@@ -351,8 +351,9 @@ public sealed class PrintPreviewDialog : FluentWindow
         rangeInputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(142) });
 
         _customRangeBox = new TextBox { Text = $"1-{engine.PageCount}" };
+        DialogChrome.SayIfNoPages(_customRangeBox, () => engine.PageCount);
         _subsetCombo = new ComboBox();
-        _subsetCombo.Items.Add("All in range");
+        _subsetCombo.Items.Add("All of these");
         _subsetCombo.Items.Add("Odd pages");
         _subsetCombo.Items.Add("Even pages");
         _subsetCombo.SelectedIndex = 0;
@@ -368,7 +369,7 @@ public sealed class PrintPreviewDialog : FluentWindow
         cpPaperGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         cpPaperGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _copiesBox = new TextBox { Text = "1" };
+        _copiesBox = new TextBox { Text = "1" }.NumberOnly(1, 99, whole: true);
         _paperCombo = new ComboBox();
         _paperCombo.Items.Add("A4 (210 × 297 mm)");
         _paperCombo.Items.Add("Letter (8.5 × 11 in)");
@@ -378,8 +379,8 @@ public sealed class PrintPreviewDialog : FluentWindow
         _paperCombo.Items.Add("A5 (148 × 210 mm)");
         _paperCombo.SelectedIndex = 0;
 
-        var fCopies = MakeField("Copies:", _copiesBox, 0);
-        var fPaper = MakeField("Paper Size:", _paperCombo, 0);
+        var fCopies = MakeField("Copies", _copiesBox, 0);
+        var fPaper = MakeField("Paper", _paperCombo, 0);
         Grid.SetColumn(fCopies, 0);
         Grid.SetColumn(fPaper, 2);
         cpPaperGrid.Children.Add(fCopies);
@@ -388,13 +389,13 @@ public sealed class PrintPreviewDialog : FluentWindow
 
         var orderOptsRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
         _chkCollate = new CheckBox { Content = "Collate", IsChecked = true, Margin = new Thickness(0, 0, 14, 0) };
-        _chkReverse = new CheckBox { Content = "Reverse print order" };
+        _chkReverse = new CheckBox { Content = "Last page first" };
         orderOptsRow.Children.Add(_chkCollate);
         orderOptsRow.Children.Add(_chkReverse);
         _tabSetupPane.Children.Add(orderOptsRow);
 
         // Orientation Segmented Buttons (1-click visual sheet rotation!)
-        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Page Direction / Orientation:"));
+        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Direction"));
         var orientGrid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
         orientGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         orientGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
@@ -402,9 +403,9 @@ public sealed class PrintPreviewDialog : FluentWindow
         orientGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         orientGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _orientAutoBtn = MakeSegBtn("Auto", true, "Match each PDF page's orientation automatically");
-        _orientPortBtn = MakeSegBtn("Portrait", false, "Force vertical tall paper orientation");
-        _orientLandBtn = MakeSegBtn("Landscape", false, "Force horizontal wide paper orientation");
+        _orientAutoBtn = MakeSegBtn("Auto", true, "As each page is");
+        _orientPortBtn = MakeSegBtn("Portrait", false, "All pages upright");
+        _orientLandBtn = MakeSegBtn("Landscape", false, "All pages wide");
         Grid.SetColumn(_orientAutoBtn, 0);
         Grid.SetColumn(_orientPortBtn, 2);
         Grid.SetColumn(_orientLandBtn, 4);
@@ -414,7 +415,7 @@ public sealed class PrintPreviewDialog : FluentWindow
         _tabSetupPane.Children.Add(orientGrid);
 
         // Two-Sided (Duplex) Visual Cards
-        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Two-Sided (Duplex) & Binding Flip:"));
+        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Both sides"));
         var dupGrid = new Grid { Margin = new Thickness(0, 0, 0, 4) };
         dupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         dupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
@@ -448,14 +449,14 @@ public sealed class PrintPreviewDialog : FluentWindow
 
         _chkManualDuplex = new CheckBox
         {
-            Content = "Manual Duplex Wizard (for single-sided printers)",
+            Content = "Printer cannot do both sides: tell me when to turn the paper",
             FontSize = 11.5,
             Margin = new Thickness(0, 0, 0, 6)
         };
         _tabSetupPane.Children.Add(_chkManualDuplex);
 
         // Color & Ink Segmented Row
-        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Color & Ink Mode:"));
+        _tabSetupPane.Children.Add(DialogChrome.SectionLabel("Colour"));
         var colGrid = new Grid { Margin = new Thickness(0, 0, 0, 4) };
         colGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         colGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
@@ -463,9 +464,9 @@ public sealed class PrintPreviewDialog : FluentWindow
         colGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         colGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _colFullBtn = MakeSegBtn("Color", true, "Full original colors");
-        _colBwBtn = MakeSegBtn("Grayscale", false, "Crisp black & white");
-        _colTonerBtn = MakeSegBtn("Toner Saver", false, "Eco mode (~35% less ink on shaded headers)");
+        _colFullBtn = MakeSegBtn("Colour", true, "As in the PDF");
+        _colBwBtn = MakeSegBtn("Grayscale", false, "Black and white");
+        _colTonerBtn = MakeSegBtn("Toner Saver", false, "Prints shaded areas lighter to save ink");
         Grid.SetColumn(_colFullBtn, 0);
         Grid.SetColumn(_colBwBtn, 2);
         Grid.SetColumn(_colTonerBtn, 4);
@@ -477,22 +478,22 @@ public sealed class PrintPreviewDialog : FluentWindow
         // --- TAB 2: LAYOUT & FINISHING ---
         _tabLayoutPane = new StackPanel { Visibility = Visibility.Collapsed };
 
-        _tabLayoutPane.Children.Add(DialogChrome.SectionLabel("One-Click Pro Presets:"));
+        _tabLayoutPane.Children.Add(DialogChrome.SectionLabel("Quick choice"));
         var presetRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var presetFilingBtn = new Button { Content = "Office Filing (15mm Gutter)", Padding = new Thickness(8, 4, 8, 4), FontSize = 11, Margin = new Thickness(0, 0, 5, 4) };
-        var presetEcoBtn = new Button { Content = "Eco Draft (2-Up + Toner)", Padding = new Thickness(8, 4, 8, 4), FontSize = 11, Margin = new Thickness(0, 0, 5, 4) };
-        var presetBookletBtn = new Button { Content = "Folded Booklet", Padding = new Thickness(8, 4, 8, 4), FontSize = 11, Margin = new Thickness(0, 0, 0, 4) };
+        var presetFilingBtn = new Button { Content = "For a Binder", Margin = new Thickness(0, 0, 5, 4), Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
+        var presetEcoBtn = new Button { Content = "Save Paper and Ink", Margin = new Thickness(0, 0, 5, 4), Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
+        var presetBookletBtn = new Button { Content = "Booklet", Margin = new Thickness(0, 0, 0, 4), Style = DialogChrome.ButtonLook("AtelierSmallBtn") };
         presetRow.Children.Add(presetFilingBtn);
         presetRow.Children.Add(presetEcoBtn);
         presetRow.Children.Add(presetBookletBtn);
         _tabLayoutPane.Children.Add(presetRow);
 
         _layoutModeCombo = new ComboBox();
-        _layoutModeCombo.Items.Add("Standard (1 Page per Sheet)");
-        _layoutModeCombo.Items.Add("Multiple Pages per Sheet (N-Up Grid)");
-        _layoutModeCombo.Items.Add("Booklet (Folded Saddle-Stitch Imposition)");
+        _layoutModeCombo.Items.Add("One page on a sheet");
+        _layoutModeCombo.Items.Add("Several pages on a sheet");
+        _layoutModeCombo.Items.Add("Booklet to fold");
         _layoutModeCombo.SelectedIndex = 0;
-        _tabLayoutPane.Children.Add(MakeField("Sheet Layout Mode:", _layoutModeCombo, 8));
+        _tabLayoutPane.Children.Add(MakeField("Pages on a sheet", _layoutModeCombo, 8));
 
         _nupSettingsBox = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 8) };
         var nupGrid = new Grid();
@@ -501,42 +502,42 @@ public sealed class PrintPreviewDialog : FluentWindow
         nupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         _nupCountCombo = new ComboBox();
-        _nupCountCombo.Items.Add("2 pages / sheet");
-        _nupCountCombo.Items.Add("4 pages / sheet");
-        _nupCountCombo.Items.Add("6 pages / sheet");
-        _nupCountCombo.Items.Add("9 pages / sheet");
+        _nupCountCombo.Items.Add("2 pages");
+        _nupCountCombo.Items.Add("4 pages");
+        _nupCountCombo.Items.Add("6 pages");
+        _nupCountCombo.Items.Add("9 pages");
         _nupCountCombo.SelectedIndex = 0;
 
         _nupOrderCombo = new ComboBox();
-        _nupOrderCombo.Items.Add("Horizontal (L → R)");
-        _nupOrderCombo.Items.Add("Vertical (T → B)");
+        _nupOrderCombo.Items.Add("Row by row");
+        _nupOrderCombo.Items.Add("Column by column");
         _nupOrderCombo.SelectedIndex = 0;
 
-        var fNupCnt = MakeField("Pages / Sheet:", _nupCountCombo, 4);
-        var fNupOrd = MakeField("Grid Order:", _nupOrderCombo, 4);
+        var fNupCnt = MakeField("How many", _nupCountCombo, 4);
+        var fNupOrd = MakeField("Order", _nupOrderCombo, 4);
         Grid.SetColumn(fNupCnt, 0);
         Grid.SetColumn(fNupOrd, 2);
         nupGrid.Children.Add(fNupCnt);
         nupGrid.Children.Add(fNupOrd);
         _nupSettingsBox.Children.Add(nupGrid);
-        _chkBorders = new CheckBox { Content = "Draw crisp borders around mini-pages", IsChecked = true };
+        _chkBorders = new CheckBox { Content = "Frame around every page", IsChecked = true };
         _nupSettingsBox.Children.Add(_chkBorders);
         _tabLayoutPane.Children.Add(_nupSettingsBox);
 
         _scalingCombo = new ComboBox();
-        _scalingCombo.Items.Add("Fit to Printable Area");
-        _scalingCombo.Items.Add("Actual Size (100%)");
-        _scalingCombo.Items.Add("Shrink Oversized Pages");
-        _scalingCombo.Items.Add("Custom Scale %");
+        _scalingCombo.Items.Add("Fit to paper");
+        _scalingCombo.Items.Add("Actual size");
+        _scalingCombo.Items.Add("Shrink only pages that are too big");
+        _scalingCombo.Items.Add("Own size");
         _scalingCombo.SelectedIndex = 0;
-        _tabLayoutPane.Children.Add(MakeField("Page Scaling:", _scalingCombo, 8));
+        _tabLayoutPane.Children.Add(MakeField("Size", _scalingCombo, 8));
 
         _customScaleBox = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 8) };
         var csHdr = new DockPanel();
         _customScaleVal = new TextBlock { Text = "100%", FontSize = 11.5, FontWeight = FontWeights.SemiBold };
         DockPanel.SetDock(_customScaleVal, Dock.Right);
         csHdr.Children.Add(_customScaleVal);
-        csHdr.Children.Add(new TextBlock { Text = "Custom Scale (25% – 400%):", FontSize = 11.5, Opacity = 0.82 });
+        csHdr.Children.Add(new TextBlock { Text = "Own size (25% to 400%)", FontSize = 11.5, Opacity = 0.82 });
         _customScaleBox.Children.Add(csHdr);
         _customScaleSlider = new Slider { Minimum = 25, Maximum = 400, Value = 100, TickFrequency = 5, IsSnapToTickEnabled = true };
         _customScaleBox.Children.Add(_customScaleSlider);
@@ -546,22 +547,22 @@ public sealed class PrintPreviewDialog : FluentWindow
         _gutterVal = new TextBlock { Text = "0 mm", FontSize = 11.5, FontWeight = FontWeights.SemiBold };
         DockPanel.SetDock(_gutterVal, Dock.Right);
         gHdr.Children.Add(_gutterVal);
-        gHdr.Children.Add(new TextBlock { Text = "Binding / Punch-Hole Gutter Margin:", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Opacity = 0.85 });
+        gHdr.Children.Add(new TextBlock { Text = "Space for binding", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Opacity = 0.85 });
         _tabLayoutPane.Children.Add(gHdr);
 
         _gutterSlider = new Slider { Minimum = 0, Maximum = 30, Value = 0, TickFrequency = 5, IsSnapToTickEnabled = true, Margin = new Thickness(0, 2, 0, 6) };
         _tabLayoutPane.Children.Add(_gutterSlider);
 
         _gutterEdgeCombo = new ComboBox();
-        _gutterEdgeCombo.Items.Add("Left Edge (Alternates Left/Right in Duplex)");
-        _gutterEdgeCombo.Items.Add("Top Edge (Clipboard / Short-Edge Filing)");
+        _gutterEdgeCombo.Items.Add("Left (changes sides when printing both sides)");
+        _gutterEdgeCombo.Items.Add("Top");
         _gutterEdgeCombo.SelectedIndex = 0;
-        _tabLayoutPane.Children.Add(MakeField("Binding / Punch Edge:", _gutterEdgeCombo, 10));
+        _tabLayoutPane.Children.Add(MakeField("Binding at", _gutterEdgeCombo, 10));
 
-        _tabLayoutPane.Children.Add(DialogChrome.SectionLabel("Content & Finishing Marks:"));
-        _chkAnnotations = new CheckBox { Content = "Print Annotations & Markups (highlights, notes, stamps)", IsChecked = true, Margin = new Thickness(0, 0, 0, 5) };
-        _chkCropMarks = new CheckBox { Content = "Print Corner Crop / Trim Marks", IsChecked = false, Margin = new Thickness(0, 0, 0, 5) };
-        _chkPrintFooter = new CheckBox { Content = "Stamp Filename, Sheet # & Print Date Footer", IsChecked = false, Margin = new Thickness(0, 0, 0, 4) };
+        _tabLayoutPane.Children.Add(DialogChrome.SectionLabel("Also print"));
+        _chkAnnotations = new CheckBox { Content = "Notes, highlights and stamps", IsChecked = true, Margin = new Thickness(0, 0, 0, 5) };
+        _chkCropMarks = new CheckBox { Content = "Cutting marks at the corners", IsChecked = false, Margin = new Thickness(0, 0, 0, 5) };
+        _chkPrintFooter = new CheckBox { Content = "File name, sheet number and date at the bottom", IsChecked = false, Margin = new Thickness(0, 0, 0, 4) };
         _tabLayoutPane.Children.Add(_chkAnnotations);
         _tabLayoutPane.Children.Add(_chkCropMarks);
         _tabLayoutPane.Children.Add(_chkPrintFooter);
@@ -583,15 +584,17 @@ public sealed class PrintPreviewDialog : FluentWindow
         // ===================================================================
         var footer = new DockPanel { LastChildFill = false };
         var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        var sysBtn = new Button { Content = "System Print Dialog...", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
-        var savePdfBtn = new Button { Content = "Save Print PDF...", Padding = new Thickness(12, 6, 12, 6), ToolTip = "Export this exact imposed / duplex / booklet / gutter / toner-saver layout as a PDF" };
+        var sysBtn = new Button { Content = "Windows Print...", Margin = new Thickness(0, 0, 8, 0), Style = DialogChrome.ButtonLook("AtelierBtn") };
+        var savePdfBtn = new Button { Content = "Save as PDF...", ToolTip = "Saves exactly this layout as a PDF", Style = DialogChrome.ButtonLook("AtelierBtn") };
         leftBtns.Children.Add(sysBtn);
         leftBtns.Children.Add(savePdfBtn);
         DockPanel.SetDock(leftBtns, Dock.Left);
 
         var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-        var cancelBtn = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) };
-        var printBtn = new Button { Content = "Print", IsDefault = true, Padding = new Thickness(24, 6, 24, 6), FontWeight = FontWeights.SemiBold };
+        var cancelBtn = DialogChrome.SecondaryButton("Cancel", (_, _) => DialogResult = false, isCancel: true);
+        cancelBtn.Margin = new Thickness(0, 0, 8, 0);
+        var printBtn = DialogChrome.PrimaryButton("Print", (_, _) => Confirm(useSystemDialog: false));
+        printBtn.MinWidth = 96;
         rightBtns.Children.Add(cancelBtn);
         rightBtns.Children.Add(printBtn);
         DockPanel.SetDock(rightBtns, Dock.Right);
@@ -619,7 +622,11 @@ public sealed class PrintPreviewDialog : FluentWindow
 
         _printerCombo.SelectionChanged += (_, _) => _ = RefreshSelectedPrinterStatusAsync();
         addPrinterBtn.Click += (_, _) => OpenWindowsAddPrinter();
-        refreshPrintersBtn.Click += (_, _) => _ = PopulatePrintersAsync(keepSelection: true);
+        refreshPrintersBtn.Click += (_, _) => AsyncSafe.FireAndForget(async () =>
+        {
+            await PopulatePrintersAsync(keepSelection: true);
+            refreshPrintersBtn.SayFor2Seconds($"{_printerCombo.Items.Count} found");
+        }, "Print", "Look for printers");
         driverPropsBtn.Click += (_, _) => OpenPrinterDriverProperties();
 
         _rbAll.Checked += (_, _) => { _currentPhysicalSheet = 0; TriggerPreviewRefreshImmediate(); };
@@ -682,8 +689,7 @@ public sealed class PrintPreviewDialog : FluentWindow
         });
 
         sysBtn.Click += (_, _) => Confirm(useSystemDialog: true);
-        savePdfBtn.Click += async (_, _) => await ExportImposedPdfFromDialogAsync();
-        printBtn.Click += (_, _) => Confirm(useSystemDialog: false);
+        savePdfBtn.Click += (_, _) => AsyncSafe.FireAndForget(ExportImposedPdfFromDialogAsync, "Print", "Export imposed PDF");
 
         SyncConditionalVisibility();
         _suppressRefresh = false;
@@ -946,12 +952,13 @@ public sealed class PrintPreviewDialog : FluentWindow
                 if (q.IsOffline || q.IsInError || q.IsPaperJammed || q.IsOutOfPaper)
                     return (q.IsPaperJammed ? "Paper Jam" : q.IsOutOfPaper ? "Out of Paper" : "Offline / Attention", Color.FromRgb(239, 68, 68));
                 if (q.IsPaused)
-                    return ($"Paused • {jobs} job(s)", Color.FromRgb(245, 158, 11));
-                return (jobs > 0 ? $"Ready • {jobs} job(s)" : "Ready", Color.FromRgb(34, 197, 94));
+                    return ($"Paused • {Words.N(jobs, "job")}", Color.FromRgb(245, 158, 11));
+                return (jobs > 0 ? $"Ready • {Words.N(jobs, "job")}" : "Ready", Color.FromRgb(34, 197, 94));
             }
-            catch
+            catch (Exception ex)
             {
-                return ("Ready", Color.FromRgb(34, 197, 94));
+                AppLogger.Warn("Print", "Printer status query failed", ex.Message);
+                return ("Status unknown", Color.FromRgb(148, 163, 184));
             }
         }).ConfigureAwait(true);
 
@@ -966,11 +973,11 @@ public sealed class PrintPreviewDialog : FluentWindow
     {
         try
         {
-            Process.Start(new ProcessStartInfo { FileName = "ms-settings:printers", UseShellExecute = true });
+            Outside.Start(new ProcessStartInfo { FileName = "ms-settings:printers", UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Could not open Windows Printers & Scanners:\n{ex.Message}", "Add Printer", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, $"Could not open Windows Printers & Scanners:\n{ex.Plain()}", "Add Printer", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -989,11 +996,11 @@ public sealed class PrintPreviewDialog : FluentWindow
             psi.ArgumentList.Add("/e");
             psi.ArgumentList.Add("/n");
             psi.ArgumentList.Add(name);
-            Process.Start(psi);
+            Outside.Start(psi);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Could not open printer driver properties:\n{ex.Message}", "Printer Properties", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, $"Could not open printer driver properties:\n{ex.Plain()}", "Printer Properties", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -1012,7 +1019,7 @@ public sealed class PrintPreviewDialog : FluentWindow
         }
         catch (Exception ex)
         {
-            error = ex.Message;
+            error = ex.Plain();
             pages = [];
         }
 
@@ -1073,7 +1080,7 @@ public sealed class PrintPreviewDialog : FluentWindow
             _ => PrintColorMode.Color
         };
 
-        int copies = int.TryParse(_copiesBox.Text.Trim(), out int c) ? Math.Clamp(c, 1, 99) : 1;
+        int copies = Entries.TryWhole(_copiesBox.Text, out int c) ? Math.Clamp(c, 1, 99) : 1;
         int effDuplex = layoutMode == PrintLayoutMode.Booklet ? 1 : _duplexMode;
 
         return new PrintJobOptions(
@@ -1140,20 +1147,20 @@ public sealed class PrintPreviewDialog : FluentWindow
         _currentPhysicalSheet = Math.Clamp(_currentPhysicalSheet, 0, _totalPhysicalSheets - 1);
 
         _sheetLabel.Text = isDuplex
-            ? $"Physical Sheet {_currentPhysicalSheet + 1} / {_totalPhysicalSheets} (Front + Back)"
+            ? $"Sheet {_currentPhysicalSheet + 1} of {_totalPhysicalSheets}, front and back"
             : $"Sheet {_currentPhysicalSheet + 1} / {_totalPhysicalSheets}";
         _prevSheetBtn.IsEnabled = _currentPhysicalSheet > 0;
         _nextSheetBtn.IsEnabled = _currentPhysicalSheet < _totalPhysicalSheets - 1;
 
 
-        string dupStr = opts.LayoutMode == PrintLayoutMode.Booklet ? "Booklet Duplex"
-                      : opts.DuplexMode == 1 ? "Duplex Long-Edge"
-                      : opts.DuplexMode == 2 ? "Duplex Short-Edge" : "One-Sided";
+        string dupStr = opts.LayoutMode == PrintLayoutMode.Booklet ? "Booklet"
+                      : opts.DuplexMode == 1 ? "Both sides, long edge"
+                      : opts.DuplexMode == 2 ? "Both sides, short edge" : "One-Sided";
         string colStr = opts.ColorMode == PrintColorMode.TonerSaver ? "Toner Saver"
-                      : opts.ColorMode == PrintColorMode.Grayscale ? "Grayscale" : "Color";
+                      : opts.ColorMode == PrintColorMode.Grayscale ? "Grayscale" : "Colour";
         _stageBadgeText.Text = $"{opts.PaperSize} • {dupStr}";
-        _summaryText.Text = $"{opts.PageIndices.Count} page(s) \u2192 {_totalPhysicalSheets} sheet(s) • {opts.PagesPerSheet}-up • {colStr}" +
-                            (opts.GutterMm > 0 ? $" • {opts.GutterMm:0}mm Gutter" : "");
+        _summaryText.Text = $"{opts.PageIndices.Count} page{(opts.PageIndices.Count == 1 ? "" : "s")} on {_totalPhysicalSheets} sheet{(_totalPhysicalSheets == 1 ? "" : "s")} • {opts.PagesPerSheet} on each side • {colStr}" +
+                            (opts.GutterMm > 0 ? $" • {opts.GutterMm:0}mm for binding" : "");
 
         int physIdx = _currentPhysicalSheet;
         bool guides = _guidesToggle.IsChecked == true;
@@ -1178,11 +1185,11 @@ public sealed class PrintPreviewDialog : FluentWindow
                 ApplyPreviewZoomLayout();
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
         catch (Exception ex)
         {
             if (!_isClosed && !ct.IsCancellationRequested)
-                _summaryText.Text = $"Preview unavailable: {ex.Message}";
+                _summaryText.Text = $"Preview unavailable: {ex.Plain()}";
         }
     }
 
@@ -1199,7 +1206,7 @@ public sealed class PrintPreviewDialog : FluentWindow
         PrintJobOptions opts = BuildOptions(out string? err);
         if (err is not null || opts.PageIndices.Count == 0)
         {
-            MessageBox.Show(this, err ?? "Select at least one page.", "Save Print PDF", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, err ?? "Select at least one page.", "Save as PDF", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -1211,48 +1218,52 @@ public sealed class PrintPreviewDialog : FluentWindow
             FileName = Path.GetFileNameWithoutExtension(_engine.FileName) + suffix + ".pdf",
             DefaultExt = ".pdf"
         };
+        DialogPathMemory.ApplySaveDirectory(dlg, Path.GetDirectoryName(_engine.FilePath));
         if (dlg.ShowDialog(this) != true) return;
+        DialogPathMemory.RememberSavePath(dlg.FileName);
 
         string outPath = dlg.FileName;
         _isExportingPdf = true;
         try
         {
-            System.Windows.Input.Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait;
-            int kb = await Task.Run(() =>
+            DialogChrome.StudioShell shell = DialogChrome.ShellOf(this)!;
+            Func<PdfEngine> copy = PrintService.CopyOf(_engine);
+            Task<bool> SaveIt() => shell.RunInDialogAsync("Saving the Print as PDF...", (report, ct) => Task.Run(() =>
             {
-                byte[] pdfBytes = _engine.ExportImposedPrintPdf(opts, _viewRotationSteps, dpi: 200);
-                PdfOperations.SaveAtomic(outPath, pdfBytes);
-                return pdfBytes.Length / 1024;
-            });
-            System.Windows.Input.Mouse.OverrideCursor = null;
-            AppLogger.Action("Print", $"Saved imposed Print PDF '{outPath}' ({kb} KB)");
-            if (!_isClosed)
-                MessageBox.Show(this, $"Saved imposed print-ready PDF:\n{outPath}", "Save Print PDF", MessageBoxButton.OK, MessageBoxImage.Information);
+                using PdfEngine own = copy();
+                byte[] pdf = own.ExportImposedPrintPdf(opts, _viewRotationSteps, dpi: 200, (page, all) => report($"Page {page} of {all}", 100.0 * page / all), ct);
+                PdfOperations.SaveAtomic(outPath, pdf);
+                AppLogger.Action("Print", $"Saved imposed Print PDF '{outPath}' ({pdf.Length / 1024} KB)");
+                return true;
+            }, ct));
+            SavedPdf = outPath;
+            bool saved = await shell.Track(SaveIt());
+            if (saved && !_isClosed)
+                MessageBox.Show(this, $"Saved:\n{outPath}", "Save as PDF", MessageBoxButton.OK, MessageBoxImage.Information);
         }
+        catch (OperationCanceledException) { if (!_isClosed) _summaryText.Text = "Stopped. No file was saved."; }
         catch (Exception ex)
         {
             AppLogger.Error("Print", "Save Print PDF failed", ex);
-            if (!_isClosed)
-                MessageBox.Show(this, $"Could not save Print PDF: {ex.Message}", "Save Print PDF", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(_isClosed ? Application.Current.MainWindow! : this, $"Could not save the PDF: {ex.Plain()}", "Save as PDF", MessageBoxButton.OK, MessageBoxImage.Error);
         }
-        finally
-        {
-            _isExportingPdf = false;
-            System.Windows.Input.Mouse.OverrideCursor = null;
-        }
+        finally { _isExportingPdf = false; }
     }
+
+    /// <summary>Where "Save as PDF" puts its file.</summary>
+    internal string? SavedPdf { get; private set; }
 
     private void Confirm(bool useSystemDialog)
     {
         PrintJobOptions opts = BuildOptions(out string? err);
         if (err is not null || opts.PageIndices.Count == 0)
         {
-            MessageBox.Show(this, err ?? "Select at least one page to print.", "Pro Print Studio", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, err ?? "Select at least one page to print.", "Print", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        if (!int.TryParse(_copiesBox.Text.Trim(), out int copies) || copies < 1 || copies > 99)
+        if (!Entries.TryWhole(_copiesBox.Text, out int copies) || copies < 1 || copies > 99)
         {
-            MessageBox.Show(this, "Enter a valid number of copies (1 to 99).", "Pro Print Studio", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "Enter a valid number of copies (1 to 99).", "Print", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
         ResultOptions = opts with { Copies = copies };
