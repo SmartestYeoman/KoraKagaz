@@ -18,7 +18,7 @@
     <Product>KoraKagaz</Product>
     <Authors>SmartestYeoman</Authors>
     <Company>SmartestYeoman</Company>
-    <Copyright>Copyright (c) 2026 SmartestYeoman • Contributor: Gemini</Copyright>
+    <Copyright>Copyright (c) 2026 SmartestYeoman</Copyright>
     <Description>Open-source, local-first native PDF studio for Windows. Fast, offline-first, and built for the complete PDF workflow — zero cloud uploads, subscriptions, or telemetry.</Description>
   </PropertyGroup>
 
@@ -29,7 +29,6 @@
 
   <ItemGroup>
     <AssemblyMetadata Include="Author" Value="SmartestYeoman" />
-    <AssemblyMetadata Include="Contributor" Value="Gemini" />
     <Resource Include="KoraKagaz.ico" />
     <Resource Include="KoraKagaz_Logo.png" />
     <Content Include="KoraKagaz_Doc.ico">
