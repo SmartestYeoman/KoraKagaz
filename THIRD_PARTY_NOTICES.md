@@ -51,5 +51,4 @@ KoraKagaz bundles or depends on the following third-party open-source components
 
 ## 10. Web page only (`docs/`, not part of the app)
 - **Anek Devanagari** typeface (`docs/assets/anek-*.woff2`, reduced to the letters the page needs): SIL Open Font License 1.1, Copyright 2021 The Anek Project Authors (`LICENSES/ANEK-OFL.txt`), https://github.com/EkType/Anek
-- **hairline** 0.5.1, one figure (`docs/assets/riffle.js`): MIT, Copyright (c) 2026 Lucas Marques (`LICENSES/hairline.txt`), https://github.com/lucasmarkes/hairline
-- Made with ideas from **unslop** by Damir Sokolovsky (CC BY 4.0, https://github.com/heydamir/unslop) and **Hallmark** (MIT, https://github.com/nutlope/hallmark); none of their files are included.
+- Made with ideas from **unslop** by Damir Sokolovsky (CC BY 4.0, https://github.com/heydamir/unslop); none of its files are included. The 3D scene (`docs/assets/scene.js`) is our own code.

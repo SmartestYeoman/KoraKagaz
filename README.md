@@ -4,33 +4,77 @@
 
 # KoraKagaz
 
-### Free, open-source PDF editor for Windows that works offline
+### The PDF app that blacks out what is private, for people and for AI
 
-Merge, split, compress, edit text, read scans (OCR), redact private data, sign and convert PDFs on your own PC.<br />
-No account, no upload, no subscription, no ads.
+It finds names, tax numbers and bank accounts on its own, takes them out of the file, and masks them before any AI reads the text.<br />
+Free and open source, for Windows. 38 tools, works offline, no account.
 
 [![Latest release](https://img.shields.io/github/v/release/SmartestYeoman/KoraKagaz?color=C62233&label=release)](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/SmartestYeoman/KoraKagaz/total?color=C62233)](https://github.com/SmartestYeoman/KoraKagaz/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563EB)](LICENSE)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)](#install)
 
-**[Download for Windows](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)** · [Website](https://smartestyeoman.github.io/KoraKagaz/) · [Tools](#38-tools-in-one-app) · [Pictures](#pictures) · [Install](#install) · [Privacy](#privacy) · [Questions](#questions)
+**[Download for Windows](https://github.com/SmartestYeoman/KoraKagaz/releases/latest)** · [See it in 3D on the website](https://smartestyeoman.github.io/KoraKagaz/) · [Redaction](#automatic-redaction) · [AI tunnel](#the-ai-tunnel) · [Tools](#38-tools-in-one-app) · [Install](#install) · [Privacy](#privacy)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/viewer-dark.png" />
-  <img src="docs/screenshots/viewer-light.png" alt="KoraKagaz PDF editor on Windows showing a report with page previews at the side" width="100%" />
-</picture>
+<a href="https://smartestyeoman.github.io/KoraKagaz/"><img src="docs/screenshots/web/gate.webp" alt="A sheet of paper goes through a red frame: private words are found, lifted off and left on your PC, the page goes on to the AI with placeholders, and the answer comes back with the real names" width="100%" /></a>
 
 </div>
 
-## Why KoraKagaz
+## Automatic redaction
 
-Many PDF websites want your file on their server. Many PDF programs want a monthly payment. KoraKagaz does the work on your own computer, for free, and its source code is here for anyone to read.
+- **It finds private details on its own.** Names, addresses, e-mail, phone numbers, bank accounts, PAN, Aadhaar, GSTIN and more, plus any words you add.
+- **It takes them out.** A black box drawn over text often leaves the text underneath. KoraKagaz removes the text and the picture parts under the box from the file.
+- **It works on more than PDFs.** Scans, Word, Excel and ZIP files too, and many files in one go.
+- **You decide.** Every place is listed and marked on the page before anything is saved.
+- **Black bars or placeholders.** Bars are final. Placeholders such as `[PAN_1]` come with a key file that brings the real values back later.
 
-- **Your files stay with you.** Every tool works without internet. The few things that can go online are [listed below](#privacy), and one switch blocks them.
-- **See the result first.** Compress shows before and after, redaction shows every mark, and merge shows the pages before anything is saved.
-- **Keep working.** Long jobs run in the background with progress and Cancel in a bar at the bottom.
-- **Made for paperwork.** Statements, invoices, contracts, scans and government forms, in English and Hindi.
+<img src="docs/screenshots/redact.png" alt="Redact window listing tax numbers, e-mail addresses, phone numbers and a bank account found in an invoice" width="100%" />
+
+The search can miss something, so look through the pages before you send them.
+
+## The AI tunnel
+
+Ask a question about a PDF, and its text goes through a tunnel on your own PC first:
+
+```mermaid
+flowchart LR
+    A["Your PDF<br/>Asha Verma owes 36,120.00"] --> B["KoraKagaz on your PC<br/>masks private details"]
+    B -- "[NAME_1] owes 36,120.00" --> C["The AI you chose"]
+    C -- "answer about [NAME_1]" --> D["KoraKagaz on your PC<br/>puts the names back"]
+    D --> E["You read<br/>Asha Verma"]
+```
+
+- **Only placeholders go out.** The list that says who `[NAME_1]` is stays on your PC.
+- **You can read what will be sent** before you send it, choose the pages, and add words that must always be masked.
+- **Use the AI you like.** An online service with your own key, or a model on your own PC with Ollama, which sends nothing to the internet.
+- **It works inside other programs.** Claude Desktop, Cursor and VS Code can read, search and compare PDFs through the same masking, over a local [MCP](https://modelcontextprotocol.io) connection. They can never save or change your PDF.
+- **Pictures stay off** until you allow them, because a picture cannot be masked reliably.
+
+The AI part is off until you set it up, and every tool works without it. Masking can miss something, so choose the pages with care.
+
+<img src="docs/screenshots/ai-privacy.png" alt="Settings for what the AI may see, with an example of masked private data" width="70%" />
+
+## Also not in every PDF program
+
+- **Two statements in, the missing entry out.** Match a bank statement with a ledger entry by entry, from PDF, Excel or CSV.
+- **Hindi and English scans, offline.** Scanned pages become searchable, and numbers that look doubtful are listed for you to check.
+- **Signatures checked properly.** See who signed a PDF and whether it was changed afterwards.
+- **See the result first.** Compress shows before and after, redaction shows every mark, and long jobs run in the background.
+
+## How it differs
+
+| | KoraKagaz | Most PDF websites | Most paid PDF programs |
+| :-- | :-- | :-- | :-- |
+| Where the work is done | **On your PC** | On their server | Mostly on your PC |
+| Without internet | **Every tool** | No | Most tools |
+| Private details before AI | **Replaced on your PC** | Ask the service | Ask the maker |
+| Price | **Free, also for work** | Free with limits, or monthly | Monthly or a licence |
+| Account | **None** | Often | Usually |
+| Source code | **Open** | Usually closed | Usually closed |
+| Mac, phone, browser | No, Windows only | Yes | Often |
+| Paid support | No | Often | Yes |
+
+A general picture, not a statement about one product.
 
 ## 38 tools in one app
 
@@ -55,8 +99,8 @@ Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want to do. <kbd>F1</kbd> s
 | Start screen | All tools in one list |
 | :-: | :-: |
 | <img src="docs/screenshots/home-light.png" alt="Start screen with file drop area, PDF tools and recent files" /> | <img src="docs/screenshots/all-tools.png" alt="List of all PDF tools beside the open document" /> |
-| **Compress, with before and after** | **Redact private data** |
-| <img src="docs/screenshots/compress.png" alt="Compress PDF window comparing the original with the smaller file" /> | <img src="docs/screenshots/redact.png" alt="Redact PDF window listing tax numbers, e-mail addresses, phone numbers and a bank account" /> |
+| **Compress, with before and after** | **Reading** |
+| <img src="docs/screenshots/compress.png" alt="Compress PDF window comparing the original with the smaller file" /> | <img src="docs/screenshots/viewer-light.png" alt="KoraKagaz showing a report with page previews at the side" /> |
 | **Organize pages** | **Place your signature** |
 | <img src="docs/screenshots/organize-pages.png" alt="Reorder, rotate and delete PDF pages in a grid" /> | <img src="docs/screenshots/sign.png" alt="Digital signature being placed on a PDF contract" /> |
 | **Compare two PDFs** | **Reconcile two statements** |
@@ -101,14 +145,6 @@ There is no account and no usage data is collected. Your documents are not sent 
 
 **Settings → Strict offline mode** blocks all four; only an AI on your own computer still works. More in [PRIVACY.md](PRIVACY.md).
 
-## AI, only if you want it
-
-The AI assistant is off until you switch it on. You can use a model on your own PC with Ollama, or a service such as OpenAI or Gemini with your own key. Names, tax numbers, bank accounts, phone numbers and addresses are replaced by placeholders **on your computer** before text is sent. Masking can miss something, so choose the pages with care.
-
-KoraKagaz can also be a local [MCP](https://modelcontextprotocol.io) server, so that programs such as Claude Desktop, Cursor or VS Code can read, search and compare PDFs through the same masking. They can never save or change your PDF.
-
-<img src="docs/screenshots/ai-privacy.png" alt="Settings for what the AI may see, with an example of masked private data" width="70%" />
-
 ## How it is tested
 
 Version 2.3.2 passed these checks before its release:
@@ -129,7 +165,7 @@ Version 2.3.2 passed these checks before its release:
 
 **Is it really free?** Yes, also for work. The [MIT licence](LICENSE) lets you use, copy and change it.
 
-**Can I use it instead of Adobe Acrobat or a PDF website?** For the tools listed above, yes. Try it on a copy of your own files and see whether the result suits you.
+**Can it replace a paid PDF program or a PDF website?** For the tools listed above, yes. Try it on a copy of your own files and see whether the result suits you.
 
 **Do I need Word or Excel for converting?** No.
 
