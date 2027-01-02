@@ -68,9 +68,9 @@ function slab() { // a box of size 1 whose front carries the words
 /* ---------- what is printed on the sheets (everything is made up) ---------- */
 const W = 1024, H = 1400, FONT = '"Anek","Segoe UI",sans-serif', MONO = '"Cascadia Mono",Consolas,ui-monospace,monospace';
 const SECRET = [ // text, x, baseline, size, weight, placeholder
-  ['27AABCB1234F1Z5', 80, 400, 38, 400, '[GSTIN_1]'], ['accounts@example.com', 80, 468, 38, 400, '[EMAIL_1]'], ['+91 98765 43210', 80, 536, 38, 400, '[MOBILE_1]'],
-  ['Asha Verma', 560, 332, 44, 600, '[NAME_1]'], ['14 Garden Road, Pune', 560, 400, 38, 400, '[ADDRESS_1]'], ['PQRPV6789K', 560, 468, 38, 400, '[PAN_1]'],
-  ['asha.verma@example.com', 560, 536, 38, 400, '[EMAIL_2]'], ['001234567890', 560, 1236, 38, 600, '[BANK_AC_1]'],
+  ['27AABCB0000F1Z5', 80, 400, 38, 400, '[GSTIN_1]'], ['accounts@example.com', 80, 468, 38, 400, '[EMAIL_1]'], ['+91 00000 00000', 80, 536, 38, 400, '[MOBILE_1]'],
+  ['Asha Verma', 560, 332, 44, 600, '[NAME_1]'], ['14 Sample Road, Pune', 560, 400, 38, 400, '[ADDRESS_1]'], ['PQRPV0000K', 560, 468, 38, 400, '[PAN_1]'],
+  ['asha.verma@example.com', 560, 536, 38, 400, '[EMAIL_2]'], ['000000000000', 560, 1236, 38, 600, '[BANK_AC_1]'],
 ];
 const PLAIN = [
   ['Invoice', 80, 180, 104, 600], ['INV-2041', 944, 132, 38, 600, 1], ['12 June 2026', 944, 184, 34, 400, 1],
@@ -114,7 +114,7 @@ function answer(real) {
     if (token && !real) { x += chip(g, token, x + 4, y, 58) + 18; g.fillStyle = '#241f20'; return; }
     write(g, t, x, y, 58, token ? 600 : 400); x += g.measureText(`${t} `).width; }); };
   line([['Asha Verma', '[NAME_1]'], ['owes 36,120.00 to']], 272);
-  line([['account'], ['001234567890', '[BANK_AC_1]']], 364); line([['by 26 June 2026.']], 456);
+  line([['account'], ['000000000000', '[BANK_AC_1]']], 364); line([['by 26 June 2026.']], 456);
   g.fillStyle = '#dcd8d2'; g.fillRect(72, 544, 1056, 2);
   g.fillStyle = '#6d6467'; write(g, 'Found on page 1', 72, 626, 40, 400);
   return c;

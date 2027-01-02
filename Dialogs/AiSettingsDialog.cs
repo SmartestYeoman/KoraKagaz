@@ -446,7 +446,7 @@ public sealed class AiSettingsDialog : FluentWindow
             tb.Inlines.Add(new Run("), billing account "));
             tb.Inlines.Add(TokenRun(applyMask && _mask.HasFlag(AiMaskKinds.Bank), "4532-8910-4421", "[ACCOUNT_1]"));
             tb.Inlines.Add(new Run(". Contact: "));
-            tb.Inlines.Add(TokenRun(applyMask && _mask.HasFlag(AiMaskKinds.Contact), "elena.vance@northstar.io", "[EMAIL_1]"));
+            tb.Inlines.Add(TokenRun(applyMask && _mask.HasFlag(AiMaskKinds.Contact), "elena.vance@example.com", "[EMAIL_1]"));
             tb.Inlines.Add(new Run(" / "));
             tb.Inlines.Add(TokenRun(applyMask && _mask.HasFlag(AiMaskKinds.Contact), "+1-415-555-0194", "[PHONE_1]"));
             tb.Inlines.Add(new Run(", "));
