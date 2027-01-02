@@ -392,9 +392,11 @@ internal static class PdfStreamDeduplicator
             foreach (PdfObject obj in allObjs)
             {
                 if (obj is not PdfDictionary dict || dict.Reference is null) continue;
-                if (dict.Stream?.Value is not { Length: > 0 }) continue;
                 PdfObjectID id = dict.Reference.ObjectID;
                 if (forbiddenIds.Contains(id)) continue;
+                // Fonts and drawing states written anew for every part: until they are one, the parts that use them look different
+                if (dict.Stream is null && dict.Elements.GetName("/Type") is ("/Font" or "/FontDescriptor" or "/ExtGState" or "/Encoding")) { candidates.Add(dict); continue; }
+                if (dict.Stream?.Value is not { Length: > 0 }) continue;
 
                 string? subtype = dict.Elements.GetName("/Subtype");
                 bool isImage = subtype == "/Image";
@@ -423,8 +425,8 @@ internal static class PdfStreamDeduplicator
 
                 var retiredIds = new HashSet<PdfObjectID>();
 
-                // Bottom-up fixpoint (up to 4 passes): leaf /SMask & /FontFile merge first, then parent /Image, then /Form XObjects
-                for (int pass = 0; pass < 4; pass++)
+                // Bottom-up fixpoint: leaf /SMask & /FontFile merge first, then parent /Image, then /Form XObjects. Some programs put forms into forms a hundred deep
+                for (int pass = 0; pass < 200; pass++)
                 {
                     ct.ThrowIfCancellationRequested();
                     var canonicalByKey = new Dictionary<string, PdfDictionary>(StringComparer.Ordinal);
@@ -438,7 +440,7 @@ internal static class PdfStreamDeduplicator
                         string key = BuildCanonicalObjectKey(cand, streamHashById[id]);
                         if (canonicalByKey.TryGetValue(key, out PdfDictionary? existing))
                         {
-                            if (cand.Stream.Value.Length < existing.Stream.Value.Length)
+                            if (cand.Stream is not null && cand.Stream.Value.Length < existing.Stream.Value.Length)
                             {
                                 remap[existing.Reference!.ObjectID] = cand.Reference;
                                 retiredIds.Add(existing.Reference.ObjectID);
@@ -1220,6 +1222,7 @@ internal static class PdfStreamDeduplicator
 
     private static string ComputeStreamContentHash(PdfDictionary dict)
     {
+        if (dict.Stream is null) return "";
         byte[] raw = dict.Stream.Value;
         string? filter = GetSingleFilterName(dict);
         if (filter == "/FlateDecode" && raw.Length <= 2_000_000)

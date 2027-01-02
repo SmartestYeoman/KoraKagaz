@@ -20,14 +20,14 @@ internal static class ScanLineFinder
     }
 
     /// <summary>The lines of a page in PDF coordinates, and the words moved the same way if the page leans.</summary>
-    public static (PageVectorGraphics Lines, OcrPageResult Words) Straighten(PdfEngine engine, int pageIndex, OcrPageResult ocr)
+    public static (PageVectorGraphics Lines, OcrPageResult Words, double Lean) Straighten(PdfEngine engine, int pageIndex, OcrPageResult ocr)
     {
         PdfPageSize size = engine.PageSizes[pageIndex];
         double zoom = Math.Min(200.0 / 72, 3600 / Math.Max(size.WidthPt, size.HeightPt));
         int w = Math.Max(16, (int)(size.WidthPt * zoom)), h = Math.Max(16, (int)(size.HeightPt * zoom));
         var none = new PageVectorGraphics([], [], []);
         PageCoordMap map = engine.GetPageCoordMap(pageIndex, w, h, 0);
-        if (!map.IsValid || ocr.ImageWidth <= 0 || ocr.ImageHeight <= 0) return (none, ocr);
+        if (!map.IsValid || ocr.ImageWidth <= 0 || ocr.ImageHeight <= 0) return (none, ocr, 0);
 
         var gray = new FormatConvertedBitmap(engine.RenderPage(pageIndex, w, h, rotationSteps: 0, dpi: 72 * zoom, forPrint: true, lcdText: false), PixelFormats.Gray8, null, 0);
         byte[] px = new byte[w * h];
@@ -43,15 +43,58 @@ internal static class ScanLineFinder
         }
         foreach (var l in found.Horizontal) Put(l.A, l.At, l.B, l.At, l.Thick);
         foreach (var l in found.Vertical) Put(l.At, l.A, l.At, l.B, l.Thick);
-        if (found.Horizontal.Count == 0 || Math.Abs(found.Slope) < 0.001) return (lines, ocr);
-
         double kx = (double)w / ocr.ImageWidth, ky = (double)h / ocr.ImageHeight;
+        double slope = found.Horizontal.Count > 0 ? found.Slope : LeanOf([.. ocr.Words.Select(o => new Rect(o.X * kx, o.Y * ky, o.Width * kx, o.Height * ky))]);
+        if (Math.Abs(slope) < 0.001) return (lines, ocr, 0);
+
         List<OcrWordBox> words = [.. ocr.Words.Select(o =>
         {
             double cx = (o.X + o.Width / 2) * kx, cy = (o.Y + o.Height / 2) * ky;
-            return o with { X = o.X + found.Slope * (cy - h / 2.0) / kx, Y = o.Y - found.Slope * (cx - w / 2.0) / ky };
+            return o with { X = o.X + slope * (cy - h / 2.0) / kx, Y = o.Y - slope * (cx - w / 2.0) / ky };
         })];
-        return (lines, ocr with { Words = words });
+        return (lines, ocr with { Words = words }, slope);
+    }
+
+    /// <summary>The same for the text that a scanned page already carries.</summary>
+    public static (PageVectorGraphics Lines, List<StyledTextSpan> Spans) Straighten(PdfEngine engine, int pageIndex, List<StyledTextSpan> spans)
+    {
+        PdfPageSize size = engine.PageSizes[pageIndex];
+        const double Fine = 4;
+        int w = (int)(size.WidthPt * Fine), h = (int)(size.HeightPt * Fine);
+        PageCoordMap map = engine.GetPageCoordMap(pageIndex, w, h, 0);
+        if (!map.IsValid) return (new PageVectorGraphics([], [], []), [.. spans.Select(s => s with { Lean = 0 })]);
+        List<OcrWordBox> boxes = [.. spans.Select(s => map.PdfRectToDip(new PdfRect(s.Left, s.Top, s.Right, s.Bottom)) is var r ? new OcrWordBox(s.Text, r.X, r.Y, r.Width, r.Height) : null!)];
+        var (lines, moved, lean) = Straighten(engine, pageIndex, new OcrPageResult(pageIndex, "", boxes, w, h));
+        if (ReferenceEquals(moved.Words, boxes)) return (lines, [.. spans.Select(s => s with { Lean = 0 })]);
+        return (lines, [.. spans.Select((s, i) =>
+        {
+            Point from = map.DipToPdf(new Point(boxes[i].X, boxes[i].Y)), to = map.DipToPdf(new Point(moved.Words[i].X, moved.Words[i].Y));
+            double dx = to.X - from.X, dy = to.Y - from.Y;
+            return s with { Left = s.Left + dx, Right = s.Right + dx, Bottom = s.Bottom + dy, Top = s.Top + dy, BaselineX = s.BaselineX + dx, BaselineY = double.NaN, Lean = lean };
+        })]);
+    }
+
+    /// <summary>How much the lines of words lean, for a page without any drawn line. 0 when they do not agree.</summary>
+    internal static double LeanOf(IReadOnlyList<Rect> words)
+    {
+        var rows = new List<List<Rect>>();
+        foreach (Rect word in words.OrderBy(x => x.X))
+        {
+            double Off(List<Rect> row) => Math.Abs(row[^1].Y + row[^1].Height / 2 - word.Y - word.Height / 2);
+            List<Rect>? row = rows.Where(x => word.X - x[^1].Right is var gap && gap > -word.Height && gap < 2.5 * word.Height && Off(x) < 0.5 * Math.Min(word.Height, x[^1].Height)).MinBy(Off);
+            if (row is null) rows.Add([word]); else row.Add(word);
+        }
+        var leans = new List<(double S, double Long)>();
+        foreach (List<Rect> row in rows)
+        {
+            double length = row[^1].Right - row[0].X;
+            if (row.Count < 4 || length < 10 * row.Average(x => x.Height)) continue;
+            double mx = row.Average(x => x.X + x.Width / 2), my = row.Average(x => x.Y + x.Height / 2);
+            leans.Add((row.Sum(x => (x.X + x.Width / 2 - mx) * (x.Y + x.Height / 2 - my)) / row.Sum(x => Math.Pow(x.X + x.Width / 2 - mx, 2)), length));
+        }
+        if (leans.Count < 3) return 0;
+        double middle = leans.Select(x => x.S).Order().ElementAt(leans.Count / 2), all = leans.Sum(x => x.Long);
+        return Math.Abs(middle) is < 0.003 or > 0.1 || leans.Where(x => Math.Abs(x.S - middle) < 0.008).Sum(x => x.Long) < 0.6 * all ? 0 : middle;
     }
 
     /// <param name="gray">One byte for each point, row by row, 0 is black. About 200 points to the inch.</param>
@@ -100,7 +143,7 @@ internal static class ScanLineFinder
     }
 
     /// <summary>What is clearly darker than its surroundings. Shaded cells and grey paper are surroundings.</summary>
-    private static bool[] Ink(byte[] g, int w, int h)
+    internal static bool[] Ink(byte[] g, int w, int h)
     {
         const int r = 14;
         var sum = new long[(w + 1) * (h + 1)];

@@ -142,10 +142,10 @@ public static partial class TextQualitySanitizer
     /// The share of words that look like words or numbers. In 160 real pages it was 0.80 and more for proper text, and 0.24 to 0.72
     /// where a scanner had read Hindi with an English reader. Only meant for scans: forms with many signs can be low too.
     /// </summary>
-    public static double PlainWordShare(string text)
+    public static double PlainWordShare(string text, int fewest = 15)
     {
         string[] words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        try { return words.Length < 15 ? 1 : words.Count(w => PlainWordRegex().IsMatch(w)) / (double)words.Length; }
+        try { return words.Length < fewest ? 1 : words.Count(w => PlainWordRegex().IsMatch(w)) / (double)words.Length; }
         catch (RegexMatchTimeoutException) { return 1; }
     }
 

@@ -431,11 +431,12 @@ public static partial class PdfRedaction
         var results = new List<PiiCandidate>();
         var pageLayouts = new Dictionary<int, PageTextLayout>();
         var pageStreams = new Dictionary<int, (TextStream Space, TextStream Bridge)>();
+        var besides = new Besides(engine);
 
         for (int p = 0; p < engine.PageCount; p++)
         {
             ct.ThrowIfCancellationRequested();
-            PageTextLayout layout = engine.GetTextLayout(p);
+            PageTextLayout layout = besides.With(p, engine.GetTextLayout(p));
             if (layout.CharCount == 0) continue;
             pageLayouts[p] = layout;
             var space = BuildNormalizedDigitalStream(layout, bridgeLineWraps: false);
@@ -460,6 +461,7 @@ public static partial class PdfRedaction
         var results = new List<PiiCandidate>();
         var pageLayouts = new Dictionary<int, PageTextLayout>();
         var pageStreams = new Dictionary<int, (TextStream Space, TextStream Bridge)>();
+        var besides = new Besides(engine);
         var ocrPages = new Dictionary<int, (PdfPageSize Size, OcrPageResult Ocr, PageCoordMap CoordMap)>();
         int ocrdPages = 0;
 
@@ -474,11 +476,12 @@ public static partial class PdfRedaction
             {
                 await Task.Run(() =>
                 {
-                    pageLayouts[p] = layout;
-                    var space = BuildNormalizedDigitalStream(layout, bridgeLineWraps: false);
-                    var bridge = BuildNormalizedDigitalStream(layout, bridgeLineWraps: true);
+                    PageTextLayout all = besides.With(p, layout);
+                    pageLayouts[p] = all;
+                    var space = BuildNormalizedDigitalStream(all, bridgeLineWraps: false);
+                    var bridge = BuildNormalizedDigitalStream(all, bridgeLineWraps: true);
                     pageStreams[p] = (space, bridge);
-                    ScanDigitalPage(p, layout, space, bridge, options, results);
+                    ScanDigitalPage(p, all, space, bridge, options, results);
                 }, ct).ConfigureAwait(false);
 
                 // Hybrid & broken-font page support: check text quality first; if font encoding/CMap is garbled,
@@ -487,7 +490,7 @@ public static partial class PdfRedaction
                 {
                     try
                     {
-                        TextQualityReport quality = TextQualitySanitizer.EvaluateTextQuality(pageStreams[p].Space.Text);
+                        TextQualityReport quality = await TrueText.JudgeAsync(engine, p, pageStreams[p].Space.Text, ct).ConfigureAwait(false);
                         if (DocumentOcrIndexService.TryGetPage(engine.ContentHash, p, PdfOcrService.DefaultLanguageTag, out IndexedOcrPage? cachedHyb) && cachedHyb is not null &&
                             (!quality.NeedsOcrFallback || (!cachedHyb.IsDigitalOnly && !cachedHyb.IsHybrid)))
                         {
@@ -581,23 +584,16 @@ public static partial class PdfRedaction
                 {
                     AppLogger.Warn("Redact", $"Auto-OCR failed on page {p + 1}", ex.Message);
                     if (failedOcrPages is not null && !failedOcrPages.Contains(p + 1)) failedOcrPages.Add(p + 1);
-                    if (layout.CharCount > 0)
-                    {
-                        pageLayouts[p] = layout;
-                        var space = BuildNormalizedDigitalStream(layout, bridgeLineWraps: false);
-                        var bridge = BuildNormalizedDigitalStream(layout, bridgeLineWraps: true);
-                        pageStreams[p] = (space, bridge);
-                        ScanDigitalPage(p, layout, space, bridge, options, results);
-                    }
                 }
             }
-            else if (layout.CharCount > 0)
+
+            // What is typed is read as it is written, however little it is and whatever reading the picture gave: on a scan that is a number typed on it, or the fields that lie over it
+            if (layout.CharCount < 15 && (layout.CharCount > 0 || besides.On(p)))
             {
-                pageLayouts[p] = layout;
-                var space = BuildNormalizedDigitalStream(layout, bridgeLineWraps: false);
-                var bridge = BuildNormalizedDigitalStream(layout, bridgeLineWraps: true);
-                pageStreams[p] = (space, bridge);
-                ScanDigitalPage(p, layout, space, bridge, options, results);
+                PageTextLayout all = besides.With(p, layout);
+                pageLayouts[p] = all;
+                pageStreams[p] = (BuildNormalizedDigitalStream(all, bridgeLineWraps: false), BuildNormalizedDigitalStream(all, bridgeLineWraps: true));
+                ScanDigitalPage(p, all, pageStreams[p].Space, pageStreams[p].Bridge, options, results);
             }
 
             if (options.RedactQrCodes)
@@ -631,7 +627,8 @@ public static partial class PdfRedaction
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
-                    AppLogger.Warn("Redact", $"QR scan skipped on page {p + 1}", ex.Message);
+                    AppLogger.Warn("Redact", $"Page {p + 1} could not be searched for QR codes", ex.Message);
+                    if (failedOcrPages is not null && !failedOcrPages.Contains(p + 1)) failedOcrPages.Add(p + 1);
                 }
             }
         }
@@ -1166,9 +1163,10 @@ public static partial class PdfRedaction
             .GroupBy(c => c.PageIndex)
             .ToDictionary(g => g.Key, g => g.SelectMany(x => x.Rects).ToList());
 
+        var besides = new Besides(engine);
         for (int p = 0; p < engine.PageCount && missedFlags.Count < 25; p++)
         {
-            PageTextLayout layout = engine.GetTextLayout(p);
+            PageTextLayout layout = besides.With(p, engine.GetTextLayout(p));
             if (layout.CharCount == 0) continue;
             TextStream st = BuildNormalizedDigitalStream(layout, bridgeLineWraps: false);
             selectedByPage.TryGetValue(p, out List<PdfRect>? covered);
@@ -1219,6 +1217,7 @@ public static partial class PdfRedaction
     /// metadata, or bookmarks) and reports the exact non-sensitive container locations (e.g. "Page 2", "Comments")
     /// so the user knows immediately where to clean remaining copies.
     /// </summary>
+    /// <exception cref="NotCheckedException">A part could not be read. The document may be clean, but nobody can say so.</exception>
     public static List<string> VerifyRedactedPdfLeaksDetailed(
         byte[] redactedPdfBytes,
         string? password,
@@ -1247,8 +1246,16 @@ public static partial class PdfRedaction
         for (int p = 0; p < eng.PageCount; p++)
             AddChunk($"Page {p + 1}", eng.GetPageText(p));
 
+        var unread = new List<string>();
+        void NotRead(string part, Exception ex)
+        {
+            AppLogger.Warn("Redact", $"The check after redacting could not read the {part}", ex.Message);
+            if (!unread.Contains(part)) unread.Add(part);
+        }
+
         try
         {
+            CheckFault?.Invoke("comments");
             foreach (PdfAnnotInfo a in eng.ReadAllAnnotations())
             {
                 string loc = $"Comments / Markups (Page {a.PageIndex + 1})";
@@ -1256,24 +1263,40 @@ public static partial class PdfRedaction
                 if (!string.IsNullOrWhiteSpace(a.Author)) AddChunk(loc, a.Author);
             }
         }
-        catch (Exception ex) { AppLogger.Warn("Redact", "Leak check annotation inspection skipped", ex.Message); }
+        catch (Exception ex) { NotRead("comments", ex); }
 
         try
         {
+            // What a stamp, note or field shows can differ from the text that is stored with it
+            List<int> marked = eng.PagesWithAnnotations();
+            if (marked.Count > 0)
+            {
+                using var _ = LeftOut.Listen(); // only looked at, nothing of it is kept
+                using var shown = PdfEngine.OpenBytes(PdfOperations.FlattenAnnotations(redactedPdfBytes, password, marked), "leak_shown.pdf", "leak_shown.pdf");
+                foreach (int p in marked)
+                    if (shown.GetPageText(p) is { } all && all != eng.GetPageText(p)) AddChunk($"Comments / Markups (Page {p + 1})", all);
+            }
+        }
+        catch (Exception ex) { NotRead("comments", ex); }
+
+        try
+        {
+            CheckFault?.Invoke("form fields");
             foreach (PdfFormFieldInfo f in eng.ReadFormFields())
             {
                 if (!string.IsNullOrWhiteSpace(f.Value)) AddChunk($"AcroForm Fields (Page {f.PageIndex + 1})", f.Value);
             }
         }
-        catch (Exception ex) { AppLogger.Warn("Redact", "Leak check form inspection skipped", ex.Message); }
+        catch (Exception ex) { NotRead("form fields", ex); }
 
         try
         {
+            CheckFault?.Invoke("document details");
             PdfMetadataInfo meta = eng.ReadMetadata();
             foreach (string? mv in new[] { meta.Title, meta.Author, meta.Subject, meta.Keywords })
                 if (!string.IsNullOrWhiteSpace(mv)) AddChunk("Document Metadata", mv);
         }
-        catch (Exception ex) { AppLogger.Warn("Redact", "Leak check metadata inspection skipped", ex.Message); }
+        catch (Exception ex) { NotRead("document details", ex); }
 
         try
         {
@@ -1286,9 +1309,10 @@ public static partial class PdfRedaction
                     if (bm.Children.Count > 0) WalkBookmarks(bm.Children, depth + 1);
                 }
             }
+            CheckFault?.Invoke("bookmarks");
             WalkBookmarks(eng.GetBookmarks(), 0);
         }
-        catch (Exception ex) { AppLogger.Warn("Redact", "Leak check bookmark inspection skipped", ex.Message); }
+        catch (Exception ex) { NotRead("bookmarks", ex); }
 
         var hitLocs = new HashSet<string>(StringComparer.Ordinal);
         foreach (string t in targets)
@@ -1308,8 +1332,16 @@ public static partial class PdfRedaction
         }
 
         leakLocations = hitLocs.OrderBy(l => l, StringComparer.Ordinal).ToList();
+        // What was found is said in any case; without a find "clean" would be a guess
+        if (leaks.Count == 0 && unread.Count > 0) throw new NotCheckedException(unread);
         return leaks;
     }
+
+    /// <summary>Lets a test make one part of the check fail.</summary>
+    internal static Action<string>? CheckFault { get; set; }
+
+    internal sealed class NotCheckedException(IReadOnlyList<string> parts)
+        : InvalidOperationException($"After redacting, the {string.Join(", ", parts)} of this PDF could not be checked for copies of the redacted text.");
 
     private static string NormalizeAlnum(string s)
     {
@@ -1383,6 +1415,7 @@ public static partial class PdfRedaction
         catch (Exception ex)
         {
             AppLogger.Warn("Redact", "Could not read text under redaction boxes", ex.Message);
+            LeftOut.Say("The text under the redaction boxes could not be read. It was removed there, but not looked for in the rest of the PDF.");
         }
         return terms.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
@@ -2013,12 +2046,21 @@ public static partial class PdfRedaction
             .ToList();
         if (cleanTerms.Count == 0) return found;
 
+        var besides = new Besides(engine);
         for (int p = 0; p < engine.PageCount; p++)
         {
             ct.ThrowIfCancellationRequested();
             PageTextLayout layout = await Task.Run(() => engine.GetTextLayout(p), ct).ConfigureAwait(false);
             bool needOcrProp = layout.CharCount < 10;
-            if (layout.CharCount >= 10)
+            if (besides.On(p))
+            {
+                var typed = new List<PiiCandidate>();
+                PageTextLayout all = besides.With(p, layout);
+                TextStream line = BuildNormalizedDigitalStream(all, bridgeLineWraps: false);
+                foreach (var (cat, term) in cleanTerms) CollectPhraseMatchesDigital(p, all, line, term, cat, "Cross-File", preselect: true, typed);
+                DeduplicateAndAppend(typed, found);
+            }
+            if (layout.CharCount > 0)
             {
                 string spaceTxt = await Task.Run(() =>
                 {
@@ -2029,14 +2071,17 @@ public static partial class PdfRedaction
                     DeduplicateAndAppend(pageHits, found);
                     return space.Text;
                 }, ct).ConfigureAwait(false);
-                if (autoOcrScannedPages && TextQualitySanitizer.EvaluateTextQuality(spaceTxt).NeedsOcrFallback)
+                if (autoOcrScannedPages && (await TrueText.JudgeAsync(engine, p, spaceTxt, ct).ConfigureAwait(false)).NeedsOcrFallback)
                     needOcrProp = true;
             }
-            if (needOcrProp && autoOcrScannedPages)
+            // A typed page can hold a scan of something else, with the same name on it
+            List<PdfRect> scans = needOcrProp || !autoOcrScannedPages ? [] : await Task.Run(() => PdfOcrService.FindUntextedImageRegions(engine, p, layout), ct).ConfigureAwait(false);
+            if ((needOcrProp || scans.Count > 0) && autoOcrScannedPages)
             {
                 try
                 {
-                    OcrPageResult ocr = await PdfOcrService.RecognizePageAsync(engine, p, null, dpi: 220, ct).ConfigureAwait(false);
+                    OcrPageResult ocr = needOcrProp ? await PdfOcrService.RecognizePageAsync(engine, p, null, dpi: 220, ct).ConfigureAwait(false)
+                        : await PdfOcrService.RecognizeImageRegionsAsync(engine, p, scans, languageTag: null, dpi: 300, ct: ct).ConfigureAwait(false);
                     if (ocr.Words.Count > 0)
                     {
                         var kwOpts = new PiiScanOptions(false, false, false, false, false, false, false,
@@ -2045,8 +2090,7 @@ public static partial class PdfRedaction
                         ScanOcrPage(p, engine.PageSizes[p], ocr, kwOpts, found, termMap);
                     }
                 }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { AppLogger.Warn("Redact", "Post-burn audit page check skipped", ex.Message); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { throw new InvalidOperationException($"Page {p + 1} could not be read.", ex); }
             }
         }
         return found;
@@ -2629,60 +2673,94 @@ public static partial class PdfRedaction
     /// <summary>The redacted document, and the pages (from 1) that could not keep their text and became pictures.</summary>
     public sealed record RedactionResult(byte[] Pdf, IReadOnlyList<int> PicturePages, IReadOnlyDictionary<int, string> Why)
     {
+        /// <summary>Files that were attached to the document. They are not looked into, so they do not stay.</summary>
+        public int FilesTakenOut { get; init; }
+
         /// <summary>For the user: which pages lost their text, or that none did.</summary>
-        public string Note => PicturePages.Count == 0
+        public string Note => PageNote + (FilesTakenOut == 0 ? "" : $" {Words.N(FilesTakenOut, "attached file")} {(FilesTakenOut == 1 ? "was" : "were")} taken out of the PDF, because {(FilesTakenOut == 1 ? "it" : "they")} could contain the same.");
+
+        private string PageNote => PicturePages.Count == 0
             ? "The rest of each page is still real text."
             : $"{(PicturePages.Count == 1 ? "Page" : "Pages")} {string.Join(", ", PicturePages.Take(12))}{(PicturePages.Count > 12 ? $" and {PicturePages.Count - 12} more" : "")} became {(PicturePages.Count == 1 ? "a picture" : "pictures")}, because removing only the covered parts could not be proven safe there. Run OCR to search {(PicturePages.Count == 1 ? "it" : "them")}.";
     }
 
     /// <summary>
     /// Takes everything under the boxes out of the file and leaves the rest of the page as it is, so it can still be edited, marked and searched.
+    /// Every other text of the file (comments, form fields, words for screen readers) loses what was blacked out too; without any box only that is done.
     /// Each page is then compared with the original. A page that this cannot be proven for becomes a picture without any text.
     /// </summary>
     public static RedactionResult Redact(byte[] pdfBytes, string? password, IReadOnlyList<RedactionRegion> regions, int burnDpi = 300, CancellationToken ct = default, IReadOnlyList<string>? terms = null)
     {
-        if (pdfBytes is null || pdfBytes.Length == 0 || regions.Count == 0) return new(pdfBytes ?? [], [], new Dictionary<int, string>());
+        if (pdfBytes is null || pdfBytes.Length == 0 || regions.Count == 0 && terms is not { Count: > 0 }) return new(pdfBytes ?? [], [], new Dictionary<int, string>());
         var sw = Stopwatch.StartNew();
         int dpi = Math.Clamp(burnDpi, 150, 300);
         Dictionary<int, List<PdfRect>> byPage = regions.GroupBy(r => r.PageIndex).ToDictionary(g => g.Key, g => g.Select(x => x.Rect).ToList());
 
-        using var engine = PdfEngine.OpenBytes(pdfBytes, "redact_src.pdf", "redact_src.pdf", password);
-        // Fail closed: a redaction that cannot be applied must never be silently dropped.
-        List<int> missingPages = byPage.Keys.Where(k => k < 0 || k >= engine.PageCount).OrderBy(k => k).ToList();
-        if (missingPages.Count > 0)
-            throw new InvalidOperationException(
-                $"Nothing was redacted: some areas are on pages that do not exist in this document ({string.Join(", ", missingPages.Select(k => k + 1))}). Nothing was changed.");
-        List<PdfPageSize> sizes = [.. engine.PageSizes];
-        Func<string, bool, bool> reveals = RevealTest(engine, regions, terms ?? []);
-
-        var why = new Dictionary<int, string>(); // without anything from the document
-        var pictures = new Dictionary<int, BurnedPage>();
-        BurnedPage Picture(int page)
-        {
-            ct.ThrowIfCancellationRequested();
-            return pictures.TryGetValue(page, out BurnedPage? done) ? done : pictures[page] = PictureOf(engine, page, byPage[page], dpi);
-        }
-
+        PdfEngine asGiven = PdfEngine.OpenBytes(pdfBytes, "redact_src.pdf", "redact_src.pdf", password), engine = asGiven;
         try
         {
-            byte[] prepared = PdfComposer.Prepare(pdfBytes, password);
-            var asPicture = new HashSet<int>();
-            while (true)
+            // Fail closed: a redaction that cannot be applied must never be silently dropped.
+            List<int> missingPages = byPage.Keys.Where(k => k < 0 || k >= engine.PageCount).OrderBy(k => k).ToList();
+            if (missingPages.Count > 0)
+                throw new InvalidOperationException(
+                    $"Nothing was redacted: some areas are on pages that do not exist in this document ({string.Join(", ", missingPages.Select(k => k + 1))}). Nothing was changed.");
+            List<PdfPageSize> sizes = [.. engine.PageSizes];
+            (Func<string, bool, bool> reveals, Func<string, bool, string> without) = RevealTest(engine, regions, terms ?? []);
+
+            try
             {
-                byte[] result = PdfComposer.Burn(prepared, byPage, Picture, asPicture, reveals, why, out Dictionary<int, CutReport> cut);
-                asPicture.UnionWith(pictures.Keys);
-                List<int> doubtful = VerifyBurned(engine, result, sizes, asPicture, byPage, cut, why, ct);
-                if (doubtful.Count > 0) { asPicture.UnionWith(doubtful); continue; }
-                AppLogger.Action("Redact", $"Permanently applied {regions.Count} redaction(s) on {byPage.Count} page(s), {asPicture.Count} of them as pictures, in {sw.ElapsedMilliseconds}ms");
-                foreach (var (p, reason) in why) AppLogger.Info("Redact", $"Page {p + 1} became a picture: {reason}");
-                return new(result, [.. asPicture.Order().Select(p => p + 1)], why);
+                byte[]? ready = null;
+                if (engine.PagesWithAnnotations().Count > 0)
+                {
+                    byte[] plain = PdfComposer.Prepare(pdfBytes, password);
+                    ready = PdfComposer.BlackNotes(plain, without) is { } blacked ? PdfComposer.Prepare(blacked, null) : null;
+                    // A highlight may come without a picture of itself; the viewer draws it. On the page it needs one
+                    if (PdfComposer.PagesWithBareNotes(ready ?? plain, byPage.Keys) is { Count: > 0 } bare) ready = PdfOperations.WithDrawnNotes(ready ?? plain, bare);
+                }
+                if (ready is not null)
+                {
+                    (pdfBytes, password) = (ready, null);
+                    engine.Dispose();
+                    engine = PdfEngine.OpenBytes(pdfBytes, "redact_src.pdf", "redact_src.pdf");
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or FormatException or ArgumentException or InvalidCastException or NotSupportedException) { AppLogger.Warn("Redact", "Comments and fields were not looked through", ex.Message); }
+
+            var why = new Dictionary<int, string>(); // without anything from the document
+            var pictures = new Dictionary<int, BurnedPage>();
+            BurnedPage Picture(int page)
+            {
+                ct.ThrowIfCancellationRequested();
+                return pictures.TryGetValue(page, out BurnedPage? done) ? done : pictures[page] = PictureOf(engine, page, byPage[page], dpi);
+            }
+
+            try
+            {
+                byte[] prepared = PdfComposer.Prepare(pdfBytes, password);
+                var asPicture = new HashSet<int>();
+                while (true)
+                {
+                    byte[] result = PdfComposer.Burn(prepared, byPage, Picture, asPicture, reveals, without, why, out Dictionary<int, CutReport> cut, out int files);
+                    asPicture.UnionWith(pictures.Keys);
+                    List<int> doubtful = VerifyBurned(engine, result, sizes, asPicture, byPage, cut, why, ct);
+                    if (doubtful.Count > 0) { asPicture.UnionWith(doubtful); continue; }
+                    AppLogger.Action("Redact", $"Permanently applied {regions.Count} redaction(s) on {byPage.Count} page(s), {asPicture.Count} of them as pictures, in {sw.ElapsedMilliseconds}ms");
+                    foreach (var (p, reason) in why) AppLogger.Info("Redact", $"Page {p + 1} became a picture: {reason}");
+                    return new(result, [.. asPicture.Order().Select(p => p + 1)], why) { FilesTakenOut = files };
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                AppLogger.Warn("Redact", "The document structure is unusual", ex.Message);
+                LeftOut.Say(PdfOperations.OnlyPages);
+                byte[] rebuilt = SpliceBurnedPages(pdfBytes, password, byPage.Keys.ToDictionary(p => p, Picture), sizes);
+                // The notes of the other pages came along
+                try { rebuilt = PdfComposer.Burn(PdfComposer.Prepare(rebuilt, null), new Dictionary<int, List<PdfRect>>(), Picture, new HashSet<int>(), reveals, without, [], out _, out _); }
+                catch (Exception again) when (again is not OperationCanceledException) { AppLogger.Warn("Redact", "Comments of the rebuilt document were not searched", again.Message); }
+                return new(rebuilt, [.. byPage.Keys.Order().Select(p => p + 1)], byPage.Keys.ToDictionary(p => p, _ => "unusual document"));
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            AppLogger.Warn("Redact", "Pages were rebuilt without bookmarks, links and form data because the document structure is unusual", ex.Message);
-            return new(SpliceBurnedPages(pdfBytes, password, byPage.Keys.ToDictionary(p => p, Picture), sizes), [.. byPage.Keys.Order().Select(p => p + 1)], byPage.Keys.ToDictionary(p => p, _ => "unusual document"));
-        }
+        finally { engine.Dispose(); asGiven.Dispose(); }
     }
 
     private static BurnedPage PictureOf(PdfEngine engine, int pageIdx, List<PdfRect> rects, int dpi)
@@ -2700,7 +2778,7 @@ public static partial class PdfRedaction
         int pxW = Math.Max(64, (int)Math.Round(rawW));
         int pxH = Math.Max(64, (int)Math.Round(rawH));
 
-        BitmapSource rendered = engine.RenderPage(pageIdx, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: true, lcdText: false);
+        BitmapSource rendered = engine.RenderPage(pageIdx, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: false, lcdText: false);
         PageCoordMap map = engine.GetPageCoordMap(pageIdx, pxW, pxH, rotationSteps: 0);
 
         var wb = new WriteableBitmap(new FormatConvertedBitmap(rendered, PixelFormats.Bgr32, null, 0));
@@ -2737,7 +2815,7 @@ public static partial class PdfRedaction
     /// Tells whether a text outside the pages would give away something that was blacked out. Strict: one common word is enough, which costs
     /// little because such a heading becomes "Page 5". Where nothing can be read under a box, every heading counts as revealing.
     /// </summary>
-    private static Func<string, bool, bool> RevealTest(PdfEngine engine, IReadOnlyList<RedactionRegion> regions, IReadOnlyList<string> known)
+    private static (Func<string, bool, bool> Reveals, Func<string, bool, string> Without) RevealTest(PdfEngine engine, IReadOnlyList<RedactionRegion> regions, IReadOnlyList<string> known)
     {
         List<string> terms = [.. known, .. ExtractTextUnderRegions(engine, regions)];
         bool blind = known.Count == 0 && regions.Any(r => !engine.GetTextLayout(r.PageIndex).Chars.Any(c => c.HasBox
@@ -2745,14 +2823,50 @@ public static partial class PdfRedaction
             && c.MidY >= Math.Min(r.Rect.Bottom, r.Rect.Top) && c.MidY <= Math.Max(r.Rect.Bottom, r.Rect.Top)));
         static IEnumerable<string> Words(string s) => WordRegex().Matches(s).Select(m => m.Value.ToUpperInvariant()).Where(w => w.Length >= 3);
         var words = terms.SelectMany(Words).ToHashSet(StringComparer.Ordinal);
-        List<string> whole = [.. terms.Select(NormalizeAlnum).Where(t => t.Length >= 4).Distinct()];
-        return (text, strict) =>
+        // A box drawn by hand covers a letter of the next word too; the number under it counts by itself, longest first
+        List<string> whole = [.. terms.Concat(terms.SelectMany(t => t.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).Where(w => w.Count(char.IsDigit) >= 5))
+            .Select(NormalizeAlnum).Where(t => t.Length >= 4).Distinct().OrderByDescending(t => t.Length)];
+        // One plain word under a box drawn by hand ("Total") is no reason to black out every stamp and field that shows it
+        HashSet<string> searched = [.. known.Select(NormalizeAlnum)];
+        HashSet<string> single = [.. terms.Where(t => !t.Trim().Any(char.IsWhiteSpace) && t.Count(char.IsDigit) < 5).Select(NormalizeAlnum).Where(t => !searched.Contains(t))];
+        List<string> sure = [.. whole.Where(t => !single.Contains(t))];
+        string Without(string text, bool seen)
+        {
+            List<string> gone = seen ? sure : whole;
+            if (string.IsNullOrWhiteSpace(text) || gone.Count == 0) return text;
+            string left = text;
+            while (true)
+            {
+                var at = new List<int>();
+                for (int i = 0; i < left.Length; i++) if (char.IsLetterOrDigit(left[i])) at.Add(i);
+                string flat = NormalizeAlnum(left);
+                int from = -1, to = -1;
+                foreach (string term in gone)
+                {
+                    for (int i = flat.IndexOf(term, StringComparison.Ordinal); i >= 0; i = flat.IndexOf(term, i + 1, StringComparison.Ordinal))
+                    {
+                        int a = at[i], z = at[i + term.Length - 1];
+                        // A name inside a longer word is another word; a number may be glued to anything
+                        if (!term.Any(char.IsDigit) && (a > 0 && char.IsLetter(left[a - 1]) || z + 1 < left.Length && char.IsLetter(left[z + 1]))) continue;
+                        (from, to) = (a, z);
+                        break;
+                    }
+                    if (from >= 0) break;
+                }
+                if (from < 0) break;
+                left = left[..from] + "█████" + left[(to + 1)..];
+            }
+            if (!ReferenceEquals(left, text)) return left;
+            string open = Uri.UnescapeDataString(text);
+            return open != text && !ReferenceEquals(Without(open, seen), open) ? "█████" : text;
+        }
+        return ((text, strict) =>
         {
             if (string.IsNullOrWhiteSpace(text)) return false;
             if (strict && (blind || Words(text).Any(words.Contains))) return true;
             string flat = NormalizeAlnum(text), open = NormalizeAlnum(Uri.UnescapeDataString(text));
             return whole.Exists(t => flat.Contains(t, StringComparison.Ordinal) || open.Contains(t, StringComparison.Ordinal));
-        };
+        }, Without);
     }
 
     [GeneratedRegex(@"[\p{L}\p{M}\p{N}]+")]
@@ -2832,6 +2946,8 @@ public static partial class PdfRedaction
         foreach (TextCharBox c in Letters(source, page))
             if (!Take(c) && !boxes.Exists(b => In(b, c.MidX, c.MidY)) && !report.Changed.Exists(a => c.MidX >= a.L && c.MidX <= a.R && c.MidY >= a.B && c.MidY <= a.T))
                 return $"a letter outside the boxes was lost (at {c.MidX:0},{c.MidY:0})";
+        // The letters of a stamp or field are on the page now; that they look the same is checked below
+        foreach (var k in have.Keys.ToList()) if (report.Notes.Exists(n => k.Item2 >= n.L - 1 && k.Item2 <= n.R + 1 && k.Item3 >= n.B - 1 && k.Item3 <= n.T + 1)) have[k] = 0;
         if (have.FirstOrDefault(h => h.Value > 0) is { Value: > 0 } extra)
         {
             var near = source.GetTextLayout(page).Chars.Where(c => c.Unicode == extra.Key.Item1).Select(c => (c.HasBox, D: Math.Max(Math.Abs(c.MidX - extra.Key.Item2), Math.Abs(c.MidY - extra.Key.Item3)))).OrderBy(c => c.D).FirstOrDefault();
@@ -2845,7 +2961,7 @@ public static partial class PdfRedaction
         if (!map.IsValid) return "the page has no clear size";
         byte[] Shot(PdfEngine e)
         {
-            var bmp = new FormatConvertedBitmap(e.RenderPage(page, w, h, rotationSteps: 0, dpi: 72 * scale, forPrint: true, lcdText: false), PixelFormats.Bgr32, null, 0);
+            var bmp = new FormatConvertedBitmap(e.RenderPage(page, w, h, rotationSteps: 0, dpi: 72 * scale, forPrint: false, lcdText: false), PixelFormats.Bgr32, null, 0);
             byte[] px = new byte[w * 4 * h];
             bmp.CopyPixels(px, w * 4, 0);
             return px;
@@ -2861,8 +2977,32 @@ public static partial class PdfRedaction
         foreach (PdfRect b in boxes) Leave(Math.Min(b.Left, b.Right), Math.Min(b.Bottom, b.Top), Math.Max(b.Left, b.Right), Math.Max(b.Bottom, b.Top), 1);
         foreach (var (l, b, r, t) in report.Changed) Leave(l, b, r, t, 0.5);
         int differ = 0;
+        static int Apart(byte[] a, int i, byte[] b, int j) => Math.Max(Math.Abs(a[i] - b[j]), Math.Max(Math.Abs(a[i + 1] - b[j + 1]), Math.Abs(a[i + 2] - b[j + 2])));
+        // The viewer sets a note on whole points of the screen, the page does not: there each point is compared as the mean of its neighbourhood, one point to each side
+        List<System.Windows.Rect> notes = [.. report.Notes.Select(n => map.PdfRectToDip(new PdfRect(n.L, n.T, n.R, n.B)))];
+        bool Beside(byte[] a, byte[] b, int k)
+        {
+            int col = k % w, row = k / w;
+            byte[] here = Mean(a, row, col);
+            for (int r = Math.Max(0, row - 1); r <= Math.Min(h - 1, row + 1); r++)
+                for (int c = Math.Max(0, col - 1); c <= Math.Min(w - 1, col + 1); c++)
+                    if (Apart(here, 0, Mean(b, r, c), 0) <= 48) return true;
+            return false;
+        }
+        byte[] Mean(byte[] a, int row, int col)
+        {
+            int n = 0, p0 = 0, p1 = 0, p2 = 0;
+            for (int r = Math.Max(0, row - 1); r <= Math.Min(h - 1, row + 1); r++)
+                for (int c = Math.Max(0, col - 1); c <= Math.Min(w - 1, col + 1); c++, n++)
+                {
+                    int i = (r * w + c) * 4;
+                    p0 += a[i]; p1 += a[i + 1]; p2 += a[i + 2];
+                }
+            return [(byte)(p0 / n), (byte)(p1 / n), (byte)(p2 / n)];
+        }
         for (int i = 0, k = 0; k < skip.Length; i += 4, k++)
-            if (!skip[k] && Math.Max(Math.Abs(x[i] - y[i]), Math.Max(Math.Abs(x[i + 1] - y[i + 1]), Math.Abs(x[i + 2] - y[i + 2]))) > 64) differ++;
+            if (!skip[k] && Apart(x, i, y, i) > 64
+                && !(notes.Exists(n => k % w >= n.Left - 2 && k % w <= n.Right + 2 && k / w >= n.Top - 2 && k / w <= n.Bottom + 2) && Beside(x, y, k) && Beside(y, x, k))) differ++;
         return differ > (report.Pictures > 0 ? 80 : 20) ? $"it looks different outside the boxes ({differ} points)" : null;
     }
 

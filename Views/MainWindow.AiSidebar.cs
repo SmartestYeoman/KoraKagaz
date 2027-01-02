@@ -78,7 +78,13 @@ public partial class MainWindow
     {
         if (_mcpServer is null) return;
         try { _mcpServer.StartLocalHttpServer(_aiSettings.McpHttpPort); }
-        catch (Exception ex) { AppLogger.Warn("MCP", "Could not start local HTTP MCP listener", ex.Message); }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("MCP", "Could not start local HTTP MCP listener", ex.Message);
+            string why = $"Address {_aiSettings.McpHttpPort} on this computer is used by another program, perhaps by a second KoraKagaz. Close it, then switch the connection off and on again under Connect AI.";
+            // At the start of the app the window is not there yet
+            if (IsLoaded) SayFailed("Other AI programs cannot connect", why); else Loaded += (_, _) => SayFailed("Other AI programs cannot connect", why);
+        }
     }
 
     private void AiSidebarToggle_Click(object sender, RoutedEventArgs e)
@@ -232,7 +238,7 @@ public partial class MainWindow
                 {
                     var sfd = new SaveFileDialog { Filter = "PDF Document (*.pdf)|*.pdf", FileName = Path.GetFileNameWithoutExtension(sourceFileName) + "_Translated.pdf" };
                     DialogPathMemory.ApplySaveDirectory(sfd, sourceDir);
-                    if (sfd.ShowDialog(this) == true)
+                    if (Outside.Choose(sfd, this) == true)
                     {
                         DialogPathMemory.RememberSavePath(sfd.FileName);
                         byte[] pdfBytes = OfficeToPdfService.ConvertMarkdownToPdf(res.ResponseText, "Translated Document");
@@ -279,7 +285,7 @@ public partial class MainWindow
                 FileName = Path.GetFileNameWithoutExtension(eng.FileName) + "_Extracted.xlsx"
             };
             DialogPathMemory.ApplySaveDirectory(sfd, Path.GetDirectoryName(eng.FilePath));
-            if (sfd.ShowDialog(this) != true) return;
+            if (Outside.Choose(sfd, this) != true) return;
             DialogPathMemory.RememberSavePath(sfd.FileName);
 
             AppendAiMessage("Action", "Extract structured tables to Excel (.xlsx)", []);
@@ -310,7 +316,7 @@ public partial class MainWindow
             if (!_isClosed)
             {
                 AppendAiMessage("Error", $"Could not extract to Excel: {ex.Plain()}", []);
-                _activeView.ShowToast($"AI Excel export failed: {ex.Plain()}");
+                SayFailed("Tables to Excel did not work", ex.Plain());
             }
         }
     }
@@ -358,7 +364,7 @@ public partial class MainWindow
             if (!_isClosed)
             {
                 AppendAiMessage("Error", ex.Plain(), []);
-                _activeView.ShowToast($"AI redaction review failed: {ex.Plain()}");
+                SayFailed("The search for private data did not work", ex.Plain());
             }
         }
     }

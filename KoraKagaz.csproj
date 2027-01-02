@@ -12,14 +12,16 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>KoraKagaz.ico</ApplicationIcon>
-    <Version>2.3.0</Version>
-    <AssemblyVersion>2.3.0.0</AssemblyVersion>
-    <FileVersion>2.3.0.0</FileVersion>
+    <Version>2.3.2</Version>
+    <AssemblyVersion>2.3.2.0</AssemblyVersion>
+    <FileVersion>2.3.2.0</FileVersion>
     <Product>KoraKagaz</Product>
     <Authors>SmartestYeoman</Authors>
     <Company>SmartestYeoman</Company>
     <Copyright>Copyright (c) 2026 SmartestYeoman</Copyright>
     <Description>Open-source, local-first native PDF studio for Windows. Fast, offline-first, and built for the complete PDF workflow — zero cloud uploads, subscriptions, or telemetry.</Description>
+    <!-- Copies of the source for tests lie there -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);QA/reports/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">

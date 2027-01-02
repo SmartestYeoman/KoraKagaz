@@ -19,9 +19,14 @@ public static partial class PdfOperations
         private PdfiumDocHandle? _doc;
 
         /// <summary>Pictures with places in points from the lower left corner of the page as it is seen. Nothing is taken from the areas in <paramref name="skip"/>.</summary>
-        public List<PageEmbeddedImage> Get(int pageIndex, IReadOnlyList<Rect> skip)
+        /// <param name="fills">The cells of those tables that have a colour.</param>
+        /// <param name="tables">Tables that are drawn anew, on the page as it is seen: straight lines and boxes inside them are left out, everything else there stays, such as a seal behind the table.</param>
+        /// <param name="seen">From a place in the PDF to the page as it is seen.</param>
+        /// <param name="rules">The lines of those tables. Cleared where one drawing holds the lines of a table together with more.</param>
+        public List<PageEmbeddedImage> Get(int pageIndex, IReadOnlyList<Rect> skip, IReadOnlyList<Rect> tables, IReadOnlyList<Rect> rules, IReadOnlyList<Rect> fills, Func<PdfRect, Rect> seen)
         {
             int w, h;
+            var mixed = new List<Rect>();
             byte[] px;
             double pageH;
             lock (PdfiumNative.SyncRoot)
@@ -36,8 +41,8 @@ public static partial class PdfOperations
                     for (int i = PdfiumNative.FPDFPage_CountObjects(page) - 1; i >= 0; i--)
                     {
                         IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
-                        if (IsTakenElsewhere(obj, PdfiumNative.FS_MATRIX.Identity)) { if (PdfiumNative.FPDFPage_RemoveObject(page, obj)) PdfiumNative.FPDFPageObj_Destroy(obj); }
-                        else left += KeepDrawings(obj, PdfiumNative.FS_MATRIX.Identity, 0);
+                        if (IsTakenElsewhere(obj, PdfiumNative.FS_MATRIX.Identity) || OfTable(obj, PdfiumNative.FS_MATRIX.Identity)) { if (PdfiumNative.FPDFPage_RemoveObject(page, obj)) PdfiumNative.FPDFPageObj_Destroy(obj); }
+                        else left += KeepDrawings(obj, PdfiumNative.FS_MATRIX.Identity, 0, OfTable);
                     }
                     if (left == 0) return [];
 
@@ -61,8 +66,50 @@ public static partial class PdfOperations
                 }
             }
 
+            // Only what the table draws again itself is left out. A seal, a box in a cell or a pattern behind the table stays.
+            bool OfTable(IntPtr obj, PdfiumNative.FS_MATRIX at)
+            {
+                if (tables.Count == 0 || PdfiumNative.FPDFPageObj_GetType(obj) != PdfiumNative.FPDF_PAGEOBJ_PATH || !PdfiumNative.FPDFPageObj_GetBounds(obj, out float l, out float b, out float r, out float t)) return false;
+                if (PdfiumNative.FPDFPageObj_GetMatrix(obj, out var own)) at = PdfiumNative.FS_MATRIX.Multiply(own, at);
+                Point Seen(double x, double y) { (double px, double py) = at.Transform(x, y); return seen(new PdfRect(px, py, px, py)).TopLeft; }
+                var corners = new List<Point>();
+                int parts = PdfiumNative.FPDFPath_CountSegments(obj), on = 0, off = 0;
+                Point last = default, start = default;
+                void Side(Point a, Point z)
+                {
+                    if ((a - z).Length < 0.5) return;
+                    bool again = Math.Min(Math.Abs(a.X - z.X), Math.Abs(a.Y - z.Y)) < 0.4;
+                    for (int n = 1; again && n <= 7; n += 2) { Point m = a + (z - a) * (n / 8.0); again = rules.Any(q => q.Contains(m)); }
+                    if (again) on++; else off++;
+                }
+                for (int i = 0; i < parts; i++)
+                {
+                    IntPtr seg = PdfiumNative.FPDFPath_GetPathSegment(obj, i);
+                    if (!PdfiumNative.FPDFPathSegment_GetPoint(seg, out float x, out float y)) return false;
+                    Point here = Seen(x, y);
+                    corners.Add(here);
+                    int kind = PdfiumNative.FPDFPathSegment_GetType(seg);
+                    if (kind == PdfiumNative.FPDF_SEGMENT_MOVETO) start = here;
+                    else if (kind == PdfiumNative.FPDF_SEGMENT_LINETO) Side(last, here);
+                    else off++;
+                    last = here;
+                    if (PdfiumNative.FPDFPathSegment_GetClose(seg)) Side(last, start);
+                }
+                if (corners.Count == 0 || on == 0) return false;
+                var box = new Rect(new Point(corners.Min(q => q.X), corners.Min(q => q.Y)), new Point(corners.Max(q => q.X), corners.Max(q => q.Y)));
+                // A filled area counts only when the cells below it get a colour of their own
+                if (off == 0 && box.Width > 3 && box.Height > 3 && PdfiumNative.FPDFPath_GetDrawMode(obj, out int fill, out _) && fill != 0)
+                {
+                    double coloured = 0;
+                    foreach (Rect f in fills) { Rect both = Rect.Intersect(f, box); if (!both.IsEmpty) coloured += both.Width * both.Height; }
+                    return coloured >= 0.85 * box.Width * box.Height;
+                }
+                if (off > 0 && parts > 12) mixed.Add(Rect.Inflate(box, 2, 2));
+                return off == 0;
+            }
+
             double k = h / pageH;
-            foreach (Rect r in skip)
+            foreach (Rect r in skip.Concat(mixed.SelectMany(m => rules.Concat(fills).Select(q => Rect.Intersect(m, q)))).Where(q => !q.IsEmpty))
             {
                 int x0 = Math.Clamp((int)(r.Left * k), 0, w), x1 = Math.Clamp((int)Math.Ceiling(r.Right * k), 0, w);
                 for (int y = Math.Clamp((int)(r.Top * k), 0, h); y < Math.Clamp((int)Math.Ceiling(r.Bottom * k), 0, h); y++) Array.Clear(px, (y * w + x0) * 4, (x1 - x0) * 4);
@@ -76,7 +123,7 @@ public static partial class PdfOperations
                 var png = new PngBitmapEncoder { Frames = { BitmapFrame.Create(image) } };
                 using var ms = new MemoryStream();
                 png.Save(ms);
-                found.Add(new PageEmbeddedImage(box.X / k, (box.X + box.Width) / k, pageH - (box.Y + box.Height) / k, pageH - box.Y / k, box.Width, box.Height, ms.ToArray()));
+                found.Add(new PageEmbeddedImage(box.X / k, (box.X + box.Width) / k, pageH - (box.Y + box.Height) / k, pageH - box.Y / k, box.Width, box.Height, ms.ToArray()) { IsDrawing = true });
             }
             return found;
         }
@@ -101,7 +148,7 @@ public static partial class PdfOperations
         }
 
         /// <summary>Takes letters and pictures out of a group too. Returns how many drawings are left.</summary>
-        private static int KeepDrawings(IntPtr obj, PdfiumNative.FS_MATRIX parent, int depth)
+        private static int KeepDrawings(IntPtr obj, PdfiumNative.FS_MATRIX parent, int depth, Func<IntPtr, PdfiumNative.FS_MATRIX, bool> ofTable)
         {
             if (PdfiumNative.FPDFPageObj_GetType(obj) != PdfiumNative.FPDF_PAGEOBJ_FORM) return 1;
             if (depth > 6) return 0;
@@ -110,14 +157,14 @@ public static partial class PdfOperations
             for (int i = PdfiumNative.FPDFFormObj_CountObjects(obj) - 1; i >= 0; i--)
             {
                 IntPtr inner = PdfiumNative.FPDFFormObj_GetObject(obj, i);
-                if (IsTakenElsewhere(inner, at)) { if (PdfiumNative.FPDFFormObj_RemoveObject(obj, inner)) PdfiumNative.FPDFPageObj_Destroy(inner); }
-                else left += KeepDrawings(inner, at, depth + 1);
+                if (IsTakenElsewhere(inner, at) || ofTable(inner, at)) { if (PdfiumNative.FPDFFormObj_RemoveObject(obj, inner)) PdfiumNative.FPDFPageObj_Destroy(inner); }
+                else left += KeepDrawings(inner, at, depth + 1, ofTable);
             }
             return left;
         }
 
         /// <summary>Boxes around drawings that hang together. White alone does not count.</summary>
-        private static List<Int32Rect> Pieces(byte[] px, int w, int h)
+        internal static List<Int32Rect> Pieces(byte[] px, int w, int h, int most = MostPieces)
         {
             int cw = (w + Cell - 1) / Cell, ch = (h + Cell - 1) / Cell;
             var ink = new bool[cw * ch];
@@ -143,7 +190,7 @@ public static partial class PdfOperations
                 int px0 = x0 * Cell, py0 = y0 * Cell;
                 boxes.Add(new Int32Rect(px0, py0, Math.Min(w, (x1 + 1) * Cell) - px0, Math.Min(h, (y1 + 1) * Cell) - py0));
             }
-            if (boxes.Count <= MostPieces) return boxes;
+            if (boxes.Count <= most) return boxes;
             int l = boxes.Min(b => b.X), t = boxes.Min(b => b.Y);
             return [new Int32Rect(l, t, boxes.Max(b => b.X + b.Width) - l, boxes.Max(b => b.Y + b.Height) - t)];
         }

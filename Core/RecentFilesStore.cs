@@ -103,6 +103,7 @@ public static class RecentFilesStore
             catch (Exception ex)
             {
                 ioFailed = ex is not JsonException;
+                SafeFile.NotRead(path);
                 AppLogger.Warn("Recent", "Could not read recent.json", ex.Message);
                 return [];
             }

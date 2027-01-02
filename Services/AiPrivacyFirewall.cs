@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -165,6 +166,7 @@ public static class AiConfigStore
             }
             catch (Exception ex)
             {
+                SafeFile.NotRead(path);
                 AppLogger.Warn("AI", "Failed to load AI config; defaulting to Offline", ex.Message);
                 return new AiConnectionSettings();
             }
@@ -782,7 +784,7 @@ public static partial class AiPrivacyFirewall
         }
 
         string digitalRaw = await Task.Run(() => engine.GetPageText(pageIndex) ?? string.Empty, ct).ConfigureAwait(false);
-        TextQualityReport quality = TextQualitySanitizer.EvaluateTextQuality(digitalRaw);
+        TextQualityReport quality = autoOcr ? await TrueText.JudgeAsync(engine, pageIndex, digitalRaw, ct).ConfigureAwait(false) : TextQualitySanitizer.EvaluateTextQuality(digitalRaw);
         bool usedOcr = false;
         string? note = null;
         int visualCount = 0;
@@ -878,6 +880,8 @@ public static partial class AiPrivacyFirewall
             if (addedLines > 0) wholePage = plain;
         }
 
+        finalContent = await Task.Run(() => WithFilledFields(engine, pageIndex, finalContent), ct).ConfigureAwait(false);
+
         var result = new ExtractedAiPage(finalContent, usedOcr, actuallyMarkdown, note, visualCount, digitalRaw.Length, wholePage, doubtful);
         lock (CacheSync)
         {
@@ -886,6 +890,26 @@ public static partial class AiPrivacyFirewall
             PageTextCache[cacheKey] = result;
         }
         return result;
+    }
+
+    private static readonly ConditionalWeakTable<PdfEngine, ILookup<int, PdfFormFieldInfo>> FieldsOf = [];
+
+    /// <summary>What was typed into a form is seen on the page but is no part of its text. Added before anything is masked. Comments are not sent.</summary>
+    private static string WithFilledFields(PdfEngine engine, int page, string content)
+    {
+        if (!engine.HasInteractiveForm) return content;
+        var lines = new List<string>();
+        foreach (PdfFormFieldInfo f in FieldsOf.GetValue(engine, static e => e.ReadFormFields().ToLookup(f => f.PageIndex))[page])
+        {
+            string label = string.IsNullOrWhiteSpace(f.Tooltip) ? f.Name : f.Tooltip;
+            if (f.Kind is PdfFormFieldKind.CheckBox or PdfFormFieldKind.RadioButton)
+            {
+                if (f.IsChecked) lines.Add($"- {label}: ticked{(f.ExportValue is "" or "Yes" or "On" or "Off" ? "" : $" ({f.ExportValue})")}");
+            }
+            else if ((f.Kind is PdfFormFieldKind.Text or PdfFormFieldKind.ComboBox or PdfFormFieldKind.ListBox) && !string.IsNullOrWhiteSpace(f.Value))
+                lines.Add($"- {label}: {Regex.Replace(f.Value.Trim(), @"\s+", " ")}");
+        }
+        return lines.Count == 0 ? content : $"{content}\n\nFilled in on this page:\n{string.Join('\n', lines)}";
     }
 
     private static string NormalizeCategoryTag(string category)

@@ -109,9 +109,25 @@ public static partial class PdfSignatureService
         Anybody
     }
 
+#if INCLUDE_QA_TOOLS
+    /// <summary>For tests only, not in the app that is given out: the only roots that count as trusted.</summary>
+    internal static X509Certificate2Collection? RootsForTests;
+#endif
+
+    [Conditional("INCLUDE_QA_TOOLS")]
+    private static void UseTestRoots(X509ChainPolicy policy)
+    {
+#if INCLUDE_QA_TOOLS
+        if (RootsForTests is not { } roots) return;
+        policy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        policy.CustomTrustStore.AddRange(roots);
+#endif
+    }
+
     private static bool BuildChain(X509Chain chain, X509Certificate2 cert, CertificateLookup lookup)
     {
         X509ChainPolicy policy = chain.ChainPolicy;
+        UseTestRoots(policy);
         if (StrictOfflineRevocation) lookup = CertificateLookup.Nobody;
         if (lookup == CertificateLookup.TrustedIssuers)
         {
@@ -150,6 +166,17 @@ public static partial class PdfSignatureService
         using var cert = X509CertificateLoader.LoadCertificate(certBytes);
         const uint CERT_STORE_CERTIFICATE_CONTEXT = 1;
         CryptUIDlgViewContext(CERT_STORE_CERTIFICATE_CONTEXT, cert.Handle, ownerHwnd, title ?? "Digital Signature Certificate", 0, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// Whether "Trust Certificate" is of use: the signature is in order, only the certificate is unknown, and it is its own issuer.
+    /// Windows does not take a certificate that someone else issued as a starting point of trust, so for those the button would change nothing.
+    /// </summary>
+    internal static bool CanBeTrusted(SignatureVerificationResult r)
+    {
+        if (r.Verdict != SignatureVerdict.Unknown || r.ChainTrusted || r.CertificateBytes is not { Length: > 0 }) return false;
+        using X509Certificate2 cert = X509CertificateLoader.LoadCertificate(r.CertificateBytes);
+        return cert.SubjectName.RawData.AsSpan().SequenceEqual(cert.IssuerName.RawData);
     }
 
     /// <summary>Installs a certificate into the current user's Windows Trusted Root Certification Authorities store (Windows prompts the user for confirmation).</summary>
@@ -211,6 +238,28 @@ public static partial class PdfSignatureService
     /// Preserves all earlier signatures when signing an already-signed PDF!
     /// </summary>
     public static byte[] SignPdf(byte[] pdfBytes, string? password, SignatureOptions opts)
+    {
+        LtvValidationBundle? proofs = GatherProofs(opts);
+        byte[] signed = SignHere(pdfBytes, password, opts, proofs, out int place);
+        return WithTimeStamp(signed, place, opts, out _);
+    }
+
+    /// <summary>What the user asked for but the internet did not give, in words. Null when nothing is missing.</summary>
+    internal static string? MissingFrom(SignatureOptions opts, LtvValidationBundle? proofs, bool stamped)
+    {
+        var missing = new List<string>();
+        if (opts.IncludeTimestamp && !stamped)
+            missing.Add("The time stamp services gave no answer, so this signature has no time stamp.");
+        if (opts.EmbedLtvDss && proofs is not { Crls.Count: > 0 } and not { Ocsps.Count: > 0 } && CertificateHasRevocationUrls(opts.Certificate))
+            missing.Add("The issuer of the certificate gave no answer, so its proof is not in the file.");
+        return missing.Count == 0 ? null : string.Join(" ", missing);
+    }
+
+    /// <summary>
+    /// Signs without going online: the window of a USB token must open from the app's own thread, and that thread must not wait for servers.
+    /// <paramref name="place"/> is where the signature stands in the file.
+    /// </summary>
+    internal static byte[] SignHere(byte[] pdfBytes, string? password, SignatureOptions opts, LtvValidationBundle? preSignLtv, out int place)
     {
         var sw = Stopwatch.StartNew();
         if (opts.Certificate is null || !opts.Certificate.HasPrivateKey)
@@ -300,24 +349,6 @@ public static partial class PdfSignatureService
         if (string.IsNullOrWhiteSpace(signerCn)) signerCn = opts.Certificate.Subject;
         string issuerCnForCheck = opts.Certificate.GetNameInfo(X509NameType.SimpleName, true);
         bool needsUnicodeApImage = opts.VisibleRect is not null && NeedsPicture(signerCn, issuerCnForCheck, opts);
-
-        // Collect PAdES-LTV chain certs + OCSP/CRL revocation proofs BEFORE signing so /DSS is embedded
-        // inside the SAME signed incremental update (100% ByteRange coverage, 0 bytes after /DocMDP /P 1 lock —
-        // validated cleanly by Adobe Acrobat, Foxit, PDF-XChange, and KoraKagaz alike).
-        LtvValidationBundle? preSignLtv = null;
-        if (opts.EmbedLtvDss)
-        {
-            try
-            {
-                LtvValidationBundle gathered = CollectLtvValidationData(opts.Certificate, null, null);
-                if (gathered.Certs.Count > 0 || gathered.Crls.Count > 0 || gathered.Ocsps.Count > 0)
-                    preSignLtv = gathered;
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("DSC", "Pre-sign LTV collection fallback", ex.Message);
-            }
-        }
 
         int sigObjNum = nextObj++;
         int widgetObjNum = targetExistingWidgetObj > 0 ? targetExistingWidgetObj : nextObj++;
@@ -531,15 +562,11 @@ public static partial class PdfSignatureService
         using var own = new X509Chain();
         own.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         own.ChainPolicy.DisableCertificateDownloads = StrictOfflineRevocation;
+        UseTestRoots(own.ChainPolicy);
         own.Build(opts.Certificate);
         foreach (X509ChainElement link in own.ChainElements.Skip(1)) signer.Certificates.Add(link.Certificate);
         signer.SignedAttributes.Add(new Pkcs9SigningTime(now.UtcDateTime));
         cms.ComputeSignature(signer, opts.SilentPin);
-
-        // Optional RFC 3161 Trusted Timestamp (sends only 32-byte signature hash; falls back cleanly if offline)
-        Rfc3161TimestampToken? tsaToken = null;
-        if (opts.IncludeTimestamp && !StrictOfflineRevocation)
-            TryAttachRfc3161Timestamp(cms, opts.TsaUrl, out tsaToken);
 
         byte[] derSig = cms.Encode();
         string hexSig = Convert.ToHexString(derSig);
@@ -547,12 +574,13 @@ public static partial class PdfSignatureService
             throw new InvalidOperationException($"Signature size ({derSig.Length} bytes) exceeds placeholder capacity.");
 
         byte[] hexBytes = Encoding.ASCII.GetBytes(hexSig);
-        Buffer.BlockCopy(hexBytes, 0, output, checked((int)(contentsLtPos + 1)), hexBytes.Length);
+        place = checked((int)(contentsLtPos + 1));
+        Buffer.BlockCopy(hexBytes, 0, output, place, hexBytes.Length);
 
         // /DSS (certs + OCSP/CRL proofs) was embedded inside the signed revision above so ByteRange covers 100% of the file
         // with zero trailing incremental modifications after /DocMDP /P 1 or /FieldMDP locks.
 
-        AppLogger.Action("DSC", $"Signed PDF on page {clampedPageIdx + 1} with '{signerCn}' ({derSig.Length}B CMS, TSA={tsaToken is not null}, LTV={opts.EmbedLtvDss}) in {sw.ElapsedMilliseconds}ms");
+        AppLogger.Action("DSC", $"Signed PDF on page {clampedPageIdx + 1} with '{signerCn}' ({derSig.Length}B CMS, LTV={opts.EmbedLtvDss}) in {sw.ElapsedMilliseconds}ms");
         return output;
     }
 
@@ -560,12 +588,8 @@ public static partial class PdfSignatureService
         IntPtr doc,
         List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)> rawSigs)
     {
-        int count = PdfiumNative.FPDF_GetSignatureCount(doc);
-        for (int i = 0; i < count; i++)
+        foreach (IntPtr sig in SignedLocked(doc))
         {
-            IntPtr sig = PdfiumNative.FPDF_GetSignatureObject(doc, i);
-            if (sig == IntPtr.Zero) continue;
-
             uint cLen = PdfiumNative.FPDFSignatureObj_GetContents(sig, null, 0);
             byte[] contents = cLen > 0 ? new byte[cLen] : [];
             if (cLen > 0) PdfiumNative.FPDFSignatureObj_GetContents(sig, contents, cLen);
@@ -580,8 +604,13 @@ public static partial class PdfSignatureService
 
             rawSigs.Add((contents, br, subFilter, reason, time));
         }
-        return count;
+        return rawSigs.Count;
     }
+
+    /// <summary>The boxes that hold a signature. PDFium counts every box for one, also those that nobody has signed yet.</summary>
+    internal static List<IntPtr> SignedLocked(IntPtr doc)
+        => [.. Enumerable.Range(0, Math.Max(0, PdfiumNative.FPDF_GetSignatureCount(doc))).Select(i => PdfiumNative.FPDF_GetSignatureObject(doc, i))
+            .Where(s => s != IntPtr.Zero && (PdfiumNative.FPDFSignatureObj_GetContents(s, null, 0) > 0 || PdfiumNative.FPDFSignatureObj_GetByteRange(s, null, 0) > 0 || PdfiumNative.FPDFSignatureObj_GetSubFilter(s, null, 0) > 1))];
 
     internal static void ScanSignedWidgetsOnPageLocked(
         IntPtr doc,
@@ -672,7 +701,7 @@ public static partial class PdfSignatureService
         if (string.IsNullOrEmpty(cacheKey))
             cacheKey = $"{Convert.ToHexString(SHA256.HashData(pdfBytes))}:{(effectiveOnline ? "open" : "0")}";
 
-        return VerifyExtractedSignatures(pdfBytes, rawSigs, sigWidgets, lookup, cacheKey);
+        return VerifyExtractedSignatures(pdfBytes, rawSigs, sigWidgets, lookup, cacheKey, engine.OpenedPassword);
     }
 
     /// <summary>Inspects and cryptographically verifies every digital signature in the PDF via PDFium + SignedCms + X509Chain.</summary>
@@ -735,7 +764,7 @@ public static partial class PdfSignatureService
             mem?.Dispose();
         }
 
-        return VerifyExtractedSignatures(pdfBytes, rawSigs, sigWidgets, effectiveOnline ? CertificateLookup.Anybody : CertificateLookup.Nobody, cacheKey);
+        return VerifyExtractedSignatures(pdfBytes, rawSigs, sigWidgets, effectiveOnline ? CertificateLookup.Anybody : CertificateLookup.Nobody, cacheKey, password);
     }
 
     private static List<SignatureVerificationResult> VerifyExtractedSignatures(
@@ -743,9 +772,18 @@ public static partial class PdfSignatureService
         List<(byte[] Contents, int[] ByteRange, string SubFilter, string Reason, string Time)> rawSigs,
         List<(int PageIndex, PdfRect? Rect, string FieldName)> sigWidgets,
         CertificateLookup lookup,
-        string cacheKey)
+        string cacheKey,
+        string? password)
     {
         var results = new List<SignatureVerificationResult>();
+
+        byte[]? now = null;
+        // Null: only further signatures came after that place in the file
+        string? ChangedSince(long end)
+        {
+            try { return PdfComposer.ChangedBesidesSigning(PdfComposer.Prepare(pdfBytes[..(int)end], password), now ??= PdfComposer.Prepare(pdfBytes, password)); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { return "it could not be compared: " + ex.Message; }
+        }
 
         // Map sigObjNum -> FieldName (/T) so multi-page co-signatures bind to their exact widget bounds
         Dictionary<int, string> sigObjToField = BuildSigObjToFieldNameMap(pdfBytes);
@@ -754,7 +792,7 @@ public static partial class PdfSignatureService
         for (int i = 0; i < rawSigs.Count; i++)
         {
             var s = rawSigs[i];
-            SignatureVerificationResult ver = VerifySingleSignature(i + 1, rawSigs.Count, pdfBytes, s.Contents, s.ByteRange, s.SubFilter, s.Reason, s.Time, lookup);
+            SignatureVerificationResult ver = VerifySingleSignature(i + 1, rawSigs.Count, pdfBytes, s.Contents, s.ByteRange, s.SubFilter, s.Reason, s.Time, lookup, ChangedSince);
 
             int matchedIdx = -1;
             int sigObjId = TryFindSigObjNumByByteRange(pdfBytes, s.ByteRange);
@@ -861,7 +899,8 @@ public static partial class PdfSignatureService
         string subFilter,
         string reason,
         string rawTime,
-        CertificateLookup lookup)
+        CertificateLookup lookup,
+        Func<long, string?> changedSince)
     {
         string signerName = "Signer";
         string issuerName = "Certificate Authority";
@@ -1181,6 +1220,11 @@ public static partial class PdfSignatureService
         if (integrityOk && !coversFull)
         {
             postChange = AnalyzePostSignatureChanges(pdfBytes, byteRange, maxCoveredOffset, isLastSignature);
+            if (postChange is PostSignChangeKind.CoSignatureOnly or PostSignChangeKind.LtvDssOnly && changedSince(maxCoveredOffset) is { } what)
+            {
+                AppLogger.Warn("DSC", "Something besides signatures was added after a signature", what);
+                postChange = PostSignChangeKind.ContentModified;
+            }
             if (postChange == PostSignChangeKind.DocMdpLockViolated)
             {
                 integrityOk = false;
@@ -1314,6 +1358,9 @@ public static partial class PdfSignatureService
 
             bool existed = objNum > 0 && ExistedInSignedRevision(objNum);
 
+            // Dates and the name of the program, which other programs note when they add a signature
+            if (existed && IsDocumentDetails(signedXref, objNum, objDict, hasStream)) return false;
+
             if (hasStream && existed && !Regex.IsMatch(objDict, @"/Type\s*/XRef\b|/Type\s*/ObjStm\b"))
                 return true;
 
@@ -1402,7 +1449,7 @@ public static partial class PdfSignatureService
                 }
                 else
                 {
-                    bool allowedNewStream = dssAllowedStreamIds.Contains(objNum)
+                    bool allowedNewStream = dssAllowedStreamIds.Contains(objNum) || IsDocumentDetails(signedXref, objNum, dictPart, hasStream: true)
                         || Regex.IsMatch(dictPart, @"/Subtype\s*/Form\b|/Type\s*/XRef\b|/Subtype\s*/Image\b|/Type\s*/Font");
                     if (!allowedNewStream)
                         return PostSignChangeKind.ContentModified;
@@ -1412,6 +1459,11 @@ public static partial class PdfSignatureService
 
         return PostSignChangeKind.CoSignatureOnly;
     }
+
+    /// <summary>The date, title and program name of a document, in one of the two forms. Nothing of it is seen on a page.</summary>
+    private static bool IsDocumentDetails(XrefInfo signed, int objNum, string objDict, bool hasStream) =>
+        hasStream ? Regex.IsMatch(objDict, @"/Type\s*/Metadata\b", RegexOptions.None, RegexTimeout) && Regex.IsMatch(objDict, @"/Subtype\s*/XML\b", RegexOptions.None, RegexTimeout)
+        : signed.InfoObjRef is { } info && Regex.Match(info, @"\d+") is { Success: true } m && m.Value == objNum.ToString(CultureInfo.InvariantCulture) && !Regex.IsMatch(objDict, @"/(?:Type|Subtype|Kids|FT|S|Contents)\b", RegexOptions.None, RegexTimeout);
 
     private static bool ContainsDisallowedPostSignTokens(string pdfObjectText)
         => Regex.IsMatch(pdfObjectText, @"/Subtype\s*/(?:Text|FreeText|Highlight|Underline|StrikeOut|Squiggly|Stamp|Square|Circle|Line|Ink|Polygon|PolyLine|Redact|FileAttachment|Link|Popup|Sound|Movie|Screen|RichMedia)\b")
@@ -1626,7 +1678,7 @@ public static partial class PdfSignatureService
             {
                 mem = SafeHGlobalBuffer.FromBytes(pdfBytes);
                 doc = PdfiumNative.FPDF_LoadMemDocument(mem.Pointer, pdfBytes.Length, password);
-                return doc == IntPtr.Zero ? 0 : Math.Max(0, PdfiumNative.FPDF_GetSignatureCount(doc));
+                return doc == IntPtr.Zero ? 0 : SignedLocked(doc).Count;
             }
             finally { if (doc != IntPtr.Zero) PdfiumNative.FPDF_CloseDocument(doc); mem?.Dispose(); }
         }

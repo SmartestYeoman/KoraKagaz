@@ -17,13 +17,22 @@ public partial class MainWindow
         internal required ProgressBar Bar { get; init; }
         internal required StackPanel Buttons { get; init; }
         internal PdfEngine? Engine;
-        /// <summary>The result exists only in memory until the user takes it.</summary>
+        /// <summary>The result belongs into the open document.</summary>
         internal bool ResultNotSaved;
+        /// <summary>Whether the result needs an answer first, such as where to save it.</summary>
+        internal Func<bool>? AsksFirst;
+        /// <summary>The tool says itself what it did, so there is nothing to ask.</summary>
+        internal bool SaysItself;
+        /// <summary>Not a running tool but a message about a finished one.</summary>
+        internal bool IsNote;
+        internal bool Stays;
         /// <summary>What came out, when there is more to say than "saved".</summary>
         internal string? Outcome;
         /// <summary>There is no result to look at: the card goes away by itself.</summary>
         internal bool NothingToShow;
         internal bool Running = true;
+        /// <summary>The user asked for the result, so it may come to the front.</summary>
+        internal bool Pressed;
         /// <summary>True once the user asks for the result, false when there is none or it is not wanted.</summary>
         internal readonly TaskCompletionSource<bool> Taken = new();
 
@@ -40,14 +49,32 @@ public partial class MainWindow
     internal IReadOnlyList<BackgroundJob> BackgroundJobs => _backgroundJobs;
 
     /// <summary>Shows a tool window. When its work takes longer it goes on in the background, and this waits until the user asks for the result.</summary>
-    internal async Task<bool> ShowToolAsync(Window dialog, PdfEngine? document = null, bool resultNotSaved = false)
+    internal async Task<bool> ShowToolAsync(Window dialog, PdfEngine? document = null, bool resultNotSaved = false, Func<bool>? asksFirst = null, bool saysItself = false)
+    {
+        Action? unused = null;
+        if (_sameChoices is { } same && same.Window == dialog.GetType())
+        {
+            unused = same.Unused;
+            dialog.Loaded += (_, _) => ToolChoices.Put(dialog, same.Choices);
+        }
+        _sameChoices = null;
+        bool taken = await ShowAndWaitAsync(dialog, document, resultNotSaved, asksFirst, saysItself);
+        if (taken || unused is null) return taken;
+        while (IsLoaded && HandsBusy()) await Task.Delay(200);
+        if (IsLoaded) unused();
+        return false;
+    }
+
+    private async Task<bool> ShowAndWaitAsync(Window dialog, PdfEngine? document, bool resultNotSaved, Func<bool>? asksFirst, bool saysItself)
     {
         if (dialog.ShowDialog() == true) return true;
         if (DialogChrome.ShellOf(dialog)?.Background is not { } job) return false;
         job.Engine = document;
         job.ResultNotSaved = resultNotSaved;
+        job.AsksFirst = asksFirst;
+        job.SaysItself = saysItself;
         bool taken = await job.Taken.Task;
-        if (taken && FindTabForEngine(document) is { } tab && _tabs.IndexOf(tab) is var at && at != _activeTabIndex) ActivateTab(at);
+        if (taken && job.Pressed && FindTabForEngine(document) is { } tab && _tabs.IndexOf(tab) is var at && at != _activeTabIndex) ActivateTab(at);
         return taken;
     }
 
@@ -65,6 +92,18 @@ public partial class MainWindow
 
     internal BackgroundJob MoveToBackground(string title, CancellationTokenSource cancel, Task<bool> work, string stopLabel = "Stop")
     {
+        BackgroundJob job = AddCard(title, cancel);
+        Button stop = DialogChrome.SecondaryButton(stopLabel, (_, _) => { });
+        Slim(stop);
+        stop.Click += (_, _) => { stop.IsEnabled = false; job.Detail.Text = "Stopping..."; try { cancel.Cancel(); } catch (ObjectDisposedException) { /* it finished in the same moment */ } };
+        job.Buttons.Children.Add(stop);
+        AppLogger.Action("Task", $"Goes on in the background: {title}");
+        _ = FollowAsync(job, work);
+        return job;
+    }
+
+    private BackgroundJob AddCard(string title, CancellationTokenSource cancel)
+    {
         var head = new TextBlock { Text = title.TrimEnd('.'), FontSize = 11, FontWeight = FontWeights.SemiBold, MaxWidth = 210, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
         head.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInkBrush");
         var detail = new TextBlock { FontSize = 11, Margin = new Thickness(8, 0, 0, 0), MaxWidth = 230, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, Text = "You can go on working" };
@@ -79,16 +118,10 @@ public partial class MainWindow
         System.Windows.Automation.AutomationProperties.SetLiveSetting(head, System.Windows.Automation.AutomationLiveSetting.Polite);
 
         var job = new BackgroundJob { Title = title, Cancel = cancel, Card = card, Head = head, Detail = detail, Bar = bar, Buttons = buttons };
-        Button stop = DialogChrome.SecondaryButton(stopLabel, (_, _) => { });
-        Slim(stop);
-        stop.Click += (_, _) => { stop.IsEnabled = false; detail.Text = "Stopping..."; try { cancel.Cancel(); } catch (ObjectDisposedException) { /* it finished in the same moment */ } };
-        buttons.Children.Add(stop);
         _backgroundJobs.Add(job);
         BackgroundJobsPanel.Children.Add(card);
         SyncJobsBar();
         MotionEffects.PopInFromRight(card, 24, 180);
-        AppLogger.Action("Task", $"Goes on in the background: {title}");
-        _ = FollowAsync(job, work);
         return job;
     }
 
@@ -99,14 +132,26 @@ public partial class MainWindow
         catch (Exception ex) { AppLogger.Error("Task", $"Background tool failed: {job.Title}", ex); }
         job.Running = false;
         if (!done || !IsLoaded) { EndJob(job, false); return; }
+        bool asks = job.AsksFirst?.Invoke() == true;
+        if (job.SaysItself && !asks) { EndJob(job, true); return; }
+        if (job.ResultNotSaved && !asks)
+        {
+            job.Detail.Text = "Putting it into the document...";
+            while (IsLoaded && HandsBusy()) await Task.Delay(200);
+            if (!IsLoaded) { EndJob(job, false); return; }
+            DrainPendingViewEditsSynchronously(); // what is being typed into a form is a change of the document as well
+            // Signatures are lost with any change, and a changed document may not be written over: only then the user is asked
+            if (FindTabForEngine(job.Engine) is { Engine.SignatureCount: 0 }) { EndJob(job, true); return; }
+        }
+        bool elsewhere = job.ResultNotSaved && !asks && FindTabForEngine(job.Engine) is null;
 
         job.Head.Text = "Done: " + job.Title.TrimEnd('.');
-        job.Detail.Text = job.Outcome ?? (job.ResultNotSaved ? "Not in the document yet" : "The file is saved");
+        job.Detail.Text = job.Outcome ?? (elsewhere ? "The document was changed or closed meanwhile" : job.ResultNotSaved ? "Not saved yet" : "The file is saved");
         job.Bar.IsIndeterminate = false;
         job.Bar.Visibility = Visibility.Collapsed;
         job.Buttons.Children.Clear();
         Button close = DialogChrome.SecondaryButton(job.ResultNotSaved ? "Discard" : "Close", (_, _) => EndJob(job, false));
-        Button show = DialogChrome.PrimaryButton(job.ResultNotSaved ? "Use the result" : "Show result", (_, _) => EndJob(job, true), isDefault: false);
+        Button show = DialogChrome.PrimaryButton(elsewhere ? "Open the result beside it" : asks ? "Save..." : job.ResultNotSaved ? "Use the result" : "Show result", (_, _) => { job.Pressed = true; EndJob(job, true); }, isDefault: false);
         Slim(close); Slim(show);
         close.Margin = new Thickness(0, 0, 6, 0);
         job.Buttons.Children.Add(close);

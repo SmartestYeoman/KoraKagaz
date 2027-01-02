@@ -91,9 +91,10 @@ public static partial class QuickSumService
         bool useOcrForScanned = true,
         CancellationToken ct = default)
     {
+        using PdfEngine? upright = await Task.Run(() => engine.Upright(pageIndex, pdfRect), ct).ConfigureAwait(false);
         TableSnipResult snip = await PdfConverterService.ExtractRegionTableAsync(
-            engine,
-            pageIndex,
+            upright ?? engine,
+            upright is null ? pageIndex : 0,
             pdfRect,
             useOcrForScanned: useOcrForScanned,
             mergeWrappedRows: false,

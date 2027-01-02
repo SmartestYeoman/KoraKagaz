@@ -82,13 +82,15 @@ public partial class OrganizePagesControl : UserControl
             e.Handled = true;
     }
 
+    internal bool HasChosen => _selected.Count > 0;
+
     public bool HandleKeyboardShortcut(Key key, ModifierKeys mods)
     {
         if (Visibility != Visibility.Visible || _engine is null) return false;
         bool ctrl = mods == ModifierKeys.Control; // with Shift or Alt these keys mean something else, such as signing
         if (key == Key.Escape)
         {
-            if (_selected.Count > 0)
+            if (HasChosen)
             {
                 _selected.Clear();
                 SyncCardSelectionVisuals();
@@ -225,7 +227,7 @@ public partial class OrganizePagesControl : UserControl
                     return;
                 }
                 _dragStartIndex = idx;
-                _dragStartPoint = e.GetPosition(this);
+                _dragStartPoint = e.At(this);
                 _isDragging = false;
                 HandleCardSelect(idx);
             };
@@ -233,7 +235,7 @@ public partial class OrganizePagesControl : UserControl
             {
                 if (_isBusy || _engine is null || _isDragging) return;
                 if (e.LeftButton != MouseButtonState.Pressed || _dragStartIndex != idx) return;
-                Vector d = e.GetPosition(this) - _dragStartPoint;
+                Vector d = e.At(this) - _dragStartPoint;
                 if (d.Length > 7.0)
                 {
                     _isDragging = true;
@@ -402,8 +404,8 @@ public partial class OrganizePagesControl : UserControl
 
     private void HandleCardSelect(int idx)
     {
-        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
-        bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+        bool ctrl = (Hands.Held & ModifierKeys.Control) == ModifierKeys.Control;
+        bool shift = (Hands.Held & ModifierKeys.Shift) == ModifierKeys.Shift;
 
         if (shift && _lastClickedIndex >= 0)
         {

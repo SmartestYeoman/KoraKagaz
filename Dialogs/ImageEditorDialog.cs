@@ -8,7 +8,6 @@ using Wpf.Ui.Controls;
 using Button = System.Windows.Controls.Button;
 using ComboBox = System.Windows.Controls.ComboBox;
 using Image = System.Windows.Controls.Image;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using ScrollViewer = System.Windows.Controls.ScrollViewer;
@@ -537,7 +536,7 @@ public sealed class ImageEditorDialog : FluentWindow
     {
         double w = _overlayCanvas.ActualWidth, h = _overlayCanvas.ActualHeight;
         if (w < 10 || h < 10) return;
-        Point pos = e.GetPosition(_overlayCanvas);
+        Point pos = e.At(_overlayCanvas);
         Point norm = new(Math.Clamp(pos.X / w, 0, 1), Math.Clamp(pos.Y / h, 0, 1));
 
         if (_tool == EditorTool.Crop)
@@ -583,7 +582,7 @@ public sealed class ImageEditorDialog : FluentWindow
     {
         double w = _overlayCanvas.ActualWidth, h = _overlayCanvas.ActualHeight;
         if (w < 10 || h < 10) return;
-        Point pos = e.GetPosition(_overlayCanvas);
+        Point pos = e.At(_overlayCanvas);
         Point norm = new(Math.Clamp(pos.X / w, 0, 1), Math.Clamp(pos.Y / h, 0, 1));
 
         if (_cropDrag != CropDrag.None)

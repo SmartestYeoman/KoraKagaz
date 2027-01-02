@@ -56,43 +56,54 @@ public static class WindowStateStore
         NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
     };
 
-    public static PersistedWindowState Load(string? customPath = null)
+    private static readonly Lock Gate = new();
+
+    public static PersistedWindowState Load(string? customPath = null) => TryLoad(customPath ?? StorePath) ?? new PersistedWindowState();
+
+    /// <summary>Null when the settings are there but cannot be read.</summary>
+    private static PersistedWindowState? TryLoad(string path)
     {
-        string path = customPath ?? StorePath;
-        for (int attempt = 0; attempt < 3; attempt++)
+        for (int attempt = 1; ; attempt++)
         {
             try
             {
                 if (!File.Exists(path)) return new PersistedWindowState();
-                string json = File.ReadAllText(path);
-                PersistedWindowState? loaded = JsonSerializer.Deserialize<PersistedWindowState>(json, JsonOpts);
-                if (loaded is null) return new PersistedWindowState();
-                return ClampToVirtualScreen(loaded);
+                return JsonSerializer.Deserialize<PersistedWindowState>(File.ReadAllText(path), JsonOpts) is { } loaded ? ClampToVirtualScreen(loaded) : new PersistedWindowState();
             }
-            catch (IOException) when (attempt < 2)
+            catch (IOException) when (attempt < 5)
             {
-                Thread.Sleep(50 * (attempt + 1));
+                Thread.Sleep(50 * attempt);
             }
             catch (Exception ex)
             {
+                SafeFile.NotRead(path);
                 AppLogger.Warn("Settings", "Could not read window_state.json; using defaults", ex.Message);
-                return new PersistedWindowState();
+                return null;
             }
         }
-        return new PersistedWindowState();
     }
 
-    public static void Save(PersistedWindowState state, string? customPath = null)
+    /// <summary>Changes a part of what is stored and leaves the rest. Does nothing when the rest cannot be read.</summary>
+    internal static void Change(Func<PersistedWindowState, PersistedWindowState> change, string? customPath = null)
+    {
+        lock (Gate)
+            if (TryLoad(customPath ?? StorePath) is { } now) Save(change(now), customPath);
+    }
+
+    /// <summary>False when it could not be written.</summary>
+    public static bool Save(PersistedWindowState state, string? customPath = null)
     {
         string path = customPath ?? StorePath;
         string payload = JsonSerializer.Serialize(state, JsonOpts);
         try
         {
-            SafeFile.WriteText(path, payload);
+            lock (Gate) SafeFile.WriteText(path, payload);
+            return true;
         }
         catch (Exception ex)
         {
             AppLogger.Warn("Settings", "Could not save window_state.json", ex.Message);
+            return false;
         }
     }
 
@@ -123,7 +134,7 @@ public static class WindowStateStore
 }
 
 /// <summary>
-/// KoraKagaz v2.3.1 — Signature Studio Design Tokens (Velvet Obsidian Carbon & Crisp Cotton Studio).
+/// KoraKagaz v2.3.2 — Signature Studio Design Tokens (Velvet Obsidian Carbon & Crisp Cotton Studio).
 /// - Crisp Cotton Studio (Light):   #F2EFE9 chrome | #FAF8F5 surface | #FFFFFF elevated | #E2DED6 canvas | #EAE5DC well | #D4CEC3 border | #181615 ink | #C81E30 accent
 /// - Obsidian Carbon (Dark):        #080807 chrome | #100F0E surface | #161513 elevated | #040404 canvas | #0C0B0A well | #211F1C border | #DBD5CC ink | #A92E3C velvet garnet (ZERO blue tint, ZERO eye-poke)
 /// Atomically synchronizes WPF-UI ApplicationThemeManager, ApplicationAccentColorManager, and every custom + native WPF brush.

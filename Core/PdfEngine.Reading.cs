@@ -20,6 +20,23 @@ public sealed partial class PdfEngine
     /// <summary>The names of the attached files, safe to be used as file names.</summary>
     internal List<string> AttachedFiles => _attachedFiles ?? [];
 
+    /// <summary>The pages (from 0) that carry notes, stamps, links or form fields.</summary>
+    public List<int> PagesWithAnnotations()
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            var pages = new List<int>();
+            for (int p = 0; p < PageCount; p++)
+            {
+                IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, p);
+                if (page == IntPtr.Zero) continue;
+                if (PdfiumNative.FPDFPage_GetAnnotCount(page) > 0) pages.Add(p);
+                PdfiumNative.FPDF_ClosePage(page);
+            }
+            return pages;
+        }
+    }
+
     /// <summary>Reads both once, away from the interface.</summary>
     internal void LoadReadingAids()
     {

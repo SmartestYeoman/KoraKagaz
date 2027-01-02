@@ -106,7 +106,7 @@ public static class DialogPathMemory
         {
             if (SafeFile.WhyNotReplaceable(dlg.FileName) is not { } why) return;
             e.Cancel = true;
-            System.Windows.MessageBox.Show(why, "Choose Another Name", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            MessageBox.Show(why, "Choose Another Name", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
         };
     }
 
@@ -194,8 +194,7 @@ public static class DialogPathMemory
         {
             try
             {
-                PersistedWindowState cur = WindowStateStore.Load();
-                WindowStateStore.Save(cur with
+                WindowStateStore.Change(cur => cur with
                 {
                     LastOpenDirectory = openDir,
                     LastSaveDirectory = saveDir,

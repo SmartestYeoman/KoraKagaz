@@ -10,7 +10,6 @@ using Button = System.Windows.Controls.Button;
 using ComboBox = System.Windows.Controls.ComboBox;
 using Grid = System.Windows.Controls.Grid;
 using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using RadioButton = System.Windows.Controls.RadioButton;
@@ -185,11 +184,12 @@ public sealed class HindiOcrDependencyDialog : FluentWindow
         _installBtn = DialogChrome.PrimaryButton("Install Runtime...", async (_, _) =>
         {
             if (_installBtn is not null) _installBtn.IsEnabled = false;
-            _statusText.Text = "Launching offline/winget Visual C++ Runtime installer...";
+            _statusText.Text = "Follow the window of the installer. Windows asks for your permission.";
             try
             {
-                var (_, ready, msg) = await PdfOcrService.InstallHindiOcrDependenciesAsync();
-                _statusText.Text = msg;
+                string msg = (await DependencyUpdaterService.InstallRuntimeAsync()).Message;
+                bool model = PdfOcrService.HasTesseractModel("hin"), ready = model && PdfOcrService.IsVcRedistX64Installed();
+                _statusText.Text = model ? msg : msg + " The Hindi model is missing as well: install KoraKagaz again.";
                 if (ready) { UserChoice = HindiOcrPromptChoice.InstalledReady; DialogResult = true; }
             }
             catch (Exception ex) { _statusText.Text = ex.Plain(); }
@@ -604,7 +604,7 @@ public sealed class ImagesToPdfDialog : FluentWindow
             Multiselect = true
         };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        if (Outside.Choose(dlg, this) == true && dlg.FileNames.Length > 0)
         {
             DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
             foreach (string f in dlg.FileNames) _paths.Add(f);
@@ -765,7 +765,7 @@ public sealed class OfficeToPdfDialog : FluentWindow
             Multiselect = true
         };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        if (Outside.Choose(dlg, this) == true && dlg.FileNames.Length > 0)
         {
             DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
             foreach (string f in dlg.FileNames.Where(f => !_files.Contains(f, StringComparer.OrdinalIgnoreCase))) _files.Add(f);
@@ -777,7 +777,7 @@ public sealed class OfficeToPdfDialog : FluentWindow
         if (_files.Count == 0) { AddFiles(); return; }
         var fd = new OpenFolderDialog { Title = "Select Output Folder for Converted PDFs" };
         DialogPathMemory.ApplyOutputFolder(fd);
-        if (fd.ShowDialog(this) != true) return;
+        if (Outside.Choose(fd, this) != true) return;
         DialogPathMemory.RememberOutputFolder(fd.FolderName);
 
         string outDir = fd.FolderName;
@@ -803,7 +803,8 @@ public sealed class OfficeToPdfDialog : FluentWindow
                 List<BatchItemResult> done = await OfficeToPdfService.ConvertFilesAsync(snapshot, outDir, orient, (msg, percent) => { _statusText.Text = msg; report(msg, percent); }, ct);
                 GeneratedPdfPaths.AddRange(done.Where(d => d.Succeeded).Select(d => d.OutputPath!));
                 Problems = [.. done.Where(d => !d.Succeeded).Select(d => $"{Path.GetFileName(d.InputPath)}: {d.Note}")];
-                Outcome = Problems.Count == 0 ? $"{Words.N(done.Count, "file")} converted" : $"{GeneratedPdfPaths.Count} of {Words.N(done.Count, "file")} converted";
+                Problems.AddRange(done.SelectMany(d => d.Missing.Select(m => $"{Path.GetFileName(d.InputPath)}: {m}")));
+                Outcome = done.All(d => d.Succeeded) ? $"{Words.N(done.Count, "file")} converted" : $"{GeneratedPdfPaths.Count} of {Words.N(done.Count, "file")} converted";
                 if (_shell.Background is { } job) job.Outcome = Outcome;
                 report("Conversion complete", 100);
                 return true;

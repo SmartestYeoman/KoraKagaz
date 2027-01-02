@@ -69,6 +69,9 @@ public sealed class AnnexurePageFingerprint
     public required int CharCount { get; init; }
     public byte[]? VisualGrid { get; init; }
     public double InkRatio { get; init; }
+    internal byte[]? Look { get; init; }
+    /// <summary>Not only alike, but the same to the eye.</summary>
+    public bool LooksTheSame { get; set; }
     public HashSet<string>? WordTokens { get; init; }
     public HashSet<string>? NumericTokens { get; init; }
     public bool IsDuplicate { get; set; }
@@ -315,6 +318,67 @@ public static class AnnexureCompilerService
         return (false, 0.0, "");
     }
 
+    /// <summary>
+    /// Looks for the page this one repeats. Only a page that looks exactly the same is left out by itself. One that is merely alike
+    /// (another page number, a signature, one other amount) is shown to the user and stays until they say otherwise: a page too many is a nuisance, a lost page is a fault.
+    /// </summary>
+    private static void FindTwin(AnnexurePageFingerprint fp, List<(string Label, AnnexureSourceEntry Entry, AnnexurePageFingerprint Fp)> seen)
+    {
+        fp.IsDuplicate = fp.LooksTheSame = fp.KeepOverride = false;
+        fp.DuplicateOfLabel = fp.DuplicateReason = null;
+        fp.DuplicateOfEntry = null;
+        fp.DuplicateOfPageIndex = -1;
+        fp.SimilarityScore = 0;
+        void Take((string Label, AnnexureSourceEntry Entry, AnnexurePageFingerprint Fp) twin, bool same, double score, string reason)
+        {
+            fp.IsDuplicate = true;
+            fp.LooksTheSame = same;
+            fp.KeepOverride = !same;
+            (fp.DuplicateOfLabel, fp.DuplicateOfEntry, fp.DuplicateOfPageIndex) = (twin.Label, twin.Entry, twin.Fp.PageIndex);
+            (fp.SimilarityScore, fp.DuplicateReason) = (score, reason);
+        }
+        foreach (var twin in seen)
+            if (SameLook(fp.Look, twin.Fp.Look)) { Take(twin, true, 1, "The pages look exactly the same"); return; }
+        foreach (var twin in seen)
+        {
+            var (isMatch, score, reason) = EvaluateDuplicateMatch(fp, twin.Fp);
+            if (isMatch) { Take(twin, false, Math.Min(score, 0.99), reason + ", but something on the page is different"); return; }
+        }
+    }
+
+    /// <summary>The page at 100 dpi, as the mean of every 8 by 8 points: small enough to keep, fine enough that one other digit shows.</summary>
+    private static byte[] LookOf(PdfEngine engine, int page)
+    {
+        (double wide, double high) = (engine.PageSizes[page].WidthPt, engine.PageSizes[page].HeightPt);
+        int w = Math.Clamp((int)Math.Round(wide * 100 / 72), 8, 2400), h = Math.Clamp((int)Math.Round(high * 100 / 72), 8, 2400);
+        var bmp = new FormatConvertedBitmap(engine.RenderPage(page, w, h, 0, dpi: 100, forPrint: false, lcdText: false), PixelFormats.Bgra32, null, 0);
+        (w, h) = (bmp.PixelWidth, bmp.PixelHeight);
+        var px = new byte[w * 4 * h];
+        bmp.CopyPixels(px, w * 4, 0);
+        int across = (w + 7) / 8, down = (h + 7) / 8;
+        var sum = new int[across * down * 3];
+        var count = new int[across * down];
+        for (int y = 0, o = 0; y < h; y++)
+            for (int x = 0; x < w; x++, o += 4)
+            {
+                int cell = y / 8 * across + x / 8;
+                count[cell]++;
+                for (int c = 0; c < 3; c++) sum[cell * 3 + c] += px[o + c];
+            }
+        var look = new byte[4 + sum.Length];
+        BitConverter.TryWriteBytes(look, (short)w);
+        BitConverter.TryWriteBytes(look.AsSpan(2), (short)h);
+        for (int i = 0; i < sum.Length; i++) look[4 + i] = (byte)(sum[i] / count[i / 3]);
+        return look;
+    }
+
+    private static bool SameLook(byte[]? a, byte[]? b)
+    {
+        if (a is null || b is null || a.Length != b.Length || !a.AsSpan(0, 4).SequenceEqual(b.AsSpan(0, 4))) return false;
+        for (int i = 4; i < a.Length; i++) if (Math.Abs(a[i] - b[i]) > 1) return false;
+        return true;
+    }
+
     /// <summary>Loads PDFs, Images, Folders, or ZIPs as ordered annexures and fingerprints every page for duplicate detection.</summary>
     public static async Task<List<AnnexureSourceEntry>> LoadAndScanSourcesAsync(
         IReadOnlyList<string> inputPaths,
@@ -324,6 +388,13 @@ public static class AnnexureCompilerService
     {
         await Threads.OffTheWindow();
         var rawFiles = new List<(string Name, string Path, byte[] Bytes)>();
+        // A paper that is missing in a filing must be known. What Windows and Office lay beside the files is none
+        static void Skipped(string name)
+        {
+            string file = Path.GetFileName(name);
+            if (file.StartsWith("~$", StringComparison.Ordinal) || file.StartsWith('.') || file.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) || file.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) return;
+            LeftOut.Say($"{name}: neither a PDF nor a picture");
+        }
         foreach (string p in inputPaths)
         {
             ct.ThrowIfCancellationRequested();
@@ -332,11 +403,11 @@ public static class AnnexureCompilerService
                 long folderBytes = 0;
                 int folderFiles = 0;
                 var enumOpts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
-                foreach (string f in Directory.EnumerateFiles(p, "*", enumOpts).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                foreach (string f in Directory.EnumerateFiles(p, "*", enumOpts).OrderBy(x => x, NameOrder.AsInExplorer))
                 {
                     ct.ThrowIfCancellationRequested();
                     string ext = Path.GetExtension(f);
-                    if (!ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase) && !ImageExts.Contains(ext)) continue;
+                    if (!ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase) && !ImageExts.Contains(ext)) { Skipped(Path.GetRelativePath(p, f)); continue; }
                     if (++folderFiles > 5000)
                         throw new InvalidOperationException("Folder exceeds 5,000 file safety limit.");
                     folderBytes += new FileInfo(f).Length;
@@ -353,7 +424,7 @@ public static class AnnexureCompilerService
                     long zipBytes = 0;
                     int zipEntries = 0;
                     using var za = ZipFile.OpenRead(p);
-                    foreach (ZipArchiveEntry e in za.Entries.OrderBy(x => x.FullName, StringComparer.OrdinalIgnoreCase))
+                    foreach (ZipArchiveEntry e in za.Entries.OrderBy(x => x.FullName, NameOrder.AsInExplorer))
                     {
                         ct.ThrowIfCancellationRequested();
                         if (string.IsNullOrEmpty(e.Name)) continue;
@@ -361,7 +432,7 @@ public static class AnnexureCompilerService
                         if (++zipEntries > 5000)
                             throw new InvalidOperationException("ZIP archive exceeds 5,000 entry safety limit.");
                         string eExt = Path.GetExtension(e.Name);
-                        if (!eExt.Equals(".pdf", StringComparison.OrdinalIgnoreCase) && !ImageExts.Contains(eExt)) continue;
+                        if (!eExt.Equals(".pdf", StringComparison.OrdinalIgnoreCase) && !ImageExts.Contains(eExt)) { Skipped(e.FullName); continue; }
                         using var es = e.Open();
                         byte[] entryData = MultiFormatRedactor.ReadEntryCapped(es, ref zipBytes, 250L * 1024 * 1024);
                         rawFiles.Add((e.Name, MultiFormatRedactor.SanitizeZipRelPath(e.FullName), entryData));
@@ -371,6 +442,7 @@ public static class AnnexureCompilerService
                 {
                     rawFiles.Add((Path.GetFileName(p), p, await File.ReadAllBytesAsync(p, ct).ConfigureAwait(false)));
                 }
+                else Skipped(Path.GetFileName(p));
             }
         }
 
@@ -383,12 +455,23 @@ public static class AnnexureCompilerService
             var (name, srcPath, bytes) = rawFiles[i];
             progress?.Report($"Analyzing {i + 1}/{rawFiles.Count}: {name}...");
 
-            byte[] pdfBytes = Path.GetExtension(name).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            PdfEngine opened;
+            byte[] pdfBytes;
+            try
+            {
+                pdfBytes = Path.GetExtension(name).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
                 ? bytes
                 : await Task.Run(() => ImagePdfService.CreatePdfFromImageBytes([bytes], ImagePdfPageMode.A4Fit, 24.0, ct), ct).ConfigureAwait(false);
-
+                opened = PdfEngine.OpenBytes(pdfBytes, srcPath, name);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+            {
+                // One bad file does not keep the others out
+                LeftOut.Say($"{name}: {ex.Plain()}");
+                continue;
+            }
             string title = Path.GetFileNameWithoutExtension(name);
-            using var eng = PdfEngine.OpenBytes(pdfBytes, srcPath, name);
+            using PdfEngine eng = opened;
             var entry = new AnnexureSourceEntry
             {
                 DisplayName = title,
@@ -401,7 +484,7 @@ public static class AnnexureCompilerService
             {
                 ct.ThrowIfCancellationRequested();
                 ulong dhash = 0;
-                byte[]? visualGrid = null;
+                byte[]? visualGrid = null, look = null;
                 double inkRatio = 0;
                 string textHash = "";
                 int charCount = 0;
@@ -414,6 +497,7 @@ public static class AnnexureCompilerService
                     {
                         BitmapSource thumb = eng.RenderPage(p, 128, 160, 0, dpi: 72, forPrint: false, lcdText: false);
                         dhash = ComputeDHash(thumb);
+                        look = LookOf(eng, p);
                         (visualGrid, inkRatio) = ComputeVisualGrid(thumb);
 
                         string rawTxt = eng.GetPageText(p);
@@ -438,6 +522,7 @@ public static class AnnexureCompilerService
                     DHash = dhash,
                     VisualGrid = visualGrid,
                     InkRatio = inkRatio,
+                    Look = look,
                     TextHash = textHash,
                     CharCount = charCount,
                     WordTokens = wordTokens,
@@ -446,21 +531,8 @@ public static class AnnexureCompilerService
 
                 if (detectDuplicates)
                 {
-                    foreach (var (prevLabel, prevEntry, prevFp) in seenPages)
-                    {
-                        var (isMatch, score, reason) = EvaluateDuplicateMatch(fp, prevFp);
-                        if (isMatch)
-                        {
-                            fp.IsDuplicate = true;
-                            fp.DuplicateOfLabel = prevLabel;
-                            fp.DuplicateOfEntry = prevEntry;
-                            fp.DuplicateOfPageIndex = prevFp.PageIndex;
-                            fp.SimilarityScore = score;
-                            fp.DuplicateReason = reason;
-                            break;
-                        }
-                    }
-                    if (!fp.IsDuplicate)
+                    FindTwin(fp, seenPages);
+                    if (!fp.LooksTheSame)
                         seenPages.Add(($"{title} (p.{p + 1})", entry, fp));
                 }
 
@@ -481,34 +553,13 @@ public static class AnnexureCompilerService
         {
             foreach (AnnexurePageFingerprint fp in entry.Pages)
             {
-                bool prevKeepOverride = fp.KeepOverride;
-                fp.IsDuplicate = false;
-                fp.DuplicateOfLabel = null;
-                fp.DuplicateOfEntry = null;
-                fp.DuplicateOfPageIndex = -1;
-                fp.DuplicateReason = null;
-                fp.SimilarityScore = 0;
-
-                foreach (var (prevLabel, prevEntry, prevFp) in seenPages)
-                {
-                    var (isMatch, score, reason) = EvaluateDuplicateMatch(fp, prevFp);
-                    if (isMatch)
-                    {
-                        fp.IsDuplicate = true;
-                        fp.DuplicateOfLabel = prevLabel;
-                        fp.DuplicateOfEntry = prevEntry;
-                        fp.DuplicateOfPageIndex = prevFp.PageIndex;
-                        fp.SimilarityScore = score;
-                        fp.DuplicateReason = reason;
-                        fp.KeepOverride = prevKeepOverride;
-                        break;
-                    }
-                }
-                if (!fp.IsDuplicate)
-                {
-                    fp.KeepOverride = false;
-                    seenPages.Add(($"{entry.DisplayName} (p.{fp.PageIndex + 1})", entry, fp));
-                }
+                bool chosen = fp.KeepOverride;
+                (AnnexureSourceEntry? Entry, int Page) was = (fp.DuplicateOfEntry, fp.DuplicateOfPageIndex);
+                bool wasDuplicate = fp.IsDuplicate;
+                FindTwin(fp, seenPages);
+                // What the user chose stays, as long as it is about the same two pages.
+                if (fp.IsDuplicate && wasDuplicate && was == (fp.DuplicateOfEntry, fp.DuplicateOfPageIndex)) fp.KeepOverride = chosen;
+                if (!fp.LooksTheSame) seenPages.Add(($"{entry.DisplayName} (p.{fp.PageIndex + 1})", entry, fp));
             }
         }
     }
@@ -1027,6 +1078,8 @@ public static class AnnexureCompilerService
                 pageOffset += parts[i].PageCount;
             }
             strategy += $" + Tier 3: Balanced Split ({parts.Count} parts <= {opts.MaxPartSizeMb:0.#} MB)";
+            string[] tooLarge = [.. outFiles.Where(f => new FileInfo(f).Length > maxBytes).Select(f => Path.GetFileName(f))];
+            if (tooLarge.Length > 0) LeftOut.Say($"{(tooLarge.Length == 1 ? "One part is" : $"{tooLarge.Length} parts are")} larger than {opts.MaxPartSizeMb:0.#} MB, because a single page is: {string.Join(", ", tooLarge)}");
         }
 
         AppLogger.Action("Annexure", $"Compiled {entries.Count} annexure(s) -> {outFiles.Count} file(s), {finalPages} pg ({dupsRemoved} dups removed), {strategy} in {sw.ElapsedMilliseconds}ms");
@@ -1161,6 +1214,7 @@ public static class AnnexureCompilerService
         catch (Exception ex)
         {
             AppLogger.Warn("Annexure", "Could not attach TOC bookmarks to compiled PDF", ex.Message);
+            LeftOut.Say("The bookmarks could not be added. The pages are complete.");
             return pdfBytes;
         }
     }

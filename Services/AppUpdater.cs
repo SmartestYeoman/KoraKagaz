@@ -44,13 +44,16 @@ public static class AppUpdaterService
 
     private static readonly string FeedCacheFilePath = AppDataPaths.GetPath("update_feed_cache.json");
 
-    /// <summary>Off until the user says yes, in the first-run window or in Settings.</summary>
+    /// <summary>On from the first-start window on, unless it is switched off there or in Settings. Nothing is asked online before that window is closed.</summary>
     public static bool AutoCheckEnabled { get; set; }
     public static bool IncludePreReleases { get; set; }
     public static string SkippedVersion { get; set; } = string.Empty;
     public static DateTime? LastCheckedUtc { get; set; }
 
     private static readonly HttpClient SharedHttp = CreateHttpClient();
+    /// <summary>Answers instead of the internet in the self-test.</summary>
+    internal static HttpMessageHandler? WebForTest { get; set; }
+    private static HttpClient Web => WebForTest is { } answers ? new HttpClient(answers, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(2) } : SharedHttp;
     private static readonly object ETagSync = new();
     private static string? _cachedFeedUrl;
     private static string? _cachedFeedETag;
@@ -130,7 +133,7 @@ public static class AppUpdaterService
                     return clean;
             }
             Version? v = asm.GetName().Version;
-            if (v is null) return "2.3.0";
+            if (v is null) return "2.3.2";
             return v.Build >= 0 ? $"{v.Major}.{v.Minor}.{v.Build}" : $"{v.Major}.{v.Minor}.0";
         }
     }
@@ -271,7 +274,8 @@ public static class AppUpdaterService
                 false,
                 null,
                 [],
-                "Strict air-gapped offline mode is enabled — online update checks are paused.");
+                "The app is set to stay offline (Settings, Privacy & Updates), so it does not look for new versions.",
+                "Offline");
         }
 
         string rawFeed = string.IsNullOrWhiteSpace(customFeedUrl) ? OfficialFeedUrl : customFeedUrl;
@@ -329,7 +333,7 @@ public static class AppUpdaterService
                 if (prevEtag is not null)
                     req.Headers.TryAddWithoutValidation("If-None-Match", prevEtag);
 
-                using HttpResponseMessage resp = await SharedHttp.SendAsync(req, ct).ConfigureAwait(false);
+                using HttpResponseMessage resp = await Web.SendAsync(req, ct).ConfigureAwait(false);
                 if (resp.RequestMessage?.RequestUri is Uri finalUri &&
                     !string.Equals(finalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
                 {
@@ -379,6 +383,13 @@ public static class AppUpdaterService
             if (!localFeed) parsed = OnlyWebPackages(parsed);
             AppLogger.Action("Updater", $"Checked app updates ({feed}): {parsed.StatusMessage}");
             return parsed;
+        }
+        catch (JsonException ex)
+        {
+            // Damaged, or the sign-in page of a hotel network. Kept as it is, the answer "nothing new since then" would lead back here every time
+            lock (ETagSync) _cachedFeedUrl = _cachedFeedETag = _cachedFeedJson = null;
+            AppLogger.Warn("Updater", "The list of releases could not be read", ex.Message);
+            return new AppUpdateCheckResult(curVer, false, null, [], "The update server sent something else than the list of releases. Please try again later.", "Unreadable feed");
         }
         catch (TaskCanceledException)
         {
@@ -609,7 +620,7 @@ public static class AppUpdaterService
         else
         {
             if (PdfSignatureService.StrictOfflineRevocation)
-                throw new InvalidOperationException("Strict air-gapped offline mode is enabled — update downloads are disabled.");
+                throw new InvalidOperationException("The app is set to stay offline (Settings, Privacy & Updates), so it does not download new versions.");
             if (!Uri.TryCreate(dl, UriKind.Absolute, out Uri? uri) || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Refused insecure download URL (HTTPS required).");
             rawName = Path.GetFileName(uri.LocalPath);
@@ -635,7 +646,7 @@ public static class AppUpdaterService
             }
             else
             {
-                using var dlClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = true }) { Timeout = TimeSpan.FromMinutes(10) };
+                using var dlClient = new HttpClient(WebForTest ?? new HttpClientHandler { AllowAutoRedirect = true }, disposeHandler: WebForTest is null) { Timeout = TimeSpan.FromMinutes(10) };
                 dlClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("KoraKagaz", CurrentVersion));
                 using HttpResponseMessage resp = await dlClient.GetAsync(dl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (resp.RequestMessage?.RequestUri is Uri finalDlUri &&

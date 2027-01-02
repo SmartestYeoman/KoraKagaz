@@ -36,12 +36,12 @@ internal sealed class PlaceOnPage : Grid
         sheet.Children.Add(_canvas);
         Children.Add(sheet);
         _canvas.SizeChanged += (_, _) => Move(_marked);
-        _canvas.MouseLeftButtonDown += (_, e) => { _from = e.GetPosition(_canvas); _canvas.CaptureMouse(); };
-        _canvas.MouseMove += (_, e) => { if (_from is { } a) Move(Seen(a, e.GetPosition(_canvas))); };
+        _canvas.MouseLeftButtonDown += (_, e) => { _from = e.At(_canvas); _canvas.CaptureMouse(); };
+        _canvas.MouseMove += (_, e) => { if (_from is { } a) Move(Seen(a, e.At(_canvas))); };
         _canvas.MouseLeftButtonUp += (_, e) =>
         {
             if (_from is not { } a) return;
-            Rect r = Seen(a, e.GetPosition(_canvas));
+            Rect r = Seen(a, e.At(_canvas));
             _from = null;
             _canvas.ReleaseMouseCapture();
             if (r.Width >= 6 && r.Height >= 6) Drawn?.Invoke(r); else Move(_marked);

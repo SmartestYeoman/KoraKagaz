@@ -17,7 +17,6 @@ using DataGrid = System.Windows.Controls.DataGrid;
 using Grid = System.Windows.Controls.Grid;
 using Image = System.Windows.Controls.Image;
 using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using TextBlock = System.Windows.Controls.TextBlock;
@@ -49,6 +48,7 @@ public sealed class ReconciliationDialog : FluentWindow
     private readonly List<(string Key, ToggleButton Btn)> _filterBtns = [];
     private string _activeFilterKey = "all";
     private ReconciliationResult? _lastResult;
+    private PdfEngine? _doneA, _doneB; // the open files that were compared: the boxes may show others by now
 
     public ReconciliationDialog(PdfEngine? activeEngine = null, IReadOnlyList<PdfEngine>? otherOpenEngines = null, Action<PdfEngine, int>? jumpToPage = null)
     {
@@ -72,7 +72,7 @@ public sealed class ReconciliationDialog : FluentWindow
         // Row 1: Sources A <-> B + Swap + Run
         var srcBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 6), VerticalAlignment = VerticalAlignment.Center };
         var bA = DialogChrome.SmallButton("Browse...", (_, _) => { var p = PickSource(); if (p is not null) { _srcACombo.Items.Add(Path.GetFileName(p)); _srcPathsA.Add(p); _srcACombo.SelectedIndex = _srcACombo.Items.Count - 1; } });
-        var swapBtn = DialogChrome.SmallButton("⇄", (_, _) => SwapSources()).OnlyWhen(() => _srcPathsA.Any(p => p is not null) || _srcPathsB.Any(p => p is not null));
+        var swapBtn = DialogChrome.SmallButton("⇄", (_, _) => SwapSources()).OnlyWhen(() => _srcACombo.SelectedIndex != _srcBCombo.SelectedIndex || _srcPathsA.Any(p => p is not null) || _srcPathsB.Any(p => p is not null));
         swapBtn.Width = 30; swapBtn.Padding = new Thickness(0); swapBtn.ToolTip = "Swap the two files";
         var bB = DialogChrome.SmallButton("Browse...", (_, _) => { var p = PickSource(); if (p is not null) { _srcBCombo.Items.Add(Path.GetFileName(p)); _srcPathsB.Add(p); _srcBCombo.SelectedIndex = _srcBCombo.Items.Count - 1; } });
         _runBtn = DialogChrome.PrimaryButton("Reconcile", async (_, _) => await RunReconcileAsync(), isDefault: false);
@@ -235,25 +235,23 @@ public sealed class ReconciliationDialog : FluentWindow
     private void UpdateJumpButtonState()
     {
         if (_grid.SelectedItem is not ReconcileMatchRow row || _jumpToPage is null) { _jumpBtn.IsEnabled = false; return; }
-        bool canA = row.ItemA?.PdfPageIndex is int && _srcACombo.SelectedIndex >= 0 && _srcACombo.SelectedIndex < _openEngines.Count;
-        bool canB = row.ItemB?.PdfPageIndex is int && _srcBCombo.SelectedIndex >= 0 && _srcBCombo.SelectedIndex < _openEngines.Count;
-        _jumpBtn.IsEnabled = canA || canB;
+        _jumpBtn.IsEnabled = (_doneA is not null && row.ItemA?.PdfPageIndex is int) || (_doneB is not null && row.ItemB?.PdfPageIndex is int);
     }
 
     private void JumpSelectedRowToPdf()
     {
         if (_grid.SelectedItem is not ReconcileMatchRow row || _jumpToPage is null) return;
-        if (row.ItemA?.PdfPageIndex is int pgA && _srcACombo.SelectedIndex >= 0 && _srcACombo.SelectedIndex < _openEngines.Count)
-            _jumpToPage.Invoke(_openEngines[_srcACombo.SelectedIndex], pgA);
-        else if (row.ItemB?.PdfPageIndex is int pgB && _srcBCombo.SelectedIndex >= 0 && _srcBCombo.SelectedIndex < _openEngines.Count)
-            _jumpToPage.Invoke(_openEngines[_srcBCombo.SelectedIndex], pgB);
+        if (_doneA is not null && row.ItemA?.PdfPageIndex is int pgA)
+            _jumpToPage.Invoke(_doneA, pgA);
+        else if (_doneB is not null && row.ItemB?.PdfPageIndex is int pgB)
+            _jumpToPage.Invoke(_doneB, pgB);
     }
 
     private string? PickSource()
     {
         var dlg = new OpenFileDialog { Filter = "PDF / Excel / CSV (*.pdf;*.xlsx;*.csv)|*.pdf;*.xlsx;*.csv|All Files (*.*)|*.*" };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) != true) return null;
+        if (Outside.Choose(dlg, this) != true) return null;
         DialogPathMemory.RememberOpenPath(dlg.FileName);
         return dlg.FileName;
     }
@@ -269,23 +267,24 @@ public sealed class ReconciliationDialog : FluentWindow
             double fuzzyPct = Math.Clamp(Entries.Number(_fuzzyBox.Text, 60) / 100, 0.2, 1);
             var opts = new ReconcileOptions(AmountTolerance: tol, DateToleranceDays: dateDays, MinTextSimilarity: fuzzyPct, UseOcrForScanned: _chkAutoOcr.IsChecked == true);
 
-            async Task<(string Label, List<ReconcileRecord> Recs)> LoadSide(ComboBox cmb, List<string?> paths, List<ReconcileExcludedRow> leftOut)
+            async Task<(string Label, List<ReconcileRecord> Recs, PdfEngine? Open)> LoadSide(ComboBox cmb, List<string?> paths, List<ReconcileExcludedRow> leftOut)
             {
                 int idx = cmb.SelectedIndex;
                 if (idx >= 0 && idx < paths.Count && !string.IsNullOrWhiteSpace(paths[idx]) && File.Exists(paths[idx]))
-                    return (Path.GetFileName(paths[idx]!), await ReconciliationService.ExtractRecordsFromFileAsync(paths[idx]!, password: null, useOcrForScanned: opts.UseOcrForScanned, excluded: leftOut));
+                    return (Path.GetFileName(paths[idx]!), await ReconciliationService.ExtractRecordsFromFileAsync(paths[idx]!, password: null, useOcrForScanned: opts.UseOcrForScanned, excluded: leftOut), null);
                 if (idx >= 0 && idx < _openEngines.Count)
                 {
                     PdfEngine e = _openEngines[idx];
-                    return (e.FileName, await ReconciliationService.ExtractRecordsFromPdfEngineAsync(e, opts.UseOcrForScanned, excluded: leftOut));
+                    return (e.FileName, await ReconciliationService.ExtractRecordsFromPdfEngineAsync(e, opts.UseOcrForScanned, excluded: leftOut), e);
                 }
-                return ("Empty", []);
+                return ("Empty", [], null);
             }
 
             List<ReconcileExcludedRow> leftOutA = [], leftOutB = [];
             var a = await LoadSide(_srcACombo, _srcPathsA, leftOutA);
             var b = await LoadSide(_srcBCombo, _srcPathsB, leftOutB);
             _lastResult = await Task.Run(() => ReconciliationService.Reconcile(a.Label, a.Recs, b.Label, b.Recs, opts) with { ExcludedA = leftOutA, ExcludedB = leftOutB });
+            (_doneA, _doneB) = (a.Open, b.Open);
             ApplyGridFilter();
             _exportBtn.IsEnabled = _lastResult.Rows.Count > 0;
             _summaryText.Text = Summary(_lastResult);
@@ -311,7 +310,7 @@ public sealed class ReconciliationDialog : FluentWindow
         if (_lastResult is null) return;
         var sfd = new SaveFileDialog { Filter = "Excel Workbook (*.xlsx)|*.xlsx", FileName = "Reconciliation_Report.xlsx" };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         DialogPathMemory.RememberSavePath(sfd.FileName);
         try
         {
@@ -499,6 +498,8 @@ public sealed class PdfCompareDialog : FluentWindow
         _compareCts?.Dispose();
         _compareCts = new CancellationTokenSource();
         CancellationToken ct = _compareCts.Token;
+        _summary = null;
+        _nextChangedBtn.IsEnabled = false;
         _activeCompareTask = RecomputeAndRenderAsync(recomputeSummary: true, ct);
     }
 
@@ -514,7 +515,7 @@ public sealed class PdfCompareDialog : FluentWindow
     {
         var dlg = new OpenFileDialog { Title = "Select Comparison PDF", Filter = "PDF Documents (*.pdf)|*.pdf" };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) != true) return;
+        if (Outside.Choose(dlg, this) != true) return;
         DialogPathMemory.RememberOpenPath(dlg.FileName);
 
         string filePath = dlg.FileName;
@@ -572,7 +573,8 @@ public sealed class PdfCompareDialog : FluentWindow
         _compareCts?.Dispose();
         _compareCts = new CancellationTokenSource();
         CancellationToken ct = _compareCts.Token;
-        _activeCompareTask = RecomputeAndRenderAsync(recomputeSummary: false, ct);
+        // Going to another page stops the count of the changed pages; then it has to start again
+        _activeCompareTask = RecomputeAndRenderAsync(recomputeSummary: _summary is null, ct);
     }
 
     private async Task RecomputeAndRenderAsync(bool recomputeSummary, CancellationToken ct)
@@ -617,8 +619,8 @@ public sealed class PdfCompareDialog : FluentWindow
             string sumTag = _summary is not null ? $" ({_summary.PagesWithChanges} changed)" : "";
             _pageInfo.Text = $"Page {pageSnap + 1} / {maxPages}{sumTag} · {(res.HasDifferences ? $"{res.ChangedPixelPercent:0.00}% changed" : "Identical")}";
             var sb = new StringBuilder();
-            foreach (string r in res.RemovedLines.Take(20)) sb.AppendLine($"− {r}");
-            foreach (string a in res.AddedLines.Take(20)) sb.AppendLine($"+ {a}");
+            foreach (string r in res.RemovedLines) sb.AppendLine($"− {r}");
+            foreach (string a in res.AddedLines) sb.AppendLine($"+ {a}");
             _textDiffBox.Text = sb.Length > 0 ? sb.ToString() : "No text line differences on this page.";
         }
         catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
@@ -909,7 +911,7 @@ public sealed class BatchStudioDialog : FluentWindow
     {
         var dlg = new OpenFileDialog { Filter = "PDF Documents (*.pdf)|*.pdf", Multiselect = true };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        if (Outside.Choose(dlg, this) == true && dlg.FileNames.Length > 0)
         {
             DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
             foreach (string f in dlg.FileNames) AddUnique(f);
@@ -920,7 +922,7 @@ public sealed class BatchStudioDialog : FluentWindow
     {
         var fd = new OpenFolderDialog { Title = "Select Folder Containing PDFs" };
         if (!string.IsNullOrEmpty(DialogPathMemory.LastOpenDirectory)) fd.InitialDirectory = DialogPathMemory.LastOpenDirectory;
-        if (fd.ShowDialog(this) == true && Directory.Exists(fd.FolderName))
+        if (Outside.Choose(fd, this) == true && Directory.Exists(fd.FolderName))
         {
             DialogPathMemory.RememberOpenPath(fd.FolderName);
             foreach (string f in BatchProcessorService.PdfsIn(fd.FolderName)) AddUnique(f);
@@ -940,7 +942,7 @@ public sealed class BatchStudioDialog : FluentWindow
         }
         var fd = new OpenFolderDialog { Title = "Select Output Folder for Processed PDFs" };
         DialogPathMemory.ApplyOutputFolder(fd);
-        if (fd.ShowDialog(this) != true) return;
+        if (Outside.Choose(fd, this) != true) return;
         DialogPathMemory.RememberOutputFolder(fd.FolderName);
 
         var prof = _profileCombo.SelectedItem as RedactionProfile;
@@ -964,6 +966,7 @@ public sealed class BatchStudioDialog : FluentWindow
                 OutputFolder = sum.SucceededCount > 0 ? fd.FolderName : null;
                 Outcome = sum.FailedCount == 0 ? $"{Words.N(sum.SucceededCount, "file")} done" : $"{sum.SucceededCount} of {Words.N(files.Count, "file")} done, {sum.FailedCount} not";
                 Problems = [.. sum.Items.Where(i => !i.Succeeded).Select(i => $"{Path.GetFileName(i.InputPath)}: {i.Note}"), .. sum.Items.Where(i => i.Succeeded && i.Note.Contains(',')).Select(i => $"{Path.GetFileName(i.InputPath)}: done{i.Note[i.Note.IndexOf(',')..]}")];
+                Problems.AddRange(sum.Items.SelectMany(i => i.Missing.Select(m => $"{Path.GetFileName(i.InputPath)}: {m}")));
                 if (_shell.Background is { } job) job.Outcome = Outcome;
                 return true;
             }

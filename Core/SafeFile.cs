@@ -37,6 +37,9 @@ public static class SafeFile
 
     [ThreadStatic]
     internal static Action<SafeFileFaultPoint, string>? TestFaultHook = null;
+    /// <summary>The same for work on every thread, as the tools do it.</summary>
+    internal static Action<SafeFileFaultPoint, string>? TestFaultHookEverywhere = null;
+    private static void Fault(SafeFileFaultPoint point, string path) => (TestFaultHook ?? TestFaultHookEverywhere)?.Invoke(point, path);
 
     public static string NormalizePath(string path)
     {
@@ -93,6 +96,26 @@ public static class SafeFile
         return NormalizePath(Path.Combine(dir, $".{fileName}.tmp-{token}.tmp"));
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> s_unread = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The app could not read a file in which it keeps something, and works with defaults. The next write would put those over what the user had,
+    /// so the file is copied aside first.
+    /// </summary>
+    internal static void NotRead(string filePath) => s_unread[NormalizePath(filePath)] = true;
+
+    private static void KeepWhatWasNotRead(string target)
+    {
+        if (s_unread.IsEmpty || !s_unread.ContainsKey(target)) return;
+        if (File.Exists(target))
+        {
+            string kept = $"{target}.not-read-{DateTime.Now:yyyyMMddHHmmssfff}.bak";
+            CopyBackup(target, kept);
+            AppLogger.Warn("File", $"{Path.GetFileName(target)} could not be read before. It was kept as {Path.GetFileName(kept)}.");
+        }
+        s_unread.TryRemove(target, out _);
+    }
+
     public static void WriteBytes(string filePath, byte[] bytes, bool createBackup = false, bool allowEmpty = false)
     {
         if (bytes is null) throw new ArgumentNullException(nameof(bytes));
@@ -100,11 +123,12 @@ public static class SafeFile
             throw new ArgumentException("Refusing to overwrite a file with empty content.", nameof(bytes));
 
         string normTarget = NormalizePath(filePath);
+        KeepWhatWasNotRead(normTarget);
         string tmp = CreateTempPath(normTarget, bytes.LongLength);
         try
         {
             WriteBytesToTemp(tmp, bytes);
-            TestFaultHook?.Invoke(SafeFileFaultPoint.PostFlushPreValidate, tmp);
+            Fault(SafeFileFaultPoint.PostFlushPreValidate, tmp);
             CommitTempFile(tmp, normTarget, createBackup: createBackup, validatePdf: false, allowEmpty: allowEmpty);
         }
         finally { TryDelete(tmp, "File"); }
@@ -125,7 +149,7 @@ public static class SafeFile
         try
         {
             WriteBytesToTemp(tmp, pdfBytes);
-            TestFaultHook?.Invoke(SafeFileFaultPoint.PostFlushPreValidate, tmp);
+            Fault(SafeFileFaultPoint.PostFlushPreValidate, tmp);
             if (!File.ReadAllBytes(tmp).AsSpan().SequenceEqual(pdfBytes))
                 throw new IOException($"The data written for '{DisplayPath(normTarget)}' does not match the document. The original file was not modified. Check the drive, or save to a different location.");
             CommitTempFile(tmp, normTarget, createBackup, validatePdf: true, password, expectedPageCount, allowEmpty: false);
@@ -179,7 +203,7 @@ public static class SafeFile
         {
             try { writeTempFile(tmp); }
             catch (Exception ex) when (!File.Exists(tmp) && FolderTrouble(ex, tmp) is { } why) { throw new IOException(why, ex); }
-            TestFaultHook?.Invoke(SafeFileFaultPoint.PostFlushPreValidate, tmp);
+            Fault(SafeFileFaultPoint.PostFlushPreValidate, tmp);
             CommitTempFile(tmp, normTarget, createBackup, validatePdf, password, expectedPageCount, allowEmpty);
         }
         finally { TryDelete(tmp, "File"); }
@@ -212,7 +236,7 @@ public static class SafeFile
                 ValidatePdfOnDisk(normTmp, display, password, expectedPageCount);
 
             EnsureTargetWritableAndHasSpace(normTarget, display, 0);
-            TestFaultHook?.Invoke(SafeFileFaultPoint.PreCommit, normTmp);
+            Fault(SafeFileFaultPoint.PreCommit, normTmp);
             SwapIntoPlace(normTmp, normTarget, display, createBackup);
             RemoveAbandonedTempFiles(normTarget);
         }

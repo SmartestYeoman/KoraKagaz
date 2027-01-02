@@ -127,6 +127,8 @@ public static class SessionRecoveryStore
         }
     }
 
+    private static int s_toldOnce;
+
     private static string SanitizeId(string tabId)
         => string.Concat(tabId.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
 
@@ -238,6 +240,8 @@ public static class SessionRecoveryStore
         catch (Exception ex)
         {
             AppLogger.Warn("Recovery", $"Could not save encrypted recovery snapshot for '{fileName}'", ex.Message);
+            if (Interlocked.Exchange(ref s_toldOnce, 1) == 0)
+                LeftOut.Say("The copy of your unsaved changes, which is kept in case of a crash, could not be written. Save often with Ctrl+S. " + ex.Plain());
         }
     }
 
@@ -270,6 +274,8 @@ public static class SessionRecoveryStore
             try
             {
                 using var xp = new CrossProcessLock(dir);
+                // Read before the files go: entries without a file are not given back, and their names would stay in the list on the disk
+                List<RecoveryEntry> manifest = LoadEntriesUnlocked(dir, out ManifestReadState readState);
                 foreach (string safeId in ids)
                 {
                     foreach (string ext in new[] { ".kenc", ".pdf" })
@@ -281,7 +287,6 @@ public static class SessionRecoveryStore
                         }
                     }
                 }
-                List<RecoveryEntry> manifest = LoadEntriesUnlocked(dir, out ManifestReadState readState);
                 if (readState != ManifestReadState.IoFailure && manifest.RemoveAll(e => ids.Contains(e.Id)) > 0)
                     WriteManifestAtomicUnlocked(dir, manifest);
             }

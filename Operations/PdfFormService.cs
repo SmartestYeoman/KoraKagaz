@@ -42,7 +42,8 @@ public sealed record PdfFormFieldEdit(
     PdfFormFieldKind Kind,
     string? TextValue = null,
     bool? CheckedValue = null,
-    int? OptionIndex = null);
+    int? OptionIndex = null,
+    PdfFormFieldInfo? Field = null);
 
 public enum FormDesignerFieldType { Text, MultilineText, CheckBox, Dropdown, DateField, SignatureBox, RadioGroup }
 
@@ -193,6 +194,25 @@ public static class PdfFormService
         return list;
     }
 
+    /// <summary>The file knows fields by number only, and a change that came in between can shift the numbers.</summary>
+    private static int NumberNowLocked(IntPtr page, IntPtr form, PdfFormFieldInfo field)
+    {
+        int count = PdfiumNative.FPDFPage_GetAnnotCount(page);
+        foreach (int i in Enumerable.Range(0, count).OrderBy(i => Math.Abs(i - field.AnnotIndex)))
+        {
+            IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, i);
+            if (annot == IntPtr.Zero) continue;
+            try
+            {
+                // Buttons of one group have the same name, so the place counts too
+                if (ReadFormStr(PdfiumNative.FPDFAnnot_GetFormFieldName, form, annot) == field.Name && PdfiumNative.FPDFAnnot_GetRect(annot, out PdfiumNative.FS_RECTF r)
+                    && Math.Abs(Math.Min(r.Left, r.Right) - field.Rect.Left) + Math.Abs(Math.Max(r.Top, r.Bottom) - field.Rect.Top) < 2) return i;
+            }
+            finally { PdfiumNative.FPDFPage_CloseAnnot(annot); }
+        }
+        return -1;
+    }
+
     public static byte[] ApplyFormEdits(byte[] pdfBytes, string? password, IReadOnlyList<PdfFormFieldEdit> edits)
     {
         if (edits.Count == 0) return pdfBytes;
@@ -214,6 +234,7 @@ public static class PdfFormService
                 if (hForm == IntPtr.Zero)
                     throw new InvalidOperationException("PDFium failed to initialize form fill environment.");
 
+                var changed = new HashSet<string>(StringComparer.Ordinal);
                 int pageCount = PdfiumNative.FPDF_GetPageCount(doc);
                 foreach (var group in edits.GroupBy(e => e.PageIndex))
                 {
@@ -227,10 +248,11 @@ public static class PdfFormService
                     {
                         foreach (PdfFormFieldEdit edit in group)
                         {
-                            IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, edit.AnnotIndex);
-                            if (annot == IntPtr.Zero) continue;
+                            IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, edit.Field is null ? edit.AnnotIndex : NumberNowLocked(page, hForm, edit.Field));
+                            if (annot == IntPtr.Zero) throw new InvalidOperationException("This field is no longer on the page. Nothing was changed.");
                             try
                             {
+                                changed.Add(ReadFormStr(PdfiumNative.FPDFAnnot_GetFormFieldName, hForm, annot));
                                 switch (edit.Kind)
                                 {
                                     case PdfFormFieldKind.Text:
@@ -241,6 +263,7 @@ public static class PdfFormService
                                             PdfiumNative.FORM_ReplaceSelection(hForm, page, edit.TextValue ?? string.Empty);
                                             PdfiumNative.FORM_ForceToKillFocus(hForm);
                                         }
+                                        else throw new InvalidOperationException("This field cannot be filled in. Nothing was changed.");
                                         break;
                                     }
                                     case PdfFormFieldKind.CheckBox:
@@ -305,7 +328,7 @@ public static class PdfFormService
                         var syncVals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (PdfFormFieldInfo f in ReadAllFormFieldsLocked(doc, hForm, pageCount))
                         {
-                            if (string.IsNullOrWhiteSpace(f.Name)) continue;
+                            if (string.IsNullOrWhiteSpace(f.Name) || !changed.Contains(f.Name)) continue;
                             if (f.Kind == PdfFormFieldKind.RadioButton)
                             {
                                 if (f.IsChecked)
@@ -321,9 +344,13 @@ public static class PdfFormService
                             }
                         }
                         if (syncVals.Count > 0)
-                            saved = PdfXfaService.SaveXfaEdits(saved, password, syncVals);
+                            saved = PdfXfaService.SaveFieldValues(saved, password, syncVals);
                     }
-                    catch (Exception ex) { AppLogger.Warn("Forms", "Hybrid XFA sync skipped", ex.Message); }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Warn("Forms", "The XFA copy of the form could not be filled in", ex.Message);
+                        LeftOut.Say("This form holds its entries twice, and only one of the two could be filled in. Adobe Reader may show the old entries. Flatten Form prints what you typed onto the pages.");
+                    }
                 }
                 return saved;
             }
@@ -473,7 +500,7 @@ public static class PdfFormService
         {
             for (int p = 0; p < pageCount; p++)
             {
-                var pageBitmaps = new List<BitmapSource>();
+                var pageBitmaps = new List<(BitmapSource Seen, byte[]? Stored)>();
                 lock (PdfiumNative.SyncRoot)
                 {
                     IntPtr page = PdfiumNative.FPDF_LoadPage(doc, p);
@@ -493,8 +520,7 @@ public static class PdfFormService
                             }
                             if (objType != PdfiumNative.FPDF_PAGEOBJ_IMAGE) return;
 
-                            IntPtr bmp = PdfiumNative.FPDFImageObj_GetRenderedBitmap(doc, page, obj);
-                            if (bmp == IntPtr.Zero) bmp = PdfiumNative.FPDFImageObj_GetBitmap(obj);
+                            IntPtr bmp = PdfiumPicture.DrawLocked(doc, page, obj, mostDpi: 0);
                             if (bmp == IntPtr.Zero) return;
                             try
                             {
@@ -520,7 +546,7 @@ public static class PdfFormService
                                 Marshal.Copy(ptr, raw, 0, raw.Length);
                                 var src = BitmapSource.Create(bw, bh, 96, 96, pf, null, raw, stride);
                                 src.Freeze();
-                                pageBitmaps.Add(src);
+                                pageBitmaps.Add((src, depth == 0 ? PdfiumPicture.StoredJpegLocked(obj) : null));
                             }
                             finally
                             {
@@ -538,17 +564,16 @@ public static class PdfFormService
                     }
                 }
 
-                // Encode & write PNGs outside SyncRoot so disk I/O never blocks viewport rendering
-                foreach (BitmapSource src in pageBitmaps)
+                // Encode and write outside SyncRoot so disk I/O never blocks viewport rendering
+                foreach (var (seen, stored) in pageBitmaps)
                 {
                     exported++;
-                    string outPath = SafeFile.FreePath(outputFolder, $"{safeBase}_p{p + 1}_{exported:D3}.png");
-                    var enc = new PngBitmapEncoder();
-                    enc.Frames.Add(BitmapFrame.Create(src));
+                    byte[] file = PdfiumPicture.Encode(seen, stored);
+                    string outPath = SafeFile.FreePath(outputFolder, $"{safeBase}_p{p + 1}_{exported:D3}.{(PdfiumPicture.IsJpeg(file) ? "jpg" : "png")}");
                     SafeFile.WriteViaTemp(outPath, tmpImg =>
                     {
                         using var fs = new FileStream(tmpImg, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
-                        enc.Save(fs);
+                        fs.Write(file);
                         fs.Flush(flushToDisk: true);
                     });
                 }

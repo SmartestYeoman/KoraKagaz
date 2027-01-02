@@ -99,19 +99,19 @@ public partial class PdfViewControl
             {
                 var dlg = new Microsoft.Win32.SaveFileDialog { FileName = names[0], Filter = "All files|*.*" };
                 DialogPathMemory.ApplySaveDirectory(dlg);
-                if (dlg.ShowDialog(Window.GetWindow(this)) != true) return;
+                if (Outside.Choose(dlg, Window.GetWindow(this)) != true) return;
                 SafeFile.WriteBytes(dlg.FileName, _engine.ReadAttachedFile(0), allowEmpty: true);
                 ShowToast($"Saved {Path.GetFileName(dlg.FileName)}");
                 return;
             }
             var folder = new Microsoft.Win32.OpenFolderDialog { Title = "Save the attached files in" };
-            if (folder.ShowDialog(Window.GetWindow(this)) != true) return;
+            if (Outside.Choose(folder, Window.GetWindow(this)) != true) return;
             int n = SaveAttachedFiles(_engine, folder.FolderName);
             ShowToast($"{n} files saved");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            ShowToast($"Could not save: {ex.Plain()}");
+            SayFailed("Could not save", ex);
         }
     }
 

@@ -60,6 +60,7 @@ internal static class PdfiumImageOptimizer
 
         try
         {
+            pdfBytes = QpdfPageTree.ForEditing(pdfBytes, password);
             docMem = SafeHGlobalBuffer.FromBytes(pdfBytes);
             lock (PdfiumNative.SyncRoot)
             {
@@ -433,17 +434,10 @@ internal static class PdfiumImageOptimizer
 
     private static bool HasRealTransparency(byte[] bgra, int width, int height, int stride)
     {
-        int stepY = Math.Max(1, height / 64);
-        int stepX = Math.Max(1, width / 64);
-        for (int y = 0; y < height; y += stepY)
-        {
-            int row = y * stride;
-            for (int x = 0; x < width; x += stepX)
-            {
-                if (bgra[row + x * 4 + 3] < 248)
-                    return true;
-            }
-        }
+        // Every dot: a small see-through spot would otherwise turn black
+        for (int y = 0; y < height; y++)
+            for (int at = y * stride + 3, end = y * stride + width * 4; at < end; at += 4)
+                if (bgra[at] < 248) return true;
         return false;
     }
 

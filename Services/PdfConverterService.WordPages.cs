@@ -28,8 +28,22 @@ public static partial class PdfConverterService
     private const double Tiny = 1;
     /// <summary>The same for text over several lines, where a wide reserve would let one word too many onto a line.</summary>
     private const double ParagraphSlack = 1.2;
-    /// <summary>Word adds the thickness of the rule to the height of a table row.</summary>
-    private static double RowRule(DetectedTable table) => Math.Clamp(Math.Round(table.BorderThicknessPt * 6.5), 4, 10) / 8;
+    /// <summary>Word adds the thickness of the rule above a table row to the height of that row.</summary>
+    private static double[] RowRules(DetectedTable table)
+    {
+        var thickest = new double[table.RowCount + 1];
+        void Take(int row, CellRule? rule)
+        {
+            if (rule is { } r && row >= 0 && row < thickest.Length) thickest[row] = Math.Max(thickest[row], Math.Clamp(Math.Round(r.Thickness * 8), 2, 48) / 8 * (r.Double ? 3 : 1));
+        }
+        foreach (TableCellData cell in table.Cells)
+        {
+            if (cell.IsMergedContinuation) continue;
+            Take(cell.Row, cell.Rules?.Top);
+            Take(cell.Row + cell.RowSpan, cell.Rules?.Bottom);
+        }
+        return thickest;
+    }
     /// <summary>How far a line may reach over the edge of its cell before Word starts a new line, which would make the row higher.</summary>
     private const double CellReserve = 15;
 
@@ -41,6 +55,8 @@ public static partial class PdfConverterService
         public readonly List<(List<OpenXmlElement> What, double X, double Y, double Width, double Height)> Beside = [];
         public double Cursor;
         public double AreaLeft = left, AreaRight = right;
+        /// <summary>Notes a web address in the file and gives the name to refer to it by.</summary>
+        public Func<string, string>? LinkTo;
         /// <summary>Below 1 when the page would not fit otherwise.</summary>
         public double Squeeze = 1;
         /// <summary>The height taken by lines, for working out <see cref="Squeeze"/>.</summary>
@@ -51,7 +67,7 @@ public static partial class PdfConverterService
 
     private static double BaselineFromTop(VisualLine line, double pageHeight)
     {
-        StyledTextSpan main = line.Runs.MaxBy(r => r.Text.Length)!;
+        StyledTextSpan main = line.Runs.MaxBy(r => r.Text.Length * r.FontSizePt)!;
         double b = double.IsNaN(main.BaselineY) || main.BaselineY < line.Bottom - 2 || main.BaselineY > line.Top ? line.Bottom + main.FontSizePt * 0.02 : main.BaselineY;
         return pageHeight - b;
     }
@@ -59,18 +75,18 @@ public static partial class PdfConverterService
     private static double SizeOf(VisualLine line) => line.Runs.Max(r => r.FontSizePt);
 
     /// <summary>One page. The last paragraph carries the section, that is size, margins and columns.</summary>
-    private static List<OpenXmlElement> BuildWordPage(MainDocumentPart mainPart, List<PageBlock> blocks, List<PageEmbeddedImage> images, PdfPageSize size, WordTableStyle tableStyle, ref uint nextId)
+    private static List<OpenXmlElement> BuildWordPage(MainDocumentPart mainPart, List<PageBlock> blocks, List<PageEmbeddedImage> images, PdfPageSize size, WordTableStyle tableStyle, Func<string, string> linkTo, ref uint nextId)
     {
         double w = size.WidthPt, h = size.HeightPt;
         List<StyledTextSpan> turned = [.. blocks.OfType<LinePageBlock>().SelectMany(b => b.Turned).Where(s => !PdfEngine.BarCodeFont().IsMatch(s.FontName))];
-        blocks = [.. blocks.Where(b => b is not LinePageBlock { Turned.Count: > 0 } && !(b is LinePageBlock l && l.Line.Runs.All(r => PdfEngine.BarCodeFont().IsMatch(r.FontName))))];
+        blocks = [.. blocks.Where(b => b is not LinePageBlock { Turned.Count: > 0 } and not LinePageBlock { IsSeal: true } && !(b is LinePageBlock l && l.Line.Runs.All(r => PdfEngine.BarCodeFont().IsMatch(r.FontName))))];
         double left = blocks.Count == 0 ? 54 : Math.Clamp(blocks.Min(LeftOf), 0, w * 0.45);
         double right = blocks.Count == 0 ? w - 54 : Math.Clamp(blocks.Max(RightOf) + RightSlack, w * 0.55, w);
         double squeeze = 1;
         WordPage page;
         for (int attempt = 0; ; attempt++)
         {
-            page = new WordPage(w, h, left, right) { Squeeze = squeeze };
+            page = new WordPage(w, h, left, right) { Squeeze = squeeze, LinkTo = linkTo };
             Fill(page, blocks, tableStyle);
             double over = page.Cursor - (h - 3);
             if (over <= 0 || attempt == 3 || page.LineHeights < 1) break;
@@ -81,7 +97,7 @@ public static partial class PdfConverterService
         {
             var holder = Small();
             foreach (PageEmbeddedImage img in images)
-                holder.Append(new W.Run(Anchored(mainPart, img, h, blocks.Any(b => LeftOf(b) < img.Right - 2 && RightOf(b) > img.Left + 2 && b.BottomY < img.Top - 2 && b.TopY > img.Bottom + 2), nextId++)));
+                holder.Append(new W.Run(Anchored(mainPart, img, h, !img.OnTop && (img.IsScrap || blocks.Any(b => LeftOf(b) < img.Right - 2 && RightOf(b) > img.Left + 2 && b.BottomY < img.Top - 2 && b.TopY > img.Bottom + 2)), nextId++)));
             foreach (StyledTextSpan s in turned) holder.Append(new W.Run(TurnedText(s, h, nextId++)));
             foreach (var (what, x, y, width, height) in page.Beside) holder.Append(new W.Run(TextBox(what, x, y, width, height, 0, behind: false, nextId++)));
             page.Parts.Insert(0, holder);
@@ -113,7 +129,7 @@ public static partial class PdfConverterService
                 while (end < blocks.Count && blocks[end].Column != 0) end++;
                 var groups = blocks.GetRange(at, end - at).GroupBy(b => b.Column).OrderBy(g => g.Key).Select(g => g.ToList()).ToList();
                 double start = Math.Max(page.Cursor, page.Height - blocks.GetRange(at, end - at).Max(b => b.TopY) - 4), low = start;
-                if (start > page.Cursor + Tiny && page.Parts.Count > 0 && !first) page.Parts.Add(Gap(start - page.Cursor));
+                if (start > page.Cursor + Tiny && page.Parts.Count > 0 && !first) page.Parts.Insert(page.Parts.Count - 1, Gap(start - page.Cursor)); // above the columns, or only the first would be lower
                 else if (first) top = start;
                 var places = new List<(double L, double R)>();
                 for (int g = 0; g < groups.Count; g++)
@@ -180,7 +196,8 @@ public static partial class PdfConverterService
                 && CanReflowIntoParagraph(lines[^1], next, page.AreaLeft, lines.Max(l => l.Line.Right), gap)) { lines.Add(next); i++; }
 
             double nextBase = i < blocks.Count ? blocks[i] is LinePageBlock nl ? BaselineFromTop(nl.Line, page.Height) : page.Height - blocks[i].TopY : double.MaxValue;
-            AddParagraph(page, lines, nextBase);
+            double widest = lines.Max(l => l.Line.Right);
+            AddParagraph(page, lines, nextBase, lines.Count == 2 && !blocks.Any(b => !lines.Contains(b) && RightOf(b) > widest - 3 * SizeOf(lines[0].Line)));
         }
     }
 
@@ -190,9 +207,9 @@ public static partial class PdfConverterService
         return false;
     }
 
-    private static bool IsWideGap(StyledTextSpan a, StyledTextSpan b) => b.Left - a.Right > Math.Max(7, Math.Max(a.FontSizePt, b.FontSizePt) * 1.1);
+    private static bool IsWideGap(StyledTextSpan a, StyledTextSpan b) => a.Window != b.Window || b.Left - a.Right > Math.Max(7, Math.Max(a.FontSizePt, b.FontSizePt) * 1.1);
 
-    private static void AddParagraph(WordPage page, List<LinePageBlock> lines, double nextBase)
+    private static void AddParagraph(WordPage page, List<LinePageBlock> lines, double nextBase, bool alone = false)
     {
         double firstBase = BaselineFromTop(lines[0].Line, page.Height), lastBase = BaselineFromTop(lines[^1].Line, page.Height), font = lines.Max(l => SizeOf(l.Line));
         double pitch = lines.Count > 1 ? Math.Max(font * 0.8, (lastBase - firstBase) / (lines.Count - 1)) : font * 1.2;
@@ -211,8 +228,10 @@ public static partial class PdfConverterService
 
         bool dark = IsBanner(lines[0], out _);
         double left = lines.Min(l => l.Line.Left), right = lines.Max(l => l.Line.Right);
-        W.JustificationValues align = lines.Count >= 2 ? IsJustifiedParagraph(lines, right) ? W.JustificationValues.Both : W.JustificationValues.Left
+        W.JustificationValues align = lines.Count >= 2 ? !alone && IsJustifiedParagraph(lines, lines.Count > 2 ? right : page.AreaRight - RightSlack) ? W.JustificationValues.Both : W.JustificationValues.Left
             : HasWideGap(lines[0].Line) ? W.JustificationValues.Left : DetectLineAlignment(lines[0].Line, page.AreaLeft, page.AreaRight - RightSlack);
+
+        var text = new PlacedText(lines, left, right, [], font, align == W.JustificationValues.Both, align) { Alone = alone || lines.Count == 2 && align == W.JustificationValues.Left && right < page.AreaRight - RightSlack - 3 * font };
 
         // Order fixed by the format: tabs, spacing, indentation, alignment
         var p = new W.ParagraphProperties();
@@ -220,7 +239,7 @@ public static partial class PdfConverterService
         p.Append(Exact(before, pitch));
 
         double firstLeft = lines[0].Line.Left, restLeft = lines.Count > 1 ? lines.Skip(1).Min(l => l.Line.Left) : firstLeft;
-        double indLeft = Math.Max(0, restLeft - page.AreaLeft), firstDiff = firstLeft - restLeft, indRight = Math.Max(0, page.AreaRight - right - ParagraphSlack);
+        double indLeft = Math.Max(0, restLeft - page.AreaLeft), firstDiff = firstLeft - restLeft, indRight = Math.Max(-8, page.AreaRight - right - text.Slack);
         var ind = new W.Indentation();
         if (align == W.JustificationValues.Center)
         {
@@ -232,8 +251,8 @@ public static partial class PdfConverterService
         {
             ind.Left = Twips(indLeft);
             // A single line needs no right edge; it must never wrap
-            if (lines.Count == 1) ind.Right = Twips(-CellReserve);
-            if (lines.Count > 1 && indRight > 0.1) ind.Right = Twips(indRight);
+            if (lines.Count == 1 || text.Alone) ind.Right = Twips(-CellReserve);
+            else if (Math.Abs(indRight) > 0.1) ind.Right = Twips(indRight);
             if (firstDiff > 1) ind.FirstLine = Twips(firstDiff); else if (firstDiff < -1) ind.Hanging = Twips(-firstDiff);
         }
         p.Append(ind);
@@ -246,19 +265,27 @@ public static partial class PdfConverterService
             if (i > 0)
             {
                 StyledTextSpan last = lines[i - 1].Line.Runs[^1];
-                // The next word had room on this line, so the line was ended on purpose
-                string[] words = runs[0].Text.Split(' ', 2);
-                double needs = (runs[0].Right - runs[0].Left) * words[0].Length / Math.Max(1, runs[0].Text.Length) + last.FontSizePt * 0.25;
-                if (right + ParagraphSlack - lines[i - 1].Line.Right > needs) para.Append(new W.Run(new W.Break()));
+                if (text.EndsBefore(i)) para.Append(new W.Run(new W.Break()));
                 else if (!last.Text.EndsWith('-')) para.Append(CreateWordRun(" ", last, dark));
             }
-            AppendRuns(para, runs, page.AreaLeft, dark);
+            AppendRuns(para, runs, page.AreaLeft, dark, page.LinkTo);
         }
         if (!beside) { page.Parts.Add(para); return; }
         page.LineHeights -= pitch * lines.Count;
         page.Beside.Add(([para], page.AreaLeft, y, page.AreaRight - page.AreaLeft, pitch * lines.Count + 1));
         (page.AreaLeft, page.AreaRight, page.Cursor) = (wasL, wasR, wasCursor);
     }
+
+    /// <summary>The height most letters of a line stand on. Small raised or lowered ones stand off it.</summary>
+    private static double LineOf(List<StyledTextSpan> runs) => runs.MaxBy(r => r.Text.Length * r.FontSizePt)!.EffectiveBaselineY;
+
+    private static bool SpaceIsPlain(StyledTextSpan before, StyledTextSpan next) =>
+        before.IsUnderline != next.IsUnderline || before.IsStruck != next.IsStruck || before.Behind?.Hex != next.Behind?.Hex || before.Url != next.Url;
+
+    private static StyledTextSpan Plain(StyledTextSpan s) => s with { IsUnderline = false, IsStruck = false, Behind = null, Url = null };
+
+    private static T WordRule<T>(CellRule? rule) where T : W.BorderType, new() => rule is not { } r ? new T { Val = W.BorderValues.None }
+        : new T { Val = r.Double ? W.BorderValues.Double : W.BorderValues.Single, Size = (uint)Math.Clamp(Math.Round(r.Thickness * 8), 2, 48), Color = r.Hex };
 
     private static bool IsBanner(LinePageBlock line, out string? fill)
     {
@@ -283,8 +310,9 @@ public static partial class PdfConverterService
     }
 
     /// <summary>Text with tabs for wide gaps. Each piece is stretched by a few percent so that it is as wide as in the PDF, whatever font Word uses.</summary>
-    private static void AppendRuns(W.Paragraph para, List<StyledTextSpan> runs, double origin, bool allowWhite)
+    private static void AppendRuns(W.Paragraph para, List<StyledTextSpan> runs, double origin, bool allowWhite, Func<string, string>? linkTo = null)
     {
+        double line = LineOf(runs);
         for (int i = 0; i < runs.Count; i++)
         {
             StyledTextSpan r = runs[i];
@@ -294,23 +322,32 @@ public static partial class PdfConverterService
             {
                 StyledTextSpan prev = runs[i - 1];
                 if (IsWideGap(prev, r) && r.Left - origin > 1) para.Append(new W.Run(new W.TabChar()));
-                else if ((r.WholeWord && prev.WholeWord || r.Left - prev.Right > Math.Max(r.FontSizePt * 0.16, 1.4)) && !prev.Text.EndsWith(' ') && !text.StartsWith(' ')) (text, from) = (" " + text, prev.Right);
+                else if (VisualLine.SpaceBetween(prev, r))
+                {
+                    // The space before underlined or marked words is neither
+                    if (SpaceIsPlain(prev, r)) para.Append(CreateWordRun(" ", Plain(prev), allowWhite));
+                    else (text, from) = (" " + text, prev.Right);
+                }
             }
-            W.Run run = CreateWordRun(text, r, allowWhite);
             double pt = Math.Round(ClampedSize(r) * 2) / 2;
+            int width = 100;
             if (text.Length > 1 && NaturalWidth(text, r, pt) is > 1 and double natural)
             {
                 int percent = (int)Math.Round((r.Right - from) / natural * 100);
-                if (percent is > 50 and < 200 && percent != 100) run.RunProperties!.InsertBefore(new W.CharacterScale { Val = percent }, run.RunProperties.GetFirstChild<W.FontSize>());
+                if (percent is > 50 and < 200) width = percent;
             }
-            para.Append(run);
+            W.Run run = CreateWordRun(text, r, allowWhite, r.EffectiveBaselineY - line, width);
+            if (r.Url is not null && linkTo is not null) para.Append(new W.Hyperlink(run) { Id = linkTo(r.Url) }); else para.Append(run);
         }
     }
 
     /// <summary>A font that is on this PC. Without it Word takes any other, mostly one with serifs, and the page changes its look.</summary>
-    private static string WordFont(string? name)
+    private static string WordFont(string? name, string text = "")
     {
         if (string.IsNullOrWhiteSpace(name)) return "Calibri";
+        // In these fonts every place holds a sign of its own; a real dot or tick would come out as another one
+        if ((name.StartsWith("Symbol", StringComparison.OrdinalIgnoreCase) || name.Contains("dings", StringComparison.OrdinalIgnoreCase)) && text.Length > 0 && !text.Any(c => c is >= '\uE000' and <= '\uF8FF'))
+            return text.Trim() is "•" or "·" ? "Symbol" : text.All(c => c < 128) ? "Arial" : "Segoe UI Symbol";
         // Old Hindi fonts put their letters in the places of Latin ones; no other font can stand in
         if (s_installed.Value.Contains(name) || name.StartsWith("Kruti", StringComparison.OrdinalIgnoreCase) || name.StartsWith("DevLys", StringComparison.OrdinalIgnoreCase)) return name;
         bool Has(params string[] parts) => parts.Any(p => name.Contains(p, StringComparison.OrdinalIgnoreCase));
@@ -322,12 +359,14 @@ public static partial class PdfConverterService
     private static double ClampedSize(StyledTextSpan style) => Math.Clamp(style.FontSizePt, 3, 400);
 
     private static readonly ConcurrentDictionary<(string Font, bool Bold, bool Italic), GlyphTypeface?> s_faces = new();
-    private static readonly Lazy<HashSet<string>> s_installed = new(() => Fonts.SystemFontFamilies.Select(f => f.Source).ToHashSet(StringComparer.OrdinalIgnoreCase));
+    private static readonly Lazy<HashSet<string>> s_installed = new(() => Fonts.SystemFontFamilies.Select(f => f.Source)
+        // Windows Presentation counts Arial Black and Arial Narrow as Arial; Office lists them on their own
+        .Concat(Fonts.SystemTypefaces.SelectMany(t => t.TryGetGlyphTypeface(out GlyphTypeface g) ? g.Win32FamilyNames.Values : [])).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
     /// <summary>How wide Word will set the text. Null when the font is not on this PC or lacks a letter.</summary>
     private static double? NaturalWidth(string text, StyledTextSpan style, double pt)
     {
-        string font = WordFont(style.FontName);
+        string font = WordFont(style.FontName, text);
         GlyphTypeface? face = s_faces.GetOrAdd((font, style.IsBold, style.IsItalic), k => s_installed.Value.Contains(k.Font)
             && new Typeface(new FontFamily(k.Font), k.Italic ? FontStyles.Italic : FontStyles.Normal, k.Bold ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal).TryGetGlyphTypeface(out GlyphTypeface g) ? g : null);
         if (face is null) return null;
@@ -365,19 +404,58 @@ public static partial class PdfConverterService
     }
 
     /// <summary>Tables with their rules, and lines under words, which Word draws itself. From the top left corner.</summary>
-    private static List<Rect> DrawnByWord(List<PageBlock> blocks, double pageHeight)
+    private static (List<Rect> Marks, List<Rect> Tables, List<Rect> Rules, List<Rect> Fills) DrawnByWord(List<PageBlock> blocks, double pageHeight)
     {
-        var areas = new List<Rect>();
+        List<Rect> areas = [], tables = [], rules = [], fills = [];
         foreach (PageBlock b in blocks)
         {
-            if (b is TablePageBlock t) areas.Add(new Rect(t.Table.LeftX - 2, pageHeight - t.Table.TopY - 2, t.Table.RightX - t.Table.LeftX + 4, t.Table.TopY - t.Table.BottomY + 4));
-            else if (b is LinePageBlock l) areas.AddRange(l.Line.Runs.Where(r => r.IsUnderline).Select(r => new Rect(r.Left - 1, pageHeight - (double.IsNaN(r.BaselineY) ? r.Bottom : r.BaselineY) + 0.4, r.Right - r.Left + 2, 3)));
+            if (b is TablePageBlock { Table: var t })
+            {
+                tables.Add(new Rect(t.LeftX - 2, pageHeight - t.TopY - 2, t.RightX - t.LeftX + 4, t.TopY - t.BottomY + 4));
+                double[] ys = RowTops(t);
+                foreach (TableCellData c in t.Cells)
+                {
+                    if (c.IsMergedContinuation) continue;
+                    const double Near = 2.4;
+                    double left = t.ColXs[c.Col], right = t.ColXs[Math.Min(t.ColCount, c.Col + c.ColSpan)], top = pageHeight - ys[c.Row], bottom = pageHeight - ys[Math.Min(ys.Length - 1, c.Row + c.RowSpan)];
+                    var cell = new Rect(new Point(left - Near, top - Near), new Point(right + Near, bottom + Near));
+                    if (c.FillHex is not null) fills.Add(new Rect(new Point(left, top), new Point(right, bottom)));
+                    rules.AddRange([cell with { Height = 2 * Near }, cell with { Width = 2 * Near }, new Rect(cell.Left, bottom - Near, cell.Width, 2 * Near), new Rect(right - Near, cell.Top, 2 * Near, cell.Height)]);
+                }
+            }
+            foreach (StyledTextSpan r in LinesOf([b]).SelectMany(l => l.Runs))
+            {
+                double onLine = pageHeight - r.EffectiveBaselineY, wide = r.Right - r.Left;
+                if (r.IsUnderline) areas.Add(new Rect(r.Left - 1, onLine + 0.4, wide + r.FontSizePt * 0.6 + 2, Math.Max(3, r.FontSizePt * 0.36)));
+                if (r.IsStruck) areas.Add(new Rect(r.Left - 1, onLine - r.FontSizePt * 0.48, wide + r.FontSizePt * 0.6 + 2, r.FontSizePt * 0.34));
+                if (r.Behind is { } m) areas.Add(new Rect(r.Left - r.FontSizePt * 0.15 - 1, pageHeight - m.Top - 0.7, wide + r.FontSizePt * 0.55 + 2, m.Top - m.Bottom + 1.4));
+            }
         }
-        return areas;
+        return (areas, tables, rules, fills);
     }
 
     /// <summary>Pictures lie in the file as the page is stored; here they are turned and moved to where they are seen.</summary>
     private static List<PageEmbeddedImage> AsSeen(PdfEngine engine, int pageIndex, List<PageEmbeddedImage> images)
+    {
+        PdfPageSize size = engine.PageSizes[pageIndex];
+        return [.. Upright(engine, pageIndex, images).Select(i => WithinPage(i, size)).OfType<PageEmbeddedImage>()];
+    }
+
+    /// <summary>What hangs over the edge of the page is cut off, as it is in the PDF. Word would push the whole picture back onto the page instead.</summary>
+    private static PageEmbeddedImage? WithinPage(PageEmbeddedImage i, PdfPageSize size)
+    {
+        double left = Math.Max(0, i.Left), right = Math.Min(size.WidthPt, i.Right), bottom = Math.Max(0, i.Bottom), top = Math.Min(size.HeightPt, i.Top);
+        if (right - left < 1 || top - bottom < 1) return null;
+        if (left - i.Left + i.Right - right + bottom - i.Bottom + i.Top - top < 2) return i;
+        using var from = new MemoryStream(i.FileBytes);
+        BitmapSource whole = BitmapFrame.Create(from, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        double kx = whole.PixelWidth / (i.Right - i.Left), ky = whole.PixelHeight / (i.Top - i.Bottom);
+        int x = Math.Min(whole.PixelWidth - 1, (int)((left - i.Left) * kx)), y = Math.Min(whole.PixelHeight - 1, (int)((i.Top - top) * ky));
+        var part = new CroppedBitmap(whole, new Int32Rect(x, y, Math.Clamp((int)Math.Round((right - left) * kx), 1, whole.PixelWidth - x), Math.Clamp((int)Math.Round((top - bottom) * ky), 1, whole.PixelHeight - y)));
+        return i with { Left = left, Right = right, Top = top, Bottom = bottom, PixelWidth = part.PixelWidth, PixelHeight = part.PixelHeight, FileBytes = PdfiumPicture.Encode(part, null) };
+    }
+
+    private static List<PageEmbeddedImage> Upright(PdfEngine engine, int pageIndex, List<PageEmbeddedImage> images)
     {
         PdfPageSize size = engine.PageSizes[pageIndex];
         PageCoordMap map = engine.GetPageCoordMap(pageIndex, Math.Max(1.0, size.WidthPt), Math.Max(1.0, size.HeightPt), 0);
@@ -389,24 +467,28 @@ public static partial class PdfConverterService
             Rect r = map.PdfRectToDip(new PdfRect(i.Left, i.Top, i.Right, i.Bottom));
             var seen = i with { Left = r.Left, Right = r.Right, Top = size.HeightPt - r.Top, Bottom = size.HeightPt - r.Bottom };
             if (turn == 0) return seen;
-            using var from = new MemoryStream(i.PngBytes);
+            using var from = new MemoryStream(i.FileBytes);
             var turned = new TransformedBitmap(BitmapFrame.Create(from, BitmapCreateOptions.None, BitmapCacheOption.OnLoad), new RotateTransform(turn));
-            var png = new PngBitmapEncoder { Frames = { BitmapFrame.Create(turned) } };
-            using var to = new MemoryStream();
-            png.Save(to);
-            return seen with { PixelWidth = turned.PixelWidth, PixelHeight = turned.PixelHeight, PngBytes = to.ToArray() };
+            return seen with { PixelWidth = turned.PixelWidth, PixelHeight = turned.PixelHeight, FileBytes = PdfiumPicture.Encode(turned, null) };
         })];
     }
 
     /// <summary>Slanted or sideways text in a turned text box: a watermark, a note in the margin. It stays text.</summary>
     private static W.Drawing TurnedText(StyledTextSpan s, double pageHeight, uint id)
     {
-        double rad = s.Turn * Math.PI / 180, sin = Math.Abs(Math.Sin(rad)), cos = Math.Abs(Math.Cos(rad)), w = s.Right - s.Left, h = s.Top - s.Bottom, thick = s.FontSizePt * 0.72;
-        double length = Math.Max(s.FontSizePt, cos > sin ? (w - thick * sin) / cos : (h - thick * cos) / sin), high = s.FontSizePt * 1.2;
-        double wide = length * 1.04 + 6, x = (s.Left + s.Right) / 2 - wide / 2, y = pageHeight - (s.Top + s.Bottom) / 2 - high / 2;
+        (double x, double y, double wide, double high) = TurnedBox(s, pageHeight);
+        double length = (wide - 6) / 1.04;
         var p = new W.Paragraph(new W.ParagraphProperties(Exact(0, high), new W.Justification { Val = W.JustificationValues.Center }));
         AppendRuns(p, [s with { Left = 0, Right = length }], 0, allowWhite: true);
         return TextBox([p], x, y, wide, high, s.Turn, behind: true, id);
+    }
+
+    /// <summary>The box of such text before it is turned about its middle.</summary>
+    private static (double X, double Y, double Width, double Height) TurnedBox(StyledTextSpan s, double pageHeight)
+    {
+        double rad = s.Turn * Math.PI / 180, sin = Math.Abs(Math.Sin(rad)), cos = Math.Abs(Math.Cos(rad)), w = s.Right - s.Left, h = s.Top - s.Bottom, thick = s.FontSizePt * 0.72;
+        double length = Math.Max(s.FontSizePt, cos > sin ? (w - thick * sin) / cos : (h - thick * cos) / sin), high = s.FontSizePt * 1.2, wide = length * 1.04 + 6;
+        return ((s.Left + s.Right) / 2 - wide / 2, pageHeight - (s.Top + s.Bottom) / 2 - high / 2, wide, high);
     }
 
     private static W.Drawing TextBox(List<OpenXmlElement> what, double x, double y, double width, double height, double turn, bool behind, uint id)
@@ -425,11 +507,11 @@ public static partial class PdfConverterService
     /// <summary>A picture at its place on the page. It lies behind the text only where text runs over it.</summary>
     private static W.Drawing Anchored(MainDocumentPart mainPart, PageEmbeddedImage img, double pageHeight, bool behind, uint id)
     {
-        ImagePart part = mainPart.AddImagePart(ImagePartType.Png);
-        using (var ms = new MemoryStream(img.PngBytes)) part.FeedData(ms);
+        ImagePart part = mainPart.AddImagePart(PdfiumPicture.IsJpeg(img.FileBytes) ? ImagePartType.Jpeg : ImagePartType.Png);
+        using (var ms = new MemoryStream(img.FileBytes)) part.FeedData(ms);
         long cx = Emu(Math.Max(1, img.Right - img.Left)), cy = Emu(Math.Max(1, img.Top - img.Bottom));
         return Floating(new A.GraphicData(new PIC.Picture(
-                new PIC.NonVisualPictureProperties(new PIC.NonVisualDrawingProperties { Id = id, Name = $"img_{id}.png" }, new PIC.NonVisualPictureDrawingProperties()),
+                new PIC.NonVisualPictureProperties(new PIC.NonVisualDrawingProperties { Id = id, Name = $"img_{id}.{img.Extension}" }, new PIC.NonVisualPictureDrawingProperties()),
                 new PIC.BlipFill(new A.Blip { Embed = mainPart.GetIdOfPart(part) }, new A.Stretch(new A.FillRectangle())),
                 new PIC.ShapeProperties(new A.Transform2D(new A.Offset { X = 0, Y = 0 }, new A.Extents { Cx = cx, Cy = cy }), new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle })))
                 { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" },
@@ -452,15 +534,17 @@ public static partial class PdfConverterService
     /// <summary>Rows are as high and text stands as deep in its cell as in the PDF.</summary>
     private static (W.Table Table, double Height) PlacedTable(DetectedTable table, WordPage page, WordTableStyle style)
     {
+        table = WithRoomForNotes(table);
         W.Table t = BuildHighFidelityWordTable(table, (int)Math.Round((page.Width - 4) * 20), style, page);
         t.GetFirstChild<W.TableProperties>()!.InsertAfter(new W.TableIndentation { Width = (int)Math.Round((table.LeftX - page.AreaLeft) * 20), Type = W.TableWidthUnitValues.Dxa }, t.GetFirstChild<W.TableProperties>()!.TableWidth);
         double[] ys = RowTops(table);
+        double[] rules = RowRules(table);
         double[] rows = [.. Enumerable.Range(0, table.RowCount).Select(r => Math.Max(1.5, (ys[r] - ys[r + 1]) * page.Squeeze))];
         // Word makes a row higher when its text needs more room than the PDF gave it
         foreach (TableCellData cell in table.Cells.Cast<TableCellData>().Where(c => !c.IsMergedContinuation && c.Lines.Count > 0).OrderBy(c => c.Row + c.RowSpan))
         {
             int last = Math.Min(cell.Row + cell.RowSpan, table.RowCount) - 1;
-            double needs = CellLines(cell, ys, page.Height, RowRule(table)).Sum(l => l.Before + l.Pitch) * page.Squeeze + RowRule(table);
+            double needs = CellLines(cell, ys, page.Height, rules[cell.Row]).Sum(l => l.Before + l.Pitch) * page.Squeeze + rules[cell.Row];
             for (int r = cell.Row; r < last; r++) needs -= rows[r];
             rows[last] = Math.Max(rows[last], needs);
         }

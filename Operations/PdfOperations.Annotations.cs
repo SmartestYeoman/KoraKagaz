@@ -6,6 +6,8 @@ using System.Text;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using PdfSharp.Pdf;
+using PdfSharp.Pdf.IO;
 
 namespace KoraKagaz;
 
@@ -370,16 +372,7 @@ public static partial class PdfOperations
     /// </summary>
     public static BitmapSource LoadImageFromFile(string imagePath, int maxSidePx = 1600)
     {
-        byte[] fileBytes = File.ReadAllBytes(imagePath);
-        using var ms = new MemoryStream(fileBytes);
-        var bi = new BitmapImage();
-        bi.BeginInit();
-        bi.CacheOption = BitmapCacheOption.OnLoad;
-        bi.StreamSource = ms;
-        bi.EndInit();
-        bi.Freeze();
-
-        BitmapSource src = bi;
+        BitmapSource src = ImagePdfService.Upright(File.ReadAllBytes(imagePath));
         int maxSide = Math.Max(src.PixelWidth, src.PixelHeight);
         if (maxSide > maxSidePx)
         {
@@ -652,7 +645,7 @@ public static partial class PdfOperations
 
                     IntPtr fpdfBmp = PdfiumNative.FPDFImageObj_GetBitmap(obj);
                     if (fpdfBmp == IntPtr.Zero)
-                        fpdfBmp = PdfiumNative.FPDFImageObj_GetRenderedBitmap(src.Doc, page, obj);
+                        fpdfBmp = PdfiumPicture.DrawLocked(src.Doc, page, obj, mostDpi: 0);
                     if (fpdfBmp == IntPtr.Zero) continue;
 
                     try
@@ -901,6 +894,9 @@ public static partial class PdfOperations
                         Math.Max(oldFs.Left, oldFs.Right),
                         Math.Min(oldFs.Top, oldFs.Bottom));
 
+                    if (meta.Length == 0 && kind is not (PdfAnnotKind.Image or PdfAnnotKind.StickyNote or PdfAnnotKind.Other))
+                        return MoveAsItIs(pdfBytes, password, pageIndex, annotIndex, oldRect, newRect);
+
                     if (kind is PdfAnnotKind.Typewriter or PdfAnnotKind.Line or PdfAnnotKind.Arrow)
                     {
                         // Rebuild clean unstretched vector appearance below after closing handle
@@ -979,6 +975,30 @@ public static partial class PdfOperations
         }
     }
 
+    /// <summary>Moves the mark of another program with everything that says where it is; its picture goes along, for it is always drawn into /Rect.</summary>
+    private static byte[] MoveAsItIs(byte[] pdfBytes, string? password, int pageIndex, int annotIndex, PdfRect from, PdfRect to)
+    {
+        to = NormalizeRect(to, minSize: 1.0);
+        using var doc = OpenSharpWithFallback(pdfBytes, password, PdfDocumentOpenMode.Modify);
+        if (ResolveSharpItem(doc.Pages[pageIndex].Elements["/Annots"]) is not PdfArray annots || annotIndex >= annots.Elements.Count || ResolveSharpItem(annots.Elements[annotIndex]) is not PdfDictionary mark)
+            return pdfBytes;
+        void Shift(PdfArray points)
+        {
+            for (int i = 0; i < points.Elements.Count; i++)
+                if (ResolveSharpItem(points.Elements[i]) is PdfArray more) Shift(more);
+                else if (i % 2 == 1)
+                {
+                    Point at = MapPoint(new Point(points.Elements.GetReal(i - 1), points.Elements.GetReal(i)), from, to);
+                    points.Elements[i - 1] = new PdfReal(at.X);
+                    points.Elements[i] = new PdfReal(at.Y);
+                }
+        }
+        foreach (string key in new[] { "/L", "/Vertices", "/CL", "/InkList", "/QuadPoints" })
+            if (ResolveSharpItem(mark.Elements[key]) is PdfArray points) Shift(points);
+        mark.Elements["/Rect"] = new PdfArray(doc, new PdfReal(to.Left), new PdfReal(to.Bottom), new PdfReal(to.Right), new PdfReal(to.Top));
+        return SaveSharpToBytes(doc);
+    }
+
     public static byte[] UpdateAnnotation(
         byte[] pdfBytes,
         string? password,
@@ -1031,6 +1051,10 @@ public static partial class PdfOperations
                         Math.Max(fsr.Left, fsr.Right),
                         Math.Min(fsr.Top, fsr.Bottom));
 
+                    if (meta.Length == 0 && kind is (PdfAnnotKind.Stamp or PdfAnnotKind.Line or PdfAnnotKind.Arrow))
+                        return pdfBytes; // drawn by another program: making it anew would make another one of it
+                    if (meta.Length == 0 && kind == PdfAnnotKind.Typewriter)
+                        meta = LookOfTextBox(ReadAnnotString(annot, "DA"), ref curColor);
                     Color targetColor = newColor ?? curColor;
                     string targetContents = newContents ?? contents;
 
@@ -1039,10 +1063,11 @@ public static partial class PdfOperations
                         if (newColor is Color c)
                         {
                             uint alpha = kind == PdfAnnotKind.Highlight ? 115u : 245u;
+                            // PDFium gives no colour to a mark that still has its picture; without one it draws it anew
+                            PdfiumNative.FPDFAnnot_SetAP(annot, PdfiumNative.FPDF_ANNOT_APPEARANCEMODE_NORMAL, null);
                             PdfiumNative.FPDFAnnot_SetColor(annot, PdfiumNative.FPDFANNOT_COLORTYPE_Color, c.R, c.G, c.B, alpha);
                             if (kind is PdfAnnotKind.Rectangle or PdfAnnotKind.Ink)
                                 PdfiumNative.FPDFAnnot_SetStringValue(annot, "KoraKagazMeta", FormatColorMeta(c, strokeW));
-                            PdfiumNative.FPDFAnnot_SetAP(annot, PdfiumNative.FPDF_ANNOT_APPEARANCEMODE_NORMAL, null);
                         }
                         if (newContents is not null)
                             PdfiumNative.FPDFAnnot_SetStringValue(annot, "Contents", newContents);
@@ -1090,6 +1115,24 @@ public static partial class PdfOperations
             AppLogger.Action("Annotate", $"Updated annotation #{annotIndex} on page {pageIndex + 1} in {sw.ElapsedMilliseconds}ms");
             return result;
         }
+    }
+
+    /// <summary>Size and colour of the text from how another program wrote them down: "0 0 1 rg /Helv 24 Tf".</summary>
+    private static string LookOfTextBox(string da, ref Color color)
+    {
+        string[] w = da.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        double Number(int i) => i >= 0 && double.TryParse(w[i], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : 0;
+        static byte Part(double v) => (byte)Math.Round(Math.Clamp(v, 0, 1) * 255);
+        double size = 0;
+        color = Colors.Black;
+        for (int i = 0; i < w.Length; i++)
+            switch (w[i])
+            {
+                case "Tf": size = Number(i - 1); break;
+                case "g": color = Color.FromRgb(Part(Number(i - 1)), Part(Number(i - 1)), Part(Number(i - 1))); break;
+                case "rg": color = Color.FromRgb(Part(Number(i - 3)), Part(Number(i - 2)), Part(Number(i - 1))); break;
+            }
+        return string.Create(CultureInfo.InvariantCulture, $"T|{(size > 0 ? size : 12):0.##}|0");
     }
 
     public static byte[] DeleteAnnotation(byte[] pdfBytes, string? password, int pageIndex, int annotArrayIndex)

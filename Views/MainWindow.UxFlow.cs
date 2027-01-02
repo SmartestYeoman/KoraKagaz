@@ -80,18 +80,22 @@ public partial class MainWindow
         var office = new List<string>();
         var images = new List<string>();
         var zips = new List<string>();
+        var others = new List<string>();
 
         foreach (string f in files)
         {
-            if (!File.Exists(f)) continue;
+            if (!File.Exists(f)) { others.Add(f); continue; }
             switch (ClassifyDroppedFile(f))
             {
                 case DroppedFileCategory.Pdf: pdfs.Add(f); break;
                 case DroppedFileCategory.OfficeOrWeb: office.Add(f); break;
                 case DroppedFileCategory.Image: images.Add(f); break;
                 case DroppedFileCategory.ArchiveZip: zips.Add(f); break;
+                default: others.Add(f); break;
             }
         }
+        if (others.Count > 0)
+            SayFailed($"{Words.N(others.Count, "dropped item")} not opened", $"{string.Join(", ", others.Take(5).Select(f => Path.GetFileName(Path.TrimEndingDirectorySeparator(f))))}{(others.Count > 5 ? " and more" : "")}: folders and this kind of file cannot be opened. PDF, Word, Excel, PowerPoint, web pages, text, pictures and ZIP can.");
 
         async Task OpenDroppedPdfOnSideAsync(string pdfPath, bool applySplitSide)
         {
@@ -152,7 +156,7 @@ public partial class MainWindow
                     usedSplitSlot = true;
                 }
                 if (converted.Count > 0) _activeView.ShowToast($"Converted {Words.N(converted.Count, "file")} to PDF. Press Ctrl+S to keep {(converted.Count == 1 ? "it" : "them")}");
-                ShowProblems("Drop a File", $"{converted.Count} of {Words.N(office.Count, "file")} converted", [.. results.Where(r => !r.Succeeded).Select(r => $"{Path.GetFileName(r.InputPath)}: {r.Note}")]);
+                ShowProblems("Drop a File", $"{converted.Count} of {Words.N(office.Count, "file")} converted", [.. results.Where(r => !r.Succeeded).Select(r => $"{Path.GetFileName(r.InputPath)}: {r.Note}"), .. results.SelectMany(r => r.Missing.Select(m => $"{Path.GetFileName(r.InputPath)}: {m}"))]);
             }
             catch (Exception ex)
             {

@@ -30,7 +30,7 @@ public static partial class PdfSignatureService
     private const int MaxOcspResponseBytes = 256 * 1024;
     private const int MaxCrlBytes = 6 * 1024 * 1024;
 
-    private static readonly string[] DefaultTsaUrls =
+    internal static string[] DefaultTsaUrls =
     [
         "http://timestamp.digicert.com",
         "http://timestamp.sectigo.com"
@@ -50,16 +50,55 @@ public static partial class PdfSignatureService
         List<byte[]> Crls,
         List<byte[]> Ocsps);
 
+    /// <summary>The certificates and the issuer's word that they were not cancelled, to be stored in the signed file. Goes online.</summary>
+    internal static LtvValidationBundle? GatherProofs(SignatureOptions opts)
+    {
+        if (!opts.EmbedLtvDss) return null;
+        try
+        {
+            LtvValidationBundle got = CollectLtvValidationData(opts.Certificate, null, null);
+            return got.Certs.Count + got.Crls.Count + got.Ocsps.Count > 0 ? got : null;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("DSC", "Pre-sign LTV collection fallback", ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>Adds the time stamp, if one was asked for and a service answers. It stands beside the signature, which stays as it is. Goes online.</summary>
+    internal static byte[] WithTimeStamp(byte[] signed, int place, SignatureOptions opts, out bool stamped)
+    {
+        stamped = false;
+        if (!opts.IncludeTimestamp || StrictOfflineRevocation) return signed;
+        try
+        {
+            int end = Array.IndexOf(signed, (byte)'>', place);
+            var cms = new SignedCms();
+            cms.Decode(TrimDerPadding(Convert.FromHexString(Encoding.ASCII.GetString(signed, place, end - place))));
+            if (!TryAttachRfc3161Timestamp(cms, opts.TsaUrl)) return signed;
+            byte[] hex = Encoding.ASCII.GetBytes(Convert.ToHexString(cms.Encode()));
+            if (hex.Length > end - place) throw new InvalidOperationException("the time stamp is too large for its place");
+            byte[] with = [.. signed];
+            hex.CopyTo(with, place);
+            stamped = true;
+            return with;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("DSC", "The time stamp could not be added", ex.Message);
+            return signed;
+        }
+    }
+
     /// <summary>
     /// Requests an RFC 3161 SHA-256 timestamp over the computed CMS signature (only a 32-byte hash is sent, never PDF data)
     /// and attaches it as an unsigned attribute (id-aa-timeStampToken). Falls back cleanly if offline or unreachable.
     /// </summary>
     private static bool TryAttachRfc3161Timestamp(
         SignedCms cms,
-        string? customTsaUrl,
-        out Rfc3161TimestampToken? token)
+        string? customTsaUrl)
     {
-        token = null;
         if (StrictOfflineRevocation || cms.SignerInfos.Count == 0)
             return false;
 
@@ -88,7 +127,6 @@ public static partial class PdfSignatureService
                 Rfc3161TimestampToken parsed = req.ProcessResponse(respBytes, out _);
                 byte[] tokenDer = parsed.AsSignedCms().Encode();
                 si.AddUnsignedAttribute(new AsnEncodedData(OidTimeStampToken, tokenDer));
-                token = parsed;
                 AppLogger.Action("DSC", $"Attached RFC 3161 TSA timestamp ({WindowsDateTime.FormatDateTimeWithSeconds(parsed.TokenInfo.Timestamp.LocalDateTime)}) via {url}");
                 return true;
             }
@@ -118,6 +156,7 @@ public static partial class PdfSignatureService
             using var chain = new X509Chain();
             chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
             chain.ChainPolicy.DisableCertificateDownloads = StrictOfflineRevocation;
+            UseTestRoots(chain.ChainPolicy);
             if (extra is not null)
             {
                 foreach (X509Certificate2 ec in extra)
@@ -360,6 +399,7 @@ public static partial class PdfSignatureService
 
         bool ValidateNonStreamDssObject(int objNum, string objDict)
         {
+            if (hasSignedXref && Existed(objNum) && IsDocumentDetails(signedXref, objNum, objDict, hasStream: false)) return true;
             if (ContainsDisallowedPostSignTokens(objDict)) return false;
             if (Regex.IsMatch(objDict, @"/Type\s*/Page\b(?!s)|/Subtype\s*/Widget\b|/Type\s*/Sig\b", RegexOptions.None, RegexTimeout))
                 return false;
@@ -444,6 +484,7 @@ public static partial class PdfSignatureService
                     }
                     continue;
                 }
+                if (IsDocumentDetails(signedXref, objNum, dictPart, hasStream: true)) continue;
                 if (Existed(objNum) || !allowedStreams.Contains(objNum))
                     return false;
                 continue;

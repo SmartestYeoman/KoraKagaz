@@ -132,13 +132,23 @@ internal static class PdfiumNative
 
     [DllImport(Dll, EntryPoint = "FPDFText_ClosePage", CallingConvention = CallingConvention.Cdecl)]
     private static extern void FPDFText_ClosePage_Raw(IntPtr textPage);
-    public static void FPDFText_ClosePage(IntPtr textPage) { if (textPage == IntPtr.Zero) return; FPDFText_ClosePage_Raw(textPage); NativeResourceTracker.OnPdfiumTextPageRelease(); }
+    public static void FPDFText_ClosePage(IntPtr textPage) { if (textPage == IntPtr.Zero) return; IndicOrder.Forget(textPage); FPDFText_ClosePage_Raw(textPage); NativeResourceTracker.OnPdfiumTextPageRelease(); }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDFText_CountChars(IntPtr textPage);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint FPDFText_GetUnicode(IntPtr textPage, int index);
+    [DllImport(Dll, EntryPoint = "FPDFText_GetUnicode", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint FPDFText_GetUnicode_Raw(IntPtr textPage, int index);
+    /// <summary>Some programs store every hyphen as a "soft" one, a sign other programs may leave out. It is drawn on the page, so it is a hyphen: 01-04-2026 must not become 01042026.</summary>
+    public static uint FPDFText_GetUnicode(IntPtr textPage, int index)
+    {
+        uint c = StoredLetter(textPage, index);
+        return IndicOrder.IsIndic(c) && IndicOrder.Of(textPage).Changed.TryGetValue(index, out var right) ? right.Read : c;
+    }
+    /// <summary>The letter as the file has it, which for Hindi can be in the order it is drawn.</summary>
+    internal static uint StoredLetter(IntPtr textPage, int index) => FPDFText_GetUnicode_Raw(textPage, index) is var c && c is 0x00AD or LineEndHyphen ? '-' : c;
+    /// <summary>What PDFium gives for a hyphen at the end of a line whose word goes on in the next one. In a whole text it stands as U+FFFE.</summary>
+    private const uint LineEndHyphen = 2;
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -154,6 +164,10 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern uint FPDFText_GetFontInfo(IntPtr textPage, int index, [Out] byte[]? buffer, uint buflen, out int flags);
 
+    /// <summary>The text object of the page to which a letter belongs.</summary>
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr FPDFText_GetTextObject(IntPtr textPage, int index);
+
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern int FPDFText_GetFontWeight(IntPtr textPage, int index);
 
@@ -165,11 +179,32 @@ internal static class PdfiumNative
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FPDFText_GetFillColor(IntPtr textPage, int index, out uint r, out uint g, out uint b, out uint a);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int FPDFText_GetText(IntPtr textPage, int startIndex, int count, [Out] ushort[] result);
+    [DllImport(Dll, EntryPoint = "FPDFText_GetText", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int FPDFText_GetText_Raw(IntPtr textPage, int startIndex, int count, [Out] ushort[] result);
+    public static int FPDFText_GetText(IntPtr textPage, int startIndex, int count, ushort[] result)
+    {
+        int written = FPDFText_GetText_Raw(textPage, startIndex, count, result);
+        for (int i = 0; i < written - 1; i++) if (result[i] is (ushort)LineEndHyphen or 0xFFFE) result[i] = '-';
+        if (!Array.Exists(result, c => IndicOrder.IsIndic(c)) || IndicOrder.Of(textPage).Changed is not { Count: > 0 } changed) return written;
+        // Only when every letter stands where it is expected: PDFium can leave out some that it counts
+        for (int i = 0; i < written - 1; i++) if (changed.TryGetValue(startIndex + i, out var was) && was.Stored != result[i]) return written;
+        for (int i = 0; i < written - 1; i++) if (changed.TryGetValue(startIndex + i, out var right)) result[i] = (ushort)right.Read;
+        return written;
+    }
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern int FPDFText_GetBoundedText(IntPtr textPage, double left, double top, double right, double bottom, [Out] ushort[]? buffer, int buflen);
+    [DllImport(Dll, EntryPoint = "FPDFText_GetBoundedText", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int FPDFText_GetBoundedText_Raw(IntPtr textPage, double left, double top, double right, double bottom, [Out] ushort[]? buffer, int buflen);
+    public static int FPDFText_GetBoundedText(IntPtr textPage, double left, double top, double right, double bottom, ushort[]? buffer, int buflen)
+    {
+        int written = FPDFText_GetBoundedText_Raw(textPage, left, top, right, bottom, buffer, buflen);
+        if (buffer is not null && Array.Exists(buffer, c => IndicOrder.IsIndic(c)) && IndicOrder.Of(textPage).Fonts is { Count: > 0 } fonts) InOrder(buffer, Math.Min(written, buflen), fonts.Values.Any(f => f.Left), fonts.Values.Any(f => f.Above));
+        return written;
+    }
+    private static void InOrder(ushort[] text, int count, bool left, bool above)
+    {
+        uint[] held = [.. text.Take(count).Select(c => (uint)c)];
+        if (IndicOrder.Order(held, left, above) is { } order) for (int i = 0; i < count; i++) text[i] = (ushort)held[order[i]];
+    }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr FPDFText_FindStart(IntPtr textPage, [MarshalAs(UnmanagedType.LPWStr)] string findWhat, uint flags, int startIndex);
@@ -404,8 +439,14 @@ internal static class PdfiumNative
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FPDFTextObj_GetFontSize(IntPtr textObject, out float size);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    public static extern uint FPDFTextObj_GetText(IntPtr textObject, IntPtr textPage, [Out] ushort[]? buffer, uint length);
+    [DllImport(Dll, EntryPoint = "FPDFTextObj_GetText", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint FPDFTextObj_GetText_Raw(IntPtr textObject, IntPtr textPage, [Out] ushort[]? buffer, uint length);
+    public static uint FPDFTextObj_GetText(IntPtr textObject, IntPtr textPage, ushort[]? buffer, uint length)
+    {
+        uint bytes = FPDFTextObj_GetText_Raw(textObject, textPage, buffer, length);
+        if (buffer is not null && Array.Exists(buffer, c => IndicOrder.IsIndic(c)) && IndicOrder.Of(textPage).Fonts.TryGetValue(FPDFTextObj_GetFont(textObject), out var way)) InOrder(buffer, (int)Math.Min(buffer.Length, bytes / 2), way.Left, way.Above);
+        return bytes;
+    }
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -735,6 +776,13 @@ internal static class PdfiumNative
     public static extern int FPDFFont_GetWeight(IntPtr font);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int FPDFFont_GetIsEmbedded(IntPtr font);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFFont_GetFontData(IntPtr font, [Out] byte[]? buffer, UIntPtr length, out UIntPtr size);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FPDFFont_GetItalicAngle(IntPtr font, out int angle);
 
@@ -828,6 +876,10 @@ internal static class PdfiumNative
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FPDFPageObj_GetStrokeColor(IntPtr pageObject, out uint r, out uint g, out uint b, out uint a);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FPDFPageObj_GetStrokeWidth(IntPtr pageObject, out float width);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.Bool)]

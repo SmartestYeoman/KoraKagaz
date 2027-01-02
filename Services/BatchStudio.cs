@@ -25,7 +25,11 @@ public sealed record BatchRunOptions(
     double LimitMb = 2,
     IReadOnlyDictionary<string, string>? Passwords = null);
 
-public sealed record BatchItemResult(string InputPath, string? OutputPath, bool Succeeded, string Note);
+public sealed record BatchItemResult(string InputPath, string? OutputPath, bool Succeeded, string Note)
+{
+    /// <summary>The file was made, but not with everything in it. See <see cref="LeftOut"/>.</summary>
+    internal IReadOnlyList<string> Missing { get; init; } = [];
+}
 
 public sealed record BatchRunSummary(int SucceededCount, int FailedCount, List<BatchItemResult> Items);
 
@@ -87,6 +91,7 @@ public static class BatchProcessorService
             string fileName = Path.GetFileName(src);
             progress?.Report((Volatile.Read(ref done), total, fileName));
 
+            using LeftOut.Listener missing = LeftOut.Listen();
             try
             {
                 byte[] raw = await File.ReadAllBytesAsync(src, ct).ConfigureAwait(false);
@@ -97,7 +102,7 @@ public static class BatchProcessorService
                     BatchOperationKind.CompressLossless => await Task.Run(() => PdfOperations.CompressLossless(raw, pwd, ct).Bytes, ct).ConfigureAwait(false),
                     BatchOperationKind.CompressBalanced150 => await Task.Run(() => PdfOperations.CompressSmart(raw, pwd, 150, 72, ct).Bytes, ct).ConfigureAwait(false),
                     BatchOperationKind.CompressSmallest => await Task.Run(() => PdfOperations.CompressSmart(raw, pwd, 110, 60, ct).Bytes, ct).ConfigureAwait(false),
-                    BatchOperationKind.CompressBelowSize => await Task.Run(() => Below(raw, pwd, options.LimitMb, x => note += x, ct), ct).ConfigureAwait(false),
+                    BatchOperationKind.CompressBelowSize => await Task.Run(() => Below(raw, pwd, options.LimitMb * (PdfOperations.InspectPdfSecurity(raw, pwd).IsEncrypted ? 0.98 : 1), x => note += x, ct), ct).ConfigureAwait(false),
                     BatchOperationKind.AddWatermark => await Task.Run(() => PdfOperations.AddWatermark(raw, pwd, new WatermarkOptions(string.IsNullOrWhiteSpace(options.WatermarkText) ? "CONFIDENTIAL" : options.WatermarkText, [])), ct).ConfigureAwait(false),
                     BatchOperationKind.AddBatesFooter => await Task.Run(() =>
                     {
@@ -127,14 +132,13 @@ public static class BatchProcessorService
                 if (options.Operation != BatchOperationKind.ConvertToPdfA2b && PdfOperations.InspectPdfSecurity(raw, pwd).IsEncrypted && !PdfOperations.InspectPdfSecurity(updated, pwd).IsEncrypted)
                 {
                     byte[]? like = PdfProtectionCopy.Remember(raw, pwd);
-                    updated = (like is null ? null : PdfProtectionCopy.Apply(updated, like, pwd))
-                        ?? (string.IsNullOrEmpty(pwd) ? throw new InvalidOperationException("The protection of this file could not be kept, so nothing was saved.") : PdfOperations.Protect(updated, null, pwd, pwd, true, false, false));
+                    updated = PdfProtectionCopy.Keep(updated, like, pwd, 0x0004u); // printing only, when the limits cannot be copied
                 }
                 if (signed) note += ", its signature is only valid in the original";
                 string outPath = AllocateUniqueOutPath(src, suffix);
                 PdfOperations.SaveAtomic(outPath, updated);
                 Interlocked.Increment(ref ok);
-                resultSlots[idx] = new BatchItemResult(src, outPath, true, $"{Size(new FileInfo(src).Length)} -> {Size(updated.Length)}{note}");
+                resultSlots[idx] = new BatchItemResult(src, outPath, true, $"{Size(new FileInfo(src).Length)} -> {Size(updated.Length)}{note}") { Missing = missing.Said };
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -241,7 +245,7 @@ public static class BatchProcessorService
 
     /// <summary>All PDFs below a folder. A folder that may not be read is left out instead of stopping the rest.</summary>
     internal static IEnumerable<string> PdfsIn(string folder)
-        => Directory.EnumerateFiles(folder, "*.pdf", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive });
+        => Directory.EnumerateFiles(folder, "*.pdf", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive }).OrderBy(f => f, NameOrder.AsInExplorer);
 
     private static async Task<byte[]> RunBatchOcrAsync(byte[] raw, string? pwd, string fileName, CancellationToken ct)
     {
@@ -263,13 +267,12 @@ public static class BatchProcessorService
         var selected = candidates.Where(c => c.Selected).ToList();
         var regions = selected.SelectMany(c => c.Rects.Select(r => new RedactionRegion(c.PageIndex, r, c.Category))).ToList();
         if (regions.Count == 0) return null;
+        var burnedTerms = selected.Where(c => c.Category != "QR Code").Select(c => c.MatchedText).ToList();
         byte[] burned = await Task.Run(() =>
         {
-            byte[] b = PdfRedaction.ApplyPermanentRedactions(raw, pwd, regions, ct: ct);
-            try { return PdfOperations.SanitizeDocument(b, pwd, stripMetadata: true, removeBookmarks: true, flattenAnnotations: false); }
-            catch (Exception ex) { AppLogger.Warn("Batch", "Post-redaction metadata sanitize fallback", ex.Message); return b; }
+            byte[] b = PdfRedaction.ApplyPermanentRedactions(raw, pwd, regions, ct: ct, terms: burnedTerms);
+            return PdfOperations.SanitizeDocument(b, pwd, stripMetadata: true, removeBookmarks: true, flattenAnnotations: false);
         }, ct).ConfigureAwait(false);
-        var burnedTerms = selected.Where(c => c.Category != "QR Code").Select(c => c.MatchedText).ToList();
         List<string> leaks = await Task.Run(() => PdfRedaction.VerifyRedactedPdfLeaks(burned, pwd, burnedTerms), ct).ConfigureAwait(false);
         if (leaks.Count > 0)
             throw new InvalidOperationException($"Post-redaction leak check failed: {Words.N(leaks.Count, "term")} still extractable.");

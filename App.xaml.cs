@@ -178,7 +178,8 @@ public partial class App : Application
         bool isSelfTest = e.Args.Contains("--self-test", StringComparer.OrdinalIgnoreCase);
         bool isTortureTest = e.Args.Contains("--torture-test", StringComparer.OrdinalIgnoreCase);
         bool isSmokeTest = e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase);
-        bool isMcpServer = e.Args.Contains("--mcp-server", StringComparer.OrdinalIgnoreCase);
+        bool isMcpServer = e.Args.Contains("--mcp-server", StringComparer.OrdinalIgnoreCase)
+            || e.Args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase); // written into settings files by versions up to 2.3.0
         bool isCaptureUi = e.Args.Contains("--capture-ui", StringComparer.OrdinalIgnoreCase);
         bool isUxSpeed = e.Args.Contains("--ux-speed", StringComparer.OrdinalIgnoreCase);
         bool isBenchCompress = e.Args.Contains("--bench-compress", StringComparer.OrdinalIgnoreCase);
@@ -225,6 +226,7 @@ public partial class App : Application
         void HandleIncomingPaths(List<string> paths)
         {
             var pdfs = paths.Where(p => File.Exists(p) && p.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).ToList();
+            List<string> others = [.. paths.Where(p => !pdfs.Contains(p))];
             bool openInNewWindow = KoraKagaz.MainWindow.OpenEachPdfInNewWindow;
 
             if (pdfs.Count == 0)
@@ -233,6 +235,7 @@ public partial class App : Application
                                      ?? Windows.OfType<MainWindow>().FirstOrDefault();
                 if (target is null) { target = new MainWindow(); target.Show(); }
                 SingleInstanceBus.BringWindowToForeground(target);
+                target.SayNotOpened(others);
                 return;
             }
 
@@ -247,6 +250,7 @@ public partial class App : Application
                     try { win.OpenPdfFile(p); }
                     catch (Exception openEx) { AppLogger.Error("Open", $"Failed to open incoming PDF '{Path.GetFileName(p)}'", openEx); }
                 }
+                Windows.OfType<MainWindow>().LastOrDefault()?.SayNotOpened(others);
                 return;
             }
 
@@ -267,6 +271,7 @@ public partial class App : Application
             {
                 _ = singleTarget.OpenPdfFilesAsync(pdfs);
             }
+            singleTarget.SayNotOpened(others);
         }
 
         var pendingBatchPaths = new List<string>();
@@ -451,13 +456,13 @@ public partial class App : Application
             }
 #endif
 
-            var main = new MainWindow();
+            List<string> startupPaths = SingleInstanceBus.PathsIn(e.Args);
+            var main = new MainWindow { StartsWithFiles = startupPaths.Count > 0 };
             MainWindow = main;
             main.Show();
 
-            var startupPdfs = e.Args.Where(a => File.Exists(a) && a.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).ToList();
-            if (startupPdfs.Count > 0)
-                HandleIncomingPaths(startupPdfs);
+            if (startupPaths.Count > 0)
+                HandleIncomingPaths(startupPaths);
 
             Interlocked.Exchange(ref uiReadyForPipe, 1);
             while (pipeQueue.TryDequeue(out var queued))
@@ -469,7 +474,7 @@ public partial class App : Application
             if (isSelfTest || isTortureTest)
                 Console.Error.WriteLine("STARTUP FAIL: " + ex);
             else
-                MessageBox.Show(ex.ToString(), "KoraKagaz Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show($"KoraKagaz could not start. {ex.Plain()}\n\nRestart the computer and try again. If that does not help, install KoraKagaz again: your settings stay.\n\nDetails: {AppLogger.CurrentLogFile}", "KoraKagaz", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
     }

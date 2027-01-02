@@ -81,7 +81,7 @@ On the first start Windows may say **"Windows protected your PC"** and name an u
 2. Compare the file's fingerprint with the one in `SHA256SUMS.txt` of the same release. In PowerShell:
 
    ```powershell
-   Get-FileHash .\KoraKagaz_Setup_2.3.0_x64.exe
+   Get-FileHash .\KoraKagaz_Setup_2.3.2_x64.exe
    ```
 
 3. If both are the same and you trust the project, choose **More info**, then **Run anyway**. If they differ, delete the file and [tell us](https://github.com/SmartestYeoman/KoraKagaz/issues).
@@ -94,7 +94,7 @@ There is no account and no usage data is collected. Your documents are not sent 
 
 | What can go online | When | What is sent |
 | :-- | :-- | :-- |
-| Check for a new version | Only if you say yes on the first start | Nothing about you or your documents |
+| Check for a new version | On, until you switch it off on the first start or in Settings | Nothing about you or your documents |
 | Certificate check of a signed PDF | When you press Check now, or chose Always check | The certificate's serial number |
 | Time stamp for a signature | When you sign with a time stamp | A fingerprint (hash) of the signature |
 | AI assistant | Off until you set it up | Your question and text from the PDF, with private details masked |
@@ -111,10 +111,10 @@ KoraKagaz can also be a local [MCP](https://modelcontextprotocol.io) server, so 
 
 ## How it is tested
 
-Version 2.3.0 passed these checks before its release:
+Version 2.3.2 passed these checks before its release:
 
-- An automatic test with 106 sections that also presses the buttons and shortcuts.
-- Every tool at every setting on 17 difficult files: 2,261 results. 25 known gaps are left.
+- An automatic test with 170 sections that also presses the buttons and shortcuts.
+- Every tool at every setting on 38 difficult files: 5,206 results. 63 known gaps are left.
 - Redaction on 41 files: no letter was left under the boxes, read back with a different program.
 - Signatures on 55 files, all accepted by OpenSSL.
 - OCR on 40 pages it had never seen: 99.2% of the amounts were right. So **always check numbers that come from a scan**.
@@ -122,8 +122,7 @@ Version 2.3.0 passed these checks before its release:
 ### What it cannot do well yet
 
 - Handwriting and very poor scans are often read wrongly.
-- Three text columns with hardly any gap between them can get mixed up in an export.
-- Hindi text from some PDFs comes out with vowel signs in the wrong order.
+- Some PDFs hold incomplete Hindi text. An export can only be as good as that text; recognising the page again (OCR) often helps.
 - There is no version for Mac, Linux or phones.
 
 ## Questions

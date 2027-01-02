@@ -773,7 +773,7 @@ public partial class PdfViewControl
 
     private long DrawnBytes(int page)
     {
-        if (page < 0 || page >= _slots.Count) return 0;
+        if (page < 0 || page >= _slots.Count || !_slots[page].IsRealized) return 0;
         static long Of(ImageSource? s) => s is BitmapSource b ? 4L * b.PixelWidth * b.PixelHeight : 0;
         return Of(_slots[page].Image.Source) + Of(_slots[page].HighResImage.Source);
     }
@@ -1096,6 +1096,14 @@ public partial class PdfViewControl
         }
     }
 
+    /// <summary>What did not work, and why. The window shows it until it is closed: a hint that goes after two seconds lets the user believe that it worked.</summary>
+    internal event Action<string, string>? Failed;
+
+    private void SayFailed(string what, Exception ex)
+    {
+        if (Failed is { } say) say(what, ex.Plain()); else ShowToast($"{what}: {ex.Plain()}");
+    }
+
     public void ShowToast(string message)
     {
         SelectionToastText.Text = message;
@@ -1287,10 +1295,10 @@ public partial class PdfViewControl
     {
         if (_engine is null) return;
 
-        if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        if ((Hands.Held & ModifierKeys.Control) == ModifierKeys.Control)
         {
             e.Handled = true;
-            Point mouseInViewport = e.GetPosition(PageScroller);
+            Point mouseInViewport = e.At(PageScroller);
             double notches = Math.Clamp(e.Delta / 120.0, -3.0, 3.0);
             double factor = Math.Pow(1.12, notches);
             double curZoom = _isInteractiveZooming ? _interactiveTargetZoom : _zoom;
@@ -1301,7 +1309,7 @@ public partial class PdfViewControl
         if (_isInteractiveZooming)
             CommitInteractiveZoom();
 
-        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        if ((Hands.Held & ModifierKeys.Shift) == ModifierKeys.Shift)
         {
             e.Handled = true;
             ScrollHorizontalBy(-e.Delta * 0.90);

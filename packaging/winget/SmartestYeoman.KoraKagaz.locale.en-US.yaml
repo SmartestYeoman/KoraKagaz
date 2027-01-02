@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: SmartestYeoman.KoraKagaz
-PackageVersion: 2.3.0
+PackageVersion: 2.3.2
 PackageLocale: en-US
 Publisher: SmartestYeoman
 PublisherUrl: https://github.com/SmartestYeoman
@@ -29,6 +29,6 @@ Tags:
   - digital-signature
   - offline
   - open-source
-ReleaseNotesUrl: https://github.com/SmartestYeoman/KoraKagaz/releases/tag/v2.3.0
+ReleaseNotesUrl: https://github.com/SmartestYeoman/KoraKagaz/releases/tag/v2.3.2
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

@@ -27,6 +27,12 @@ public sealed record VisualLine(
     public double Height => Math.Max(6.0, Top - Bottom);
     public string PlainText => JoinRunsText(Runs);
 
+    /// <summary>Whether a space belongs between two pieces of a line. The only place that decides it: recognised words are whole words, however close they stand,
+    /// and a space that stood in the page stays one, also where the size or the style changes behind it.</summary>
+    internal static bool SpaceBetween(StyledTextSpan before, StyledTextSpan next)
+        => !before.Text.EndsWith(' ') && !next.Text.StartsWith(' ')
+           && (before.SpaceAfter || before.Window != next.Window || before.WholeWord && next.WholeWord || next.Left - before.Right > Math.Max(Math.Max(before.FontSizePt, next.FontSizePt) * 0.16, 1.4));
+
     internal static string JoinRunsText(IReadOnlyList<StyledTextSpan> runs)
     {
         if (runs.Count == 0) return string.Empty;
@@ -35,12 +41,9 @@ public sealed record VisualLine(
         {
             if (i > 0)
             {
-                double gap = runs[i].Left - runs[i - 1].Right;
-                double spThresh = Math.Max(runs[i].FontSizePt * 0.16, 1.4);
-                if ((gap > spThresh || runs[i].WholeWord && runs[i - 1].WholeWord) && sb.Length > 0 && sb[^1] != ' ' && !runs[i].Text.StartsWith(' '))
-                    sb.Append(' ');
+                if (SpaceBetween(runs[i - 1], runs[i]) && sb.Length > 0 && sb[^1] != ' ') sb.Append(' ');
             }
-            sb.Append(runs[i].Text);
+            sb.Append(runs[i].FullText ?? runs[i].Text);
         }
         return sb.ToString().Trim();
     }
@@ -59,9 +62,16 @@ public sealed record TableCellData(
     bool HasLeftBorder,
     bool HasRightBorder)
 {
+    /// <summary>The rules round the cell as they are drawn on the page. Null when the page was not looked at.</summary>
+    public CellRules? Rules { get; init; }
     public string PlainText => string.Join("\n", Lines.Select(l => l.PlainText).Where(s => s.Length > 0));
     public string SingleLineText => string.Join(" ", Lines.Select(l => l.PlainText).Where(s => s.Length > 0));
 }
+
+/// <summary>A rule at one side of a cell: its colour, how thick it is, and whether two thin ones stand side by side.</summary>
+public readonly record struct CellRule(string Hex, double Thickness, bool Double);
+
+public sealed record CellRules(CellRule? Top, CellRule? Bottom, CellRule? Left, CellRule? Right);
 
 public sealed record DetectedTable(
     double TopY,
@@ -119,6 +129,8 @@ public sealed record LinePageBlock(VisualLine Line, string? BannerFillHex) : Pag
 {
     /// <summary>Text that stands slanted or on its side on the page, where it really stands. The line itself then stands below the page's text.</summary>
     public IReadOnlyList<StyledTextSpan> Turned { get; init; } = [];
+    /// <summary>What a signature stamp says. Exports that keep the look of the page show the stamp itself instead.</summary>
+    public bool IsSeal { get; init; }
 }
 public sealed record ImagePageBlock(PageEmbeddedImage Image) : PageBlock(Image.Top, Image.Bottom);
 
@@ -161,10 +173,14 @@ public static partial class PdfConverterService
         await Threads.OffTheWindow();
         var slanted = new List<StyledTextSpan>();
         List<PageBlock> blocks = await AnalyzeUprightTextAsync(engine, pageIndex, useOcrForScanned, slanted, ct, onOcr).ConfigureAwait(false);
+        blocks = WithLookOfScan(engine, pageIndex, blocks);
         // A diagonal watermark is not lost, but it stands below the page's text instead of inside its tables.
         foreach (var same in slanted.GroupBy(s => s.Text, StringComparer.Ordinal))
             foreach (VisualLine line in GroupSpansIntoVisualLines([new StyledTextSpan(36, 540, 1, 12, same.Key, "Calibri", 10, false, true, false, "7F7F7F")]))
                 blocks.Add(new LinePageBlock(line, null) { Turned = [.. same] });
+        foreach (var (_, _, text) in engine.Seals.Where(s => s.Page == pageIndex && s.Text.Length > 0))
+            foreach (VisualLine line in GroupSpansIntoVisualLines([new StyledTextSpan(36, 540, 1, 12, text, "Calibri", 9, false, false, false, "444444")]))
+                blocks.Add(new LinePageBlock(line, null) { IsSeal = true });
         return blocks;
     }
 
@@ -195,6 +211,7 @@ public static partial class PdfConverterService
         catch (Exception ex)
         {
             AppLogger.Warn("Convert", $"Digital vector/text parse fallback on page {pageIndex + 1}", ex.Message);
+            LeftOut.Say($"The text of page {pageIndex + 1} could not be read directly. Please compare this page with the original.");
             vectors = new PageVectorGraphics([], [], []);
             spans = [];
         }
@@ -210,7 +227,7 @@ public static partial class PdfConverterService
                 rawJoin.Append(sp.Text);
                 rawJoin.Append(' ');
             }
-            TextQualityReport tq = TextQualitySanitizer.EvaluateTextQuality(rawJoin.ToString());
+            TextQualityReport tq = useOcrForScanned ? await TrueText.JudgeAsync(engine, pageIndex, rawJoin.ToString(), ct).ConfigureAwait(false) : TextQualitySanitizer.EvaluateTextQuality(rawJoin.ToString());
             bool misread = !tq.NeedsOcrFallback && useOcrForScanned && TextQualitySanitizer.PlainWordShare(rawJoin.ToString()) < 0.75 && engine.IsScan(pageIndex);
             if ((tq.NeedsOcrFallback || misread) && useOcrForScanned)
             {
@@ -262,18 +279,20 @@ public static partial class PdfConverterService
                 {
                     PageCoordMap ocrMap = engine.GetPageCoordMap(pageIndex, ocr.ImageWidth, ocr.ImageHeight, 0);
                     onOcr?.Invoke(ocr);
+                    double lean = 0;
                     if (spans.Count == 0)
                     {
-                        (PageVectorGraphics drawn, ocr) = ScanLineFinder.Straighten(engine, pageIndex, ocr);
+                        (PageVectorGraphics drawn, ocr, lean) = ScanLineFinder.Straighten(engine, pageIndex, ocr);
                         if (vectors.HLines.Count + vectors.VLines.Count < drawn.HLines.Count + drawn.VLines.Count) vectors = drawn;
                     }
-                    spans.AddRange(MapOcrWordsToStyledSpans(ocr, sz, ocrMap));
+                    spans.AddRange(MapOcrWordsToStyledSpans(ocr, sz, ocrMap, lean));
                 }
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 AppLogger.Warn("Convert", $"OCR fallback failed on page {pageIndex + 1}", ex.Message);
+                LeftOut.Say($"The text in the picture on page {pageIndex + 1} could not be read.");
                 if (spans.Count == 0)
                 {
                     spans.Add(new StyledTextSpan(36, 540, sz.HeightPt - 64, sz.HeightPt - 48,
@@ -284,6 +303,22 @@ public static partial class PdfConverterService
         }
 
         if (spans.Count == 0) return [];
+
+        // A scan that was recognised before has its words, but its lines are still only in the picture, and it may lie askew
+        if (spans.Exists(s => !s.WholeWord) && engine.IsScan(pageIndex) && (spans.Exists(s => s.Lean is not null) || !engine.TextLiesOverPicture(pageIndex)))
+        {
+            // What somebody typed on top of the scan is printed text and stays as it is
+            List<StyledTextSpan> typed = spans.Exists(s => s.Lean is not null) ? [.. spans.Where(s => s.Lean is null)] : [];
+            (PageVectorGraphics drawn, spans) = ScanLineFinder.Straighten(engine, pageIndex, [.. spans.Except(typed)]);
+            if (vectors.HLines.Count + vectors.VLines.Count < drawn.HLines.Count + drawn.VLines.Count) vectors = drawn;
+            spans = [.. typed, .. WithEvenSizes(spans)];
+        }
+        else if (spans.Exists(s => !s.WholeWord && s.Lean is not null))
+        {
+            // Only a part of the page is a scan that was read; what is printed stays as it is
+            List<StyledTextSpan> even = WithEvenSizes([.. spans.Where(s => s.Lean is not null)]);
+            spans = [.. spans.Where(s => s.Lean is null), .. even];
+        }
 
         // Normalize coordinates to visual reading orientation when the page has intrinsic rotation (90/180/270)
         PageCoordMap pageVisualMap = engine.GetPageCoordMap(pageIndex, Math.Max(1.0, sz.WidthPt), Math.Max(1.0, sz.HeightPt), 0);
@@ -299,12 +334,12 @@ public static partial class PdfConverterService
         // 1. Detect true vector-bordered tables (both H & V ruling lines)
         List<DetectedTable> vectorTables = DetectVectorTables(vectors, spans, consumedSpans);
         foreach (DetectedTable vt in vectorTables)
-            blocks.Add(new TablePageBlock(vt));
+            blocks.Add(new TablePageBlock(WithDrawnRules(vt, vectors)));
 
         // 1b. Detect horizontal-ruled-only & shaded-row tables (bank statements, accounting ledgers, invoices without vertical lines)
         List<DetectedTable> hRuledTables = DetectHorizontalRuledTables(vectors, spans, consumedSpans);
         foreach (DetectedTable ht in hRuledTables)
-            blocks.Add(new TablePageBlock(ht));
+            blocks.Add(new TablePageBlock(WithDrawnRules(ht, vectors)));
 
         // 2. Remaining spans (outside vector/ruled tables)
         var freeSpans = new List<StyledTextSpan>();
@@ -314,68 +349,8 @@ public static partial class PdfConverterService
                 freeSpans.Add(spans[i]);
         }
 
-        // 2b. Multi-column prose reading-order detection (2+ distinct prose columns separated by a clean vertical gutter)
-        var colCandidates = freeSpans
-            .Where(s => (s.Right - s.Left) <= sz.WidthPt * 0.56)
-            .Select(s => (s.Left, s.Right, s.Top, s.Bottom))
-            .ToList();
-        var detectedCols = DetectHorizontalColumns(colCandidates, sz.WidthPt);
-
-        bool useMultiColumnProse = false;
-        if (detectedCols.Count >= 2 && detectedCols.Count <= 3)
-        {
-            int proseCols = 0;
-            foreach (var (cL, cR) in detectedCols)
-            {
-                var cSpans = freeSpans.Where(s => (s.Right - s.Left) <= sz.WidthPt * 0.56 && ((s.Left + s.Right) * 0.5) >= cL && ((s.Left + s.Right) * 0.5) < cR).ToList();
-                var cLines = GroupSpansIntoVisualLines(cSpans);
-                int multiWordProse = cLines.Count(ln =>
-                {
-                    string t = ln.PlainText.Trim();
-                    return t.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 3 && !IsSummableNumeric(t);
-                });
-                if (multiWordProse >= 3) proseCols++;
-            }
-            useMultiColumnProse = proseCols >= 2;
-        }
-
-        if (useMultiColumnProse)
-        {
-            var wideSpans = freeSpans.Where(s => (s.Right - s.Left) > sz.WidthPt * 0.56).ToList();
-            var colBandSpans = freeSpans.Where(s => (s.Right - s.Left) <= sz.WidthPt * 0.56).ToList();
-            double colBandTop = colBandSpans.Max(s => s.Top);
-
-            var topBlocks = new List<PageBlock>();
-            var bottomBlocks = new List<PageBlock>();
-            foreach (VisualLine wl in GroupSpansIntoVisualLines(wideSpans))
-            {
-                string? bf = FindCoveringFillHex(vectors.FillRects, wl.Left, wl.Right, wl.Bottom, wl.Top, minCoverage: 0.7);
-                if (wl.Bottom >= colBandTop - 4.0) topBlocks.Add(new LinePageBlock(wl, bf));
-                else bottomBlocks.Add(new LinePageBlock(wl, bf));
-            }
-            foreach (PageBlock tb in blocks)
-            {
-                if (tb.BottomY >= colBandTop - 4.0) topBlocks.Add(tb);
-                else bottomBlocks.Add(tb);
-            }
-            topBlocks.Sort((a, b) => b.TopY.CompareTo(a.TopY));
-            bottomBlocks.Sort((a, b) => b.TopY.CompareTo(a.TopY));
-
-            var ordered = new List<PageBlock>(topBlocks);
-            int column = 0;
-            foreach (var (cL, cR) in detectedCols)
-            {
-                column++;
-                var cSpans = colBandSpans.Where(s => ((s.Left + s.Right) * 0.5) >= cL && ((s.Left + s.Right) * 0.5) < cR).ToList();
-                foreach (VisualLine cl in GroupSpansIntoVisualLines(cSpans))
-                {
-                    string? bf = FindCoveringFillHex(vectors.FillRects, cl.Left, cl.Right, cl.Bottom, cl.Top, minCoverage: 0.7);
-                    ordered.Add(new LinePageBlock(cl, bf) { Column = column });
-                }
-            }
-            ordered.AddRange(bottomBlocks);
-            return ordered;
-        }
+        // 2b. Running text in two or three columns is read column by column, never line by line across them
+        if (InColumns(blocks, freeSpans, vectors, sz.WidthPt) is { } ordered) return ordered;
 
         List<VisualLine> freeLines = GroupSpansIntoVisualLines(freeSpans);
 
@@ -385,7 +360,7 @@ public static partial class PdfConverterService
         {
             if (TryConsumeBorderlessTable(freeLines, li, vectors.FillRects, out DetectedTable? bTable, out int consumedLines) && bTable is not null)
             {
-                blocks.Add(new TablePageBlock(bTable));
+                blocks.Add(new TablePageBlock(WithDrawnRules(bTable, vectors)));
                 li += consumedLines;
             }
             else
@@ -464,10 +439,14 @@ public static partial class PdfConverterService
                 }
             }
 
+            compH.AddRange(ColouredRows(compV, vectors.FillRects, spans));
             if (compH.Count < 2 || compV.Count < 2) continue;
 
             double[] colXs = ClusterCoords(compV.Select(v => v.X).ToList(), tolerance: 2.2, descending: false);
             double[] rowYs = ClusterCoords(compH.Select(h => h.Y).ToList(), tolerance: 1.8, descending: true);
+            // Boxes with a little space between them, as web pages draw them: the space is no row or column
+            colXs = WithoutSlits(colXs);
+            rowYs = WithoutSlits(rowYs);
             if (colXs.Length < 3 || rowYs.Length < 2) continue; // At least two cells side by side
 
             double tblL = colXs[0], tblR = colXs[^1], tblTop = rowYs[0], tblBot = rowYs[^1];
@@ -526,6 +505,7 @@ public static partial class PdfConverterService
             // Detect merged cells (colspan & rowspan) where internal grid lines are absent
             var visitedCell = new bool[rows, cols];
             var cellGrid = new TableCellData[rows, cols];
+            var placedWords = new HashSet<int>();
 
             for (int r = 0; r < rows; r++)
             {
@@ -565,7 +545,7 @@ public static partial class PdfConverterService
                         StyledTextSpan sp = spans[si];
                         double cx = (sp.Left + sp.Right) * 0.5;
                         double cy = (sp.Bottom + sp.Top) * 0.5;
-                        if (cx >= cl - 0.5 && cx <= cr + 0.5 && cy >= cb - 0.5 && cy <= ct + 0.5)
+                        if (cx >= cl - 0.5 && cx <= cr + 0.5 && cy >= cb - 0.5 && cy <= ct + 0.5 && placedWords.Add(si))
                             cellSpans.Add(sp);
                     }
 
@@ -656,7 +636,7 @@ public static partial class PdfConverterService
             if (!placed) groups.Add([h]);
         }
 
-        foreach (var g in groups)
+        foreach (var g in groups.SelectMany(whole => WhereTablesEnd(whole, spans, consumedSpans)))
         {
             double[] rowYs = ClusterCoords(g.Select(h => h.Y).ToList(), tolerance: 2.2, descending: true);
             if (rowYs.Length < 3) continue; // need at least 2 row bands
@@ -680,7 +660,13 @@ public static partial class PdfConverterService
             }
             if (insideIndices.Count < 4) continue;
 
+            // The edge of a coloured area that runs through the middle of words is not the edge of a row
+            rowYs = [.. rowYs.Where((y, i) => i == 0 || i == rowYs.Length - 1 || vectors.HLines.Any(h => Math.Abs(h.Y - y) <= 2.2)
+                || !insideIndices.Any(si => spans[si].Top - y > (spans[si].Top - spans[si].Bottom) * 0.25 && y - spans[si].Bottom > (spans[si].Top - spans[si].Bottom) * 0.25))];
+            if (rowYs.Length < 3) continue;
+
             // Bucket spans into row bands and split each visual line into horizontal segments for column discovery
+            var placedWords = new HashSet<int>();
             int bandCount = rowYs.Length - 1;
             var bandSpanIndices = new List<int>[bandCount];
             var allLineRowIntervals = new List<List<(double L, double R)>>();
@@ -697,7 +683,8 @@ public static partial class PdfConverterService
                 {
                     StyledTextSpan sp = spans[si];
                     double cy = (sp.Bottom + sp.Top) * 0.5;
-                    if (cy >= yb - 0.8 && cy <= yt + 0.8)
+                    // Each word stands in one row only
+                    if (cy >= yb - 0.8 && cy <= yt + 0.8 && placedWords.Add(si))
                     {
                         bandSpanIndices[r].Add(si);
                         bandSpans.Add(sp);
@@ -711,7 +698,7 @@ public static partial class PdfConverterService
                     if (segs.Count >= 2)
                     {
                         multiSegLines++;
-                        allLineRowIntervals.Add(segs.Select(sg => (sg.Min(s => s.Left), sg.Max(s => s.Right))).ToList());
+                        allLineRowIntervals.Add(segs.Select(sg => (sg.Min(s => s.Left), sg.Max(RightInCell))).ToList());
                     }
                 }
             }
@@ -960,7 +947,7 @@ public static partial class PdfConverterService
         }
 
         var lines = new List<VisualLine>(buckets.Count);
-        foreach (var (_, _, b) in buckets)
+        foreach (List<StyledTextSpan> b in buckets.SelectMany(x => Untangled(x.Spans)))
         {
             b.Sort((a, c) => a.Left.CompareTo(c.Left));
             lines.Add(new VisualLine(b.Min(s => s.Left), b.Max(s => s.Right), b.Min(s => s.Bottom), b.Max(s => s.Top), b));
@@ -971,6 +958,30 @@ public static partial class PdfConverterService
             double bBase = b.Runs.Average(r => r.EffectiveBaselineY);
             return bBase.CompareTo(aBase);
         });
+        return lines;
+    }
+
+    /// <summary>
+    /// Two lines of a scan that lies a little askew can come as one: the end of the upper one is as high as the start of the lower one. Read from left to right
+    /// their words would be woven into each other. No two words of one line stand over each other, so where they do, each word goes on the line it continues.
+    /// </summary>
+    internal static List<List<StyledTextSpan>> Untangled(List<StyledTextSpan> row)
+    {
+        if (row.Count < 3 || row.Exists(s => s.Lean is null)) return [row];
+        List<StyledTextSpan> words = [.. row.OrderBy(s => s.Left)];
+        bool Over(StyledTextSpan a, StyledTextSpan b) => Math.Min(a.Right, b.Right) - Math.Max(a.Left, b.Left) > 0.5 * Math.Min(a.Right - a.Left, b.Right - b.Left)
+            && Math.Abs(a.EffectiveBaselineY - b.EffectiveBaselineY) > 0.3 * Math.Min(a.FontSizePt, b.FontSizePt);
+        bool tangled = false;
+        for (int i = 0; i < words.Count && !tangled; i++)
+            for (int j = i + 1; j < words.Count && words[j].Left < words[i].Right; j++) tangled |= Over(words[i], words[j]);
+        if (!tangled) return [row];
+        var lines = new List<List<StyledTextSpan>>();
+        foreach (StyledTextSpan w in words)
+        {
+            List<StyledTextSpan>? on = lines.Where(l => l[^1].Right < w.Left + 0.4 * w.FontSizePt && Math.Abs(l[^1].EffectiveBaselineY - w.EffectiveBaselineY) < 0.45 * w.FontSizePt)
+                .MinBy(l => Math.Abs(l[^1].EffectiveBaselineY - w.EffectiveBaselineY));
+            if (on is null) lines.Add([w]); else on.Add(w);
+        }
         return lines;
     }
 
@@ -988,7 +999,7 @@ public static partial class PdfConverterService
         for (int i = 1; i < line.Runs.Count; i++)
         {
             StyledTextSpan sp = line.Runs[i];
-            if (sp.Left - curR > colGap)
+            if (sp.Left - curR > colGap || sp.Window != line.Runs[i - 1].Window)
             {
                 segs.Add(cur);
                 cur = [sp];
@@ -1003,6 +1014,9 @@ public static partial class PdfConverterService
         segs.Add(cur);
         return segs;
     }
+
+    /// <summary>Text that is cut off reaches to the very edge of its cell. A little less, so that the next column can be told apart.</summary>
+    private static double RightInCell(StyledTextSpan s) => s.Window is { } w && !s.WholeWord ? Math.Max(s.Left + 1, Math.Min(s.Right, w.Right - 2.5)) : s.Right;
 
     private static bool LineIsTableCandidate(VisualLine line)
     {
@@ -1041,6 +1055,9 @@ public static partial class PdfConverterService
             {
                 double gap = lines[idx - 1].Bottom - cur.Top;
                 if (gap > Math.Max(lines[idx - 1].Height * 2.8, 32.0)) break;
+                // A title bar with a date at its end is not the first row of the address below it
+                string? Under(VisualLine l) => FindCoveringFillHex(fillRects, l.Left, l.Right, l.Bottom, l.Top, minCoverage: 0.7);
+                if (gap > Math.Max(lines[idx - 1].Height, cur.Height) && Under(lines[idx - 1]) != Under(cur)) break;
             }
 
             if (LineIsTableCandidate(cur))
@@ -1075,7 +1092,7 @@ public static partial class PdfConverterService
         {
             if (isCont) continue;
             var segs = SplitLineIntoColumnSegments(ln);
-            candidateRowIntervals.Add(segs.Select(sg => (sg.Min(s => s.Left), sg.Max(s => s.Right))).ToList());
+            candidateRowIntervals.Add(segs.Select(sg => (sg.Min(s => s.Left), sg.Max(RightInCell))).ToList());
         }
 
         double minX = rawLines.Min(x => x.Line.Left);
@@ -1216,18 +1233,51 @@ public static partial class PdfConverterService
             }
         }
         bounds.Add(maxX + 4.0);
+        return WithHeadsOverTheirNumbers(bounds, rowIntervals);
+    }
+
+    /// <summary>
+    /// A heading at the left edge of a column and its numbers at the right edge leave a gap between them that looks like the gap between two columns.
+    /// A strip with nothing but a heading in it, beside one with entries and no heading, is one column.
+    /// </summary>
+    private static double[] WithHeadsOverTheirNumbers(List<double> bounds, List<List<(double L, double R)>> rows)
+    {
+        if (rows.Count < 3 || bounds.Count < 4) return [.. bounds];
+        var strips = Enumerable.Range(0, bounds.Count - 1).Select(c => (First: int.MaxValue, Last: -1, Left: double.MaxValue, Right: double.MinValue)).ToList();
+        for (int r = 0; r < rows.Count; r++)
+            foreach (var (l, right) in rows[r])
+            {
+                int c = Math.Clamp(bounds.FindLastIndex(x => x <= (l + right) * 0.5), 0, strips.Count - 1);
+                var s = strips[c];
+                strips[c] = (Math.Min(s.First, r), Math.Max(s.Last, r), Math.Min(s.Left, l), Math.Max(s.Right, right));
+            }
+        // The heading may take two lines
+        bool Head(int c) => c >= 0 && c < strips.Count && strips[c].First == 0 && strips[c].Last <= Math.Min(1, rows.Count - 3);
+        bool Body(int c) => c >= 0 && c < strips.Count && strips[c].First > 0 && strips[c].Last > 0;
+        for (int c = 0; c + 1 < strips.Count; c++)
+        {
+            // A heading belongs to the entries after it, however near the next heading stands: that one may have no entries at all. Entries before the first heading belong to it.
+            if (!(Head(c) ? Body(c + 1) && strips[c + 1].First > strips[c].Last : Body(c) && Head(c + 1) && strips[c].First > strips[c + 1].Last)) continue;
+            strips[c] = (0, Math.Max(strips[c].Last, strips[c + 1].Last), strips[c].Left, strips[c + 1].Right);
+            strips.RemoveAt(c + 1);
+            bounds.RemoveAt(c + 1);
+        }
         return [.. bounds];
     }
 
     private static string? FindCoveringFillHex(List<VectorFillRect> rects, double l, double r, double b, double t, double minCoverage)
     {
         double area = Math.Max(1.0, (r - l) * (t - b));
-        foreach (VectorFillRect fr in rects)
+        // What is painted last lies on top. Areas of one colour side by side count together.
+        var covered = new Dictionary<string, double>();
+        for (int i = rects.Count - 1; i >= 0; i--)
         {
+            VectorFillRect fr = rects[i];
             double ovW = Math.Min(r, fr.Right) - Math.Max(l, fr.Left);
             double ovH = Math.Min(t, fr.Top) - Math.Max(b, fr.Bottom);
-            if (ovW > 0 && ovH > 0 && (ovW * ovH) / area >= minCoverage)
-                return fr.FillHex;
+            if (ovW <= 0 || ovH <= 0) continue;
+            covered[fr.FillHex] = covered.GetValueOrDefault(fr.FillHex) + ovW * ovH;
+            if (covered[fr.FillHex] / area >= minCoverage) return fr.FillHex;
         }
         return null;
     }
@@ -1238,20 +1288,35 @@ public static partial class PdfConverterService
     // =======================================================================
 
     /// <summary>
-    /// Opens the document for an export. Pages whose text mostly lies on its side or upside down are turned until it reads upright;
-    /// otherwise every letter would count as a line of its own. The turned copy lives in memory only.
+    /// For reading tables: a copy of the document in which the values typed into its form are part of the pages. Comments are left out.
+    /// Null when nothing was typed.
     /// </summary>
-    private static PdfEngine OpenForReading(byte[] pdfBytes, string name, string? password, IReadOnlyList<int> pages) =>
-        PdfEngine.OpenBytes(WithFieldTexts(PdfOperations.TurnTextUpright(pdfBytes, password, pages), password, pages), name, name, password);
+    internal static PdfEngine? WithTypedValues(PdfEngine engine)
+    {
+        if (!engine.HasInteractiveForm) return null;
+        try
+        {
+            if (!engine.ReadFormFields().Exists(f => f.Kind is PdfFormFieldKind.Text or PdfFormFieldKind.ComboBox or PdfFormFieldKind.ListBox && !string.IsNullOrWhiteSpace(f.Value))) return null;
+            byte[] fields = PdfComposer.OnlyFields(PdfComposer.Prepare(engine.RawBytes, engine.OpenedPassword));
+            return PdfEngine.OpenBytes(PdfOperations.FlattenAnnotations(fields, null), engine.FileName, engine.FileName);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Convert", "Form values could not be added to the tables", ex.Message);
+            LeftOut.Say("What is typed into the form fields of this PDF could not be read. It is not in the tables.");
+            return null;
+        }
+    }
 
     /// <summary>What is typed into fields and notes on the page is not part of the page's text. In this copy it is.</summary>
-    private static byte[] WithFieldTexts(byte[] pdfBytes, string? password, IReadOnlyList<int> pages)
+    private static byte[] WithFieldTexts(byte[] pdfBytes, string? password, IReadOnlyList<int> pages, List<(int Page, PdfRect Area)>? withoutSeals)
     {
-        try { return PdfOperations.FlattenAnnotations(pdfBytes, password, pages); }
+        try { return PdfOperations.FlattenAnnotations(pdfBytes, password, pages, withoutSeals: withoutSeals); }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             AppLogger.Warn("Convert", "Form fields and notes could not be added to the export", ex.Message);
+            LeftOut.Say("What is typed into form fields and notes could not be read. It is not in the exported file.");
             return pdfBytes;
         }
     }
@@ -1264,7 +1329,8 @@ public static partial class PdfConverterService
         bool useOcrForScanned,
         WordTableStyle tableStyle = WordTableStyle.MatchOriginalPdf,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ICollection<int>? stayedPictures = null)
     {
         await Threads.OffTheWindow();
         if (pdfBytes is null || pdfBytes.Length == 0 || pageIndices.Count == 0)
@@ -1296,9 +1362,9 @@ public static partial class PdfConverterService
             progress?.Report($"Converting page {p + 1} to Word ({idx + 1}/{pageIndices.Count})...");
             List<PageBlock> blocks = await AnalyzePageStructureAsync(engine, p, useOcrForScanned, ct).ConfigureAwait(false);
             // Logos and signatures. The picture of a scanned page is left out when its text was read.
-            List<PageEmbeddedImage> pageImages = AsSeen(engine, p, engine.GetPageEmbeddedImages(p, skipFullPageBackdrop: blocks.Count > 0));
-            pageImages.InsertRange(0, drawings.Get(p, DrawnByWord(blocks, engine.PageSizes[p].HeightPt)));
-            foreach (OpenXmlElement part in BuildWordPage(mainPart, blocks, pageImages, engine.PageSizes[p], tableStyle, ref nextDocPrId)) body.Append(part);
+            List<PageEmbeddedImage> pageImages = PicturesOf(engine, drawings, p, ref blocks, looks: true);
+            NotePicture(stayedPictures, engine, p, blocks);
+            foreach (OpenXmlElement part in BuildWordPage(mainPart, blocks, pageImages, engine.PageSizes[p], tableStyle, url => mainPart.HyperlinkRelationships.FirstOrDefault(r => r.Uri.AbsoluteUri == url)?.Id ?? mainPart.AddHyperlinkRelationship(new Uri(url), true).Id, ref nextDocPrId)) body.Append(part);
         }
 
         // The last section belongs to the document itself, not to a paragraph; otherwise Word adds an empty page
@@ -1321,6 +1387,8 @@ public static partial class PdfConverterService
 
     internal static bool CanReflowIntoParagraph(LinePageBlock prev, LinePageBlock next, double pageMinL, double pageMaxR, double medianLineGap)
     {
+        // "महोदय/महोदया" and below it "Sir/ Madam": the same thing said twice, never one sentence
+        if (PdfOperations.ContainsIndic(prev.Line.PlainText) != PdfOperations.ContainsIndic(next.Line.PlainText) && prev.Line.PlainText.Any(char.IsLetter) && next.Line.PlainText.Any(char.IsLetter)) return false;
         if (prev.BannerFillHex is not null || next.BannerFillHex is not null) return false;
         if (prev.Line.Runs.Count == 0 || next.Line.Runs.Count == 0) return false;
 
@@ -1349,40 +1417,30 @@ public static partial class PdfConverterService
         return true;
     }
 
-    private static void AppendVisualLineRuns(W.Paragraph para, List<StyledTextSpan> runs, bool allowWhiteText)
-    {
-        for (int i = 0; i < runs.Count; i++)
-        {
-            StyledTextSpan r = runs[i];
-            string prefix = string.Empty;
-            if (i > 0)
-            {
-                double gap = r.Left - runs[i - 1].Right;
-                double spThresh = Math.Max(r.FontSizePt * 0.16, 1.4);
-                if (gap > spThresh && !runs[i - 1].Text.EndsWith(' ') && !r.Text.StartsWith(' '))
-                    prefix = " ";
-            }
-            para.Append(CreateWordRun(prefix + r.Text, r, allowWhiteText));
-        }
-    }
+    /// <summary>The dot of a list as Word itself writes it, in its own font for signs.</summary>
+    private const string BulletSign = "\uF0B7";
 
-    private static W.Run CreateWordRun(string text, StyledTextSpan style, bool allowWhiteText)
+    private static W.Run CreateWordRun(string text, StyledTextSpan style, bool allowWhiteText, double rise = 0, int widthPercent = 100)
     {
         string safeColor = (!allowWhiteText && IsNearWhiteHex(style.ColorHex)) ? "1F1F1F" : style.ColorHex;
-        string font = WordFont(style.FontName);
+        string font = WordFont(style.FontName, text);
         double pt = ClampedSize(style);
 
-        // Strict CT_RPr sequence: rFonts -> b -> i -> color -> sz -> u
+        // Order fixed by the format: font, bold, slanted, struck, colour, width, height above the line, size, underline, colour behind
         var rPr = new W.RunProperties();
         rPr.Append(new W.RunFonts { Ascii = font, HighAnsi = font, ComplexScript = font });
         if (style.IsBold) rPr.Append(new W.Bold());
         if (style.IsItalic) rPr.Append(new W.Italic());
+        if (style.IsStruck) rPr.Append(new W.Strike());
         rPr.Append(new W.Color { Val = safeColor });
+        if (widthPercent != 100) rPr.Append(new W.CharacterScale { Val = widthPercent });
+        if (Math.Abs(rise) >= 0.5) rPr.Append(new W.Position { Val = ((int)Math.Round(rise * 2)).ToString(CultureInfo.InvariantCulture) });
         rPr.Append(new W.FontSize { Val = ((int)Math.Round(pt * 2.0)).ToString(CultureInfo.InvariantCulture) });
         rPr.Append(new W.FontSizeComplexScript { Val = ((int)Math.Round(pt * 2.0)).ToString(CultureInfo.InvariantCulture) }); // Hindi and other Indian scripts
         if (style.IsUnderline) rPr.Append(new W.Underline { Val = W.UnderlineValues.Single });
+        if (style.Behind is { } behind) rPr.Append(new W.Shading { Val = W.ShadingPatternValues.Clear, Color = "auto", Fill = behind.Hex });
 
-        return new W.Run(rPr, new W.Text(SanitizeXml(text)) { Space = SpaceProcessingModeValues.Preserve });
+        return new W.Run(rPr, new W.Text(font == "Symbol" ? BulletSign : SanitizeXml(text)) { Space = SpaceProcessingModeValues.Preserve });
     }
 
     private static W.Table BuildHighFidelityWordTable(DetectedTable table, int printableWidthTwips, WordTableStyle tableStyle, WordPage page)
@@ -1429,21 +1487,10 @@ public static partial class PdfConverterService
                 innerSz = 4U;
                 break;
             default: // MatchOriginalPdf
-                if (table.IsVectorBordered)
-                {
-                    outerBorderHex = table.BorderColorHex;
-                    innerBorderHex = table.BorderColorHex;
-                    outerSz = (uint)Math.Clamp(Math.Round(table.BorderThicknessPt * 8.0), 4, 12);
-                    innerSz = (uint)Math.Clamp(Math.Round(table.BorderThicknessPt * 6.5), 4, 10);
-                    usePerCellOriginalBorders = true;
-                }
-                else
-                {
-                    outerBorderHex = "99A3B0";
-                    innerBorderHex = "E1E5EA";
-                    outerSz = 6U;
-                    innerSz = 4U;
-                }
+                // Only the rules the page itself has, each with its own colour and thickness
+                outerBorderHex = innerBorderHex = table.BorderColorHex;
+                outerSz = innerSz = 4U;
+                usePerCellOriginalBorders = true;
                 break;
         }
 
@@ -1451,9 +1498,9 @@ public static partial class PdfConverterService
         tbl.Append(new W.TableProperties(
             new W.TableWidth { Width = tblWidthTwips.ToString(CultureInfo.InvariantCulture), Type = W.TableWidthUnitValues.Dxa },
             new W.TableBorders(
-                new W.TopBorder { Val = W.BorderValues.Single, Size = outerSz, Color = outerBorderHex },
+                new W.TopBorder { Val = usePerCellOriginalBorders ? W.BorderValues.None : W.BorderValues.Single, Size = outerSz, Color = outerBorderHex },
                 new W.LeftBorder { Val = usePerCellOriginalBorders ? W.BorderValues.None : W.BorderValues.Single, Size = outerSz, Color = outerBorderHex },
-                new W.BottomBorder { Val = W.BorderValues.Single, Size = outerSz, Color = outerBorderHex },
+                new W.BottomBorder { Val = usePerCellOriginalBorders ? W.BorderValues.None : W.BorderValues.Single, Size = outerSz, Color = outerBorderHex },
                 new W.RightBorder { Val = usePerCellOriginalBorders ? W.BorderValues.None : W.BorderValues.Single, Size = outerSz, Color = outerBorderHex },
                 new W.InsideHorizontalBorder { Val = usePerCellOriginalBorders ? W.BorderValues.None : W.BorderValues.Single, Size = innerSz, Color = innerBorderHex },
                 new W.InsideVerticalBorder { Val = usePerCellOriginalBorders ? W.BorderValues.None : W.BorderValues.Single, Size = innerSz, Color = innerBorderHex }),
@@ -1491,7 +1538,7 @@ public static partial class PdfConverterService
 
             var trPr = new W.TableRowProperties();
             trPr.Append(new W.CantSplit());
-            trPr.Append(new W.TableRowHeight { Val = (uint)Math.Max(20, Math.Round(((rowTops[r] - rowTops[r + 1]) * page.Squeeze - RowRule(table)) * 20)), HeightType = W.HeightRuleValues.AtLeast });
+            trPr.Append(new W.TableRowHeight { Val = (uint)Math.Max(20, Math.Round(((rowTops[r] - rowTops[r + 1]) * page.Squeeze - RowRules(table)[r]) * 20)), HeightType = W.HeightRuleValues.AtLeast });
             if (isHeaderRow) trPr.Append(new W.TableHeader());
             wRow.Append(trPr);
 
@@ -1530,10 +1577,7 @@ public static partial class PdfConverterService
                 if (usePerCellOriginalBorders)
                 {
                     tcPr.Append(new W.TableCellBorders(
-                        new W.TopBorder { Val = cell.HasTopBorder ? W.BorderValues.Single : W.BorderValues.None, Size = innerSz, Color = outerBorderHex },
-                        new W.LeftBorder { Val = cell.HasLeftBorder ? W.BorderValues.Single : W.BorderValues.None, Size = innerSz, Color = outerBorderHex },
-                        new W.BottomBorder { Val = cell.HasBottomBorder ? W.BorderValues.Single : W.BorderValues.None, Size = innerSz, Color = outerBorderHex },
-                        new W.RightBorder { Val = cell.HasRightBorder ? W.BorderValues.Single : W.BorderValues.None, Size = innerSz, Color = outerBorderHex }));
+                        WordRule<W.TopBorder>(cell.Rules?.Top), WordRule<W.LeftBorder>(cell.Rules?.Left), WordRule<W.BottomBorder>(cell.Rules?.Bottom), WordRule<W.RightBorder>(cell.Rules?.Right)));
                 }
                 else if (isTotalRow && tableStyle != WordTableStyle.PlainBlackGrid)
                 {
@@ -1547,7 +1591,7 @@ public static partial class PdfConverterService
                     WordTableStyle.PlainBlackGrid => null,
                     WordTableStyle.SoberGray => isHeaderRow ? "EDEDED" : isTotalRow ? "F5F5F5" : null,
                     WordTableStyle.CorporateNavy => isHeaderRow ? "1F3864" : isTotalRow ? "E8EEF5" : (r % 2 == 0 ? "F8FAFC" : null),
-                    _ => cell.FillHex ?? (!table.IsVectorBordered && isHeaderRow ? "F2F4F7" : null)
+                    _ => cell.FillHex
                 };
                 if (fill is not null)
                     tcPr.Append(new W.Shading { Val = W.ShadingPatternValues.Clear, Fill = fill });
@@ -1575,7 +1619,7 @@ public static partial class PdfConverterService
                         ClassifyCellValue(cell.Lines[0].PlainText, out _, out _) is ExcelCellKind.DecimalNumber or ExcelCellKind.IntegerNumber or ExcelCellKind.Percentage)
                         ? W.JustificationValues.Right
                         : DetectTableCellAlignment(cell.Lines, cellLeft, cellRight);
-                    var places = CellLines(cell, rowTops, page.Height, RowRule(table));
+                    var places = CellLines(cell, rowTops, page.Height, RowRules(table)[cell.Row]);
                     for (int li = 0; li < cell.Lines.Count; li++)
                     {
                         VisualLine line = cell.Lines[li];
@@ -1591,7 +1635,7 @@ public static partial class PdfConverterService
                         pPr.Append(new W.Justification { Val = jc });
                         var p = new W.Paragraph(pPr);
                         List<StyledTextSpan> shown = forceWhiteHeader ? [.. line.Runs.Select(rn => rn with { ColorHex = "FFFFFF", IsBold = true })] : line.Runs;
-                        AppendRuns(p, shown, cellLeft, allowWhite: forceWhiteHeader || darkCell);
+                        AppendRuns(p, shown, cellLeft, allowWhite: forceWhiteHeader || darkCell, page.LinkTo);
                         wCell.Append(p);
                     }
                 }
@@ -1608,17 +1652,6 @@ public static partial class PdfConverterService
     // 2. Smart Formula-Driven PDF to Excel (.xlsx) — Vector-Grid-First, Multi-Line
     //    Cell Wrapping, Verified Formulas (=SUM, Subtotals+Grand Total, Variance, Qty*Rate)
     // =======================================================================
-
-    private const uint StyleText = 0;
-    private const uint StyleBanner = 1;
-    private const uint StyleHeader = 2;
-    private const uint StyleDecimal = 3;
-    private const uint StyleInteger = 4;
-    private const uint StylePercent = 5;
-    private const uint StyleDate = 6;
-    private const uint StyleTotalText = 7;
-    private const uint StyleTotalNumber = 8;
-    private const uint StyleMeta = 9;
 
     private enum HorizontalOp { Sum, Diff, Product }
     private sealed record HorizontalFormulaSpec(int TargetCol, HorizontalOp Op, int[] OperandCols);
@@ -1711,7 +1744,7 @@ public static partial class PdfConverterService
             if (spans.Count > 0)
             {
                 string joinedSnip = string.Join(" ", spans.Select(s => s.Text));
-                if (useOcrForScanned && TextQualitySanitizer.EvaluateTextQuality(joinedSnip, sparseThreshold: 4).NeedsOcrFallback)
+                if (useOcrForScanned && (await TrueText.JudgeAsync(engine, pageIndex, joinedSnip, ct, sparse: 4).ConfigureAwait(false)).NeedsOcrFallback)
                 {
                     snipBrokenFont = true;
                 }
@@ -2070,7 +2103,7 @@ public static partial class PdfConverterService
         if (vLines.Count == 0) return;
 
         var segRows = vLines.Select(SplitLineIntoColumnSegments).ToList();
-        var rowIntervals = segRows.Select(sr => sr.Select(sg => (sg.Min(s => s.Left), sg.Max(s => s.Right))).ToList()).ToList();
+        var rowIntervals = segRows.Select(sr => sr.Select(sg => (sg.Min(s => s.Left), sg.Max(RightInCell))).ToList()).ToList();
         double minX = spans.Min(s => s.Left);
         double maxX = spans.Max(s => s.Right);
 
@@ -2672,8 +2705,10 @@ public static partial class PdfConverterService
                 wbPart.Workbook = workbook;
 
                 WorkbookStylesPart stylesPart = wbPart.AddNewPart<WorkbookStylesPart>();
-                stylesPart.Stylesheet = BuildCompleteExcelStylesheet();
-                stylesPart.Stylesheet.Save();
+                var styles = new SheetStyles();
+                var thin = new CellRule("D9DFE6", 0.75, false);
+                var box = new CellRules(thin, thin, thin, thin);
+                bool indian = snip.Rows.SelectMany(r => r).Any(t => t is not null && Regex.IsMatch(t, @"(?<![\d,])\d{1,2},\d{2},\d{3}(?![\d,])"));
 
                 WorksheetPart wsPart = wbPart.AddNewPart<WorksheetPart>();
                 var sheetData = new S.SheetData();
@@ -2691,21 +2726,18 @@ public static partial class PdfConverterService
                     {
                         string text = c < snip.Rows[r].Length ? (snip.Rows[r][c] ?? string.Empty).Trim() : string.Empty;
                         colWidths[c] = Math.Max(colWidths[c], Math.Min(54.0, text.Length + 4.0));
-                        string cellRef = $"{SnipColIndexToExcelName(c + 1)}{rowIdx}";
-                        var cell = new S.Cell { CellReference = cellRef };
-
-                        if (!isHdr && TryParseNumericForSnipExcel(text, out double numVal, out bool isPct))
-                        {
-                            cell.DataType = S.CellValues.Number;
-                            cell.CellValue = new S.CellValue(numVal.ToString(CultureInfo.InvariantCulture));
-                            cell.StyleIndex = isPct ? 5U : (isTotal ? 6U : 3U);
-                        }
+                        var cell = new S.Cell { CellReference = $"{ColumnLetter(c)}{rowIdx}" };
+                        var how = new StyledTextSpan(0, 0, 0, 0, text, "Calibri", 11, isHdr || isTotal, false, false, "000000");
+                        string? code = null;
+                        // What Excel cannot write the way the page does, such as 007 or a long account number, stays text and keeps every digit
+                        if (!isHdr && ClassifyCellValue(text, out double number, out double day) is var kind && kind != ExcelCellKind.Text && (code = WrittenAs(text, kind, indian)) is not null)
+                            cell.CellValue = new S.CellValue((kind == ExcelCellKind.Date ? day : number).ToString("R", CultureInfo.InvariantCulture));
                         else
                         {
                             cell.DataType = S.CellValues.InlineString;
                             cell.InlineString = new S.InlineString(new S.Text(SanitizeXml(text)) { Space = SpaceProcessingModeValues.Preserve });
-                            cell.StyleIndex = isHdr ? 1U : (isTotal ? 2U : 0U);
                         }
+                        cell.StyleIndex = styles.Look(how, "000000", isHdr ? "E8EEF5" : isTotal ? "F2F4F8" : null, box, code, code is null ? null : S.HorizontalAlignmentValues.Right, S.VerticalAlignmentValues.Center, 0, text.Contains('\n'));
                         xlRow.Append(cell);
                     }
                     sheetData.Append(xlRow);
@@ -2720,6 +2752,8 @@ public static partial class PdfConverterService
                 ws.Append(sheetData);
                 wsPart.Worksheet = ws;
                 wsPart.Worksheet.Save();
+                stylesPart.Stylesheet = styles.Finish();
+                stylesPart.Stylesheet.Save();
 
                 sheets.Append(new S.Sheet
                 {
@@ -2735,44 +2769,6 @@ public static partial class PdfConverterService
         {
             SafeFile.TryDelete(tmp, "Convert");
         }
-    }
-
-    private static string SnipColIndexToExcelName(int col1Based)
-    {
-        var sb = new StringBuilder();
-        int n = Math.Max(1, col1Based);
-        while (n > 0)
-        {
-            int rem = (n - 1) % 26;
-            sb.Insert(0, (char)('A' + rem));
-            n = (n - 1) / 26;
-        }
-        return sb.ToString();
-    }
-
-    private static bool TryParseNumericForSnipExcel(string raw, out double value, out bool isPercent)
-    {
-        value = 0;
-        isPercent = false;
-        if (string.IsNullOrWhiteSpace(raw)) return false;
-        string s = raw.Trim();
-        if (s.EndsWith('%'))
-        {
-            isPercent = true;
-            s = s[..^1].Trim();
-        }
-        bool neg = false;
-        if (s.StartsWith('(') && s.EndsWith(')') && s.Length > 2)
-        {
-            neg = true;
-            s = s[1..^1].Trim();
-        }
-        s = s.Replace("$", "").Replace("₹", "").Replace("€", "").Replace("£", "").Replace("Rs.", "", StringComparison.OrdinalIgnoreCase).Replace("INR", "", StringComparison.OrdinalIgnoreCase).Replace("USD", "", StringComparison.OrdinalIgnoreCase).Replace(",", "").Trim();
-        if (!double.TryParse(s, NumberStyles.Float | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out double parsed))
-            return false;
-        if (neg) parsed = -Math.Abs(parsed);
-        value = isPercent ? parsed / 100.0 : parsed;
-        return true;
     }
 
     /// <summary>Exports a snipped table as UTF-8 BOM CSV (Excel-safe).</summary>
@@ -2832,28 +2828,36 @@ public static partial class PdfConverterService
         wbPart.Workbook = workbook;
 
         WorkbookStylesPart stylesPart = wbPart.AddNewPart<WorkbookStylesPart>();
-        stylesPart.Stylesheet = BuildCompleteExcelStylesheet();
-        stylesPart.Stylesheet.Save();
+        var styles = new SheetStyles();
 
         List<int> validPages = pageIndices.Where(p => p >= 0 && p < engine.PageCount).ToList();
         if (validPages.Count == 0)
             throw new InvalidOperationException("No valid PDF pages selected for Excel export.");
+
+        using var drawings = new PdfOperations.PageDrawings(engine.RawBytes, password);
+        async Task<SheetPage> Read(int p)
+        {
+            List<PageBlock> blocks = await AnalyzePageStructureAsync(engine, p, useOcrForScanned, ct).ConfigureAwait(false);
+            List<PageEmbeddedImage> pictures = PicturesOf(engine, drawings, p, ref blocks);
+            return new SheetPage(p, engine.PageSizes[p], blocks, pictures,
+                i => engine.Seals.FirstOrDefault(s => ReferenceEquals(s.Look, i)).Text is { Length: > 0 } seal ? seal : $"Picture on page {p + 1}",
+                box => CutFromPage(engine, p, box));
+        }
 
         uint sheetId = 1;
         var usedSheetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (singleCombinedSheet)
         {
-            var combinedPages = new List<(int PageNumber, List<PageBlock> Blocks)>();
+            var combinedPages = new List<SheetPage>();
             for (int idx = 0; idx < validPages.Count; idx++)
             {
                 ct.ThrowIfCancellationRequested();
                 int p = validPages[idx];
                 progress?.Report($"Extracting page {p + 1} for Excel ({idx + 1}/{validPages.Count})...");
-                List<PageBlock> blocks = await AnalyzePageStructureAsync(engine, p, useOcrForScanned, ct).ConfigureAwait(false);
-                combinedPages.Add((p + 1, blocks));
+                combinedPages.Add(await Read(p).ConfigureAwait(false));
             }
-            AppendSmartWorksheet(wbPart, sheets, sheetId++, "Extracted_Data", combinedPages, includePageDividers: validPages.Count > 1, isFirstSheet: true);
+            AppendSmartWorksheet(wbPart, sheets, sheetId++, "Extracted_Data", combinedPages, styles, isFirstSheet: true);
         }
         else
         {
@@ -2862,15 +2866,17 @@ public static partial class PdfConverterService
                 ct.ThrowIfCancellationRequested();
                 int p = validPages[idx];
                 progress?.Report($"Extracting page {p + 1} to sheet ({idx + 1}/{validPages.Count})...");
-                List<PageBlock> blocks = await AnalyzePageStructureAsync(engine, p, useOcrForScanned, ct).ConfigureAwait(false);
+                SheetPage page = await Read(p).ConfigureAwait(false);
                 string baseSheet = $"Page_{p + 1}";
                 string sheetName = baseSheet;
                 int dupN = 2;
                 while (!usedSheetNames.Add(sheetName)) sheetName = $"{baseSheet}_{dupN++}";
-                AppendSmartWorksheet(wbPart, sheets, sheetId++, sheetName, [(p + 1, blocks)], includePageDividers: false, isFirstSheet: idx == 0);
+                AppendSmartWorksheet(wbPart, sheets, sheetId++, sheetName, [page], styles, isFirstSheet: idx == 0);
             }
         }
 
+        stylesPart.Stylesheet = styles.Finish();
+        stylesPart.Stylesheet.Save();
         workbook.Append(new S.CalculationProperties { CalculationId = 191029U, FullCalculationOnLoad = true });
         workbook.Save();
         }
@@ -2881,365 +2887,6 @@ public static partial class PdfConverterService
         {
             SafeFile.TryDelete(tmpXlsx, "Convert");
         }
-    }
-
-    private static void AppendSmartWorksheet(
-        WorkbookPart wbPart,
-        S.Sheets sheets,
-        uint sheetId,
-        string sheetName,
-        List<(int PageNumber, List<PageBlock> Blocks)> pageGroups,
-        bool includePageDividers,
-        bool isFirstSheet)
-    {
-        WorksheetPart wsPart = wbPart.AddNewPart<WorksheetPart>();
-        var sheetData = new S.SheetData();
-        var merges = new S.MergeCells();
-        var colWidths = new Dictionary<int, double>();
-
-        int sheetColCount = Math.Max(1, pageGroups
-            .SelectMany(g => g.Blocks)
-            .OfType<TablePageBlock>()
-            .Select(tb => tb.Table.ColCount)
-            .DefaultIfEmpty(1)
-            .Max());
-
-        uint rowNum = 1;
-        uint firstTableHeaderRow = 0;
-        string? firstHeaderSig = null;
-        int firstHeaderCols = 0;
-
-        void TrackWidth(int c, string displayText)
-        {
-            // Size width from longest single line (handles wrapped multi-line cells gracefully!)
-            int maxLineLen = displayText.Split('\n').Max(l => l.Length);
-            double w = Math.Clamp(maxLineLen + 4.5, 11.0, 48.0);
-            colWidths[c] = Math.Max(colWidths.GetValueOrDefault(c, 11.0), w);
-        }
-
-        void AddBannerRow(string text, uint style)
-        {
-            var xRow = new S.Row { RowIndex = rowNum, Height = style == StyleBanner ? 24.0 : 19.0, CustomHeight = true };
-            string safe = SanitizeXml(text);
-            xRow.Append(MakeStringCell(0, rowNum, safe, style));
-            for (int c = 1; c < sheetColCount; c++)
-                xRow.Append(MakeEmptyStyledCell(c, rowNum, style));
-            sheetData.Append(xRow);
-
-            if (sheetColCount > 1)
-                merges.Append(new S.MergeCell { Reference = $"{ColumnLetter(0)}{rowNum}:{ColumnLetter(sheetColCount - 1)}{rowNum}" });
-            rowNum++;
-        }
-
-        bool prevEndedWithTable = false;
-        foreach ((_, List<PageBlock> blocks) in pageGroups)
-        {
-            bool startsWithTable = blocks.FirstOrDefault(b => b is not ImagePageBlock) is TablePageBlock;
-            if (includePageDividers && pageGroups.Count > 1 && rowNum > 1 && !(prevEndedWithTable && startsWithTable))
-                rowNum++;
-
-            foreach (PageBlock blk in blocks)
-            {
-                if (blk is ImagePageBlock) continue;
-                if (blk is LinePageBlock lb)
-                {
-                    bool isBanner = (lb.BannerFillHex is not null && IsDarkHex(lb.BannerFillHex))
-                                 || lb.Line.Runs.All(r => IsNearWhiteHex(r.ColorHex))
-                                 || (lb.Line.Runs.Count > 0 && lb.Line.Runs[0].FontSizePt >= 11.0 && lb.Line.Runs[0].IsBold);
-                    AddBannerRow(lb.Line.PlainText, isBanner ? StyleBanner : StyleMeta);
-                    continue;
-                }
-
-                DetectedTable tbl = ((TablePageBlock)blk).Table;
-                int cols = tbl.ColCount;
-                int rows = tbl.RowCount;
-
-                // Flatten text matrix for formula pattern discovery
-                var textGrid = new string[rows, cols];
-                for (int r = 0; r < rows; r++)
-                {
-                    for (int c = 0; c < cols; c++)
-                        textGrid[r, c] = tbl.Cells[r, c].IsMergedContinuation ? string.Empty : tbl.Cells[r, c].PlainText;
-                }
-
-                HorizontalFormulaSpec? hSpec = DetectHorizontalFormulaColumn(textGrid, rows, cols);
-
-                uint dataStartExcelRow = 0;
-                uint dataEndExcelRow = 0;
-                var numericColCounts = new Dictionary<int, int>();
-                var numericColSums = new Dictionary<int, double>();
-                var subtotalRowHistory = new List<(uint RowIdx, Dictionary<int, double> ColVals)>();
-                bool blockHadExplicitTotal = false;
-
-                for (int r = 0; r < rows; r++)
-                {
-                    int nonEmptyCells = 0;
-                    for (int cc = 0; cc < cols; cc++) if (!string.IsNullOrWhiteSpace(textGrid[r, cc])) nonEmptyCells++;
-                    bool isHeader = (r == 0 && !RowLooksNumeric(textGrid, r, cols) && (nonEmptyCells >= 2 || cols == 1))
-                                 || (r > 0 && r <= 5 && firstTableHeaderRow == 0 && nonEmptyCells >= 2 && !RowLooksNumeric(textGrid, r, cols));
-                    string col0Text = textGrid[r, 0].Trim();
-                    bool isGrandTotal = !isHeader && GrandTotalRegex().IsMatch(col0Text);
-                    bool isTotalRow = !isHeader && TotalRowRegex().IsMatch(col0Text);
-
-                    // Compute row height to fit wrapped multi-line cells cleanly!
-                    int maxLinesInRow = 1;
-                    for (int c = 0; c < cols; c++)
-                        maxLinesInRow = Math.Max(maxLinesInRow, Math.Max(1, tbl.Cells[r, c].Lines.Count));
-
-                    var xRow = new S.Row { RowIndex = rowNum };
-                    if (isHeader && includePageDividers)
-                    {
-                        string hdrSig = string.Join("|", Enumerable.Range(0, cols).Select(cc => textGrid[r, cc].Trim().ToUpperInvariant()));
-                        if (firstHeaderSig is null && nonEmptyCells >= 2)
-                        {
-                            firstHeaderSig = hdrSig;
-                            firstHeaderCols = cols;
-                        }
-                        else if (firstHeaderSig is not null && cols == firstHeaderCols && string.Equals(hdrSig, firstHeaderSig, StringComparison.Ordinal))
-                        {
-                            // Deduplicate identical repeated header rows across pages in single combined worksheet mode
-                            continue;
-                        }
-                    }
-
-                    if (isHeader)
-                    {
-                        xRow.Height = Math.Max(22.0, maxLinesInRow * 15.0 + 6.0);
-                        xRow.CustomHeight = true;
-                        if (firstTableHeaderRow == 0) firstTableHeaderRow = rowNum;
-                    }
-                    else if (maxLinesInRow > 1)
-                    {
-                        xRow.Height = Math.Min(160.0, maxLinesInRow * 14.5 + 6.0);
-                        xRow.CustomHeight = true;
-                    }
-
-                    for (int c = 0; c < cols; c++)
-                    {
-                        TableCellData td = tbl.Cells[r, c];
-                        if (!td.IsMergedContinuation && (td.ColSpan > 1 || td.RowSpan > 1))
-                        {
-                            int endC = Math.Min(cols - 1, c + td.ColSpan - 1);
-                            int safeRowSpan = Math.Clamp(td.RowSpan, 1, Math.Max(1, rows - r));
-                            uint endR = rowNum + (uint)(safeRowSpan - 1);
-                            if (endC > c || endR > rowNum)
-                                merges.Append(new S.MergeCell { Reference = $"{ColumnLetter(c)}{rowNum}:{ColumnLetter(endC)}{endR}" });
-                        }
-                    }
-
-                    // Grand Total over multiple prior subtotals (never double-counts!)
-                    if (isGrandTotal && subtotalRowHistory.Count >= 2 && subtotalRowHistory.All(st => st.RowIdx < rowNum))
-                    {
-                        blockHadExplicitTotal = true;
-                        xRow.Height = 22.0;
-                        xRow.CustomHeight = true;
-
-                        for (int c = 0; c < cols; c++)
-                        {
-                            string raw = textGrid[r, c];
-                            if (c == 0)
-                            {
-                                TrackWidth(c, col0Text);
-                                xRow.Append(MakeStringCell(c, rowNum, SanitizeXml(col0Text), StyleTotalText));
-                            }
-                            else if (TryParseCleanNumber(raw, out double printedGrand, out _))
-                            {
-                                var matchingSubRows = subtotalRowHistory.Where(st => st.ColVals.ContainsKey(c)).ToList();
-                                double sumSub = matchingSubRows.Sum(st => st.ColVals[c]);
-                                if (matchingSubRows.Count >= 2 && Math.Abs(sumSub - printedGrand) <= Math.Max(0.10, Math.Abs(printedGrand) * 0.0005))
-                                {
-                                    string col = ColumnLetter(c);
-                                    string formula = string.Join("+", matchingSubRows.Select(st => $"{col}{st.RowIdx}"));
-                                    TrackWidth(c, raw);
-                                    xRow.Append(MakeFormulaCell(c, rowNum, formula, sumSub, StyleTotalNumber));
-                                }
-                                else
-                                {
-                                    xRow.Append(BuildTypedExcelCell(c, rowNum, raw, isHeader: false, forceTotalStyle: true, TrackWidth, out _));
-                                }
-                            }
-                            else
-                            {
-                                xRow.Append(BuildTypedExcelCell(c, rowNum, raw, isHeader: false, forceTotalStyle: true, TrackWidth, out _));
-                            }
-                        }
-                        sheetData.Append(xRow);
-                        rowNum++;
-                        continue;
-                    }
-
-                    // Explicit Sub-Total / Total row (verified against printed value + strict DAG guard dataEndExcelRow < rowNum)
-                    if (isTotalRow && dataStartExcelRow > 0 && dataEndExcelRow >= dataStartExcelRow && dataEndExcelRow < rowNum)
-                    {
-                        blockHadExplicitTotal = true;
-                        xRow.Height = 21.0;
-                        xRow.CustomHeight = true;
-                        var recordedSubCols = new Dictionary<int, double>();
-
-                        for (int c = 0; c < cols; c++)
-                        {
-                            string raw = textGrid[r, c];
-                            if (c == 0)
-                            {
-                                string lbl = string.IsNullOrWhiteSpace(raw) ? "Total" : raw;
-                                TrackWidth(c, lbl);
-                                xRow.Append(MakeStringCell(c, rowNum, SanitizeXml(lbl), StyleTotalText));
-                            }
-                            else if (numericColCounts.GetValueOrDefault(c) >= 2 &&
-                                     TryParseCleanNumber(raw, out double printedTotal, out _) &&
-                                     Math.Abs(numericColSums.GetValueOrDefault(c) - printedTotal) <= Math.Max(0.10, Math.Abs(printedTotal) * 0.0005))
-                            {
-                                string col = ColumnLetter(c);
-                                string formula = $"SUM({col}{dataStartExcelRow}:{col}{dataEndExcelRow})";
-                                TrackWidth(c, raw.Length > 0 ? raw : "999,999,999.00");
-                                xRow.Append(MakeFormulaCell(c, rowNum, formula, numericColSums[c], StyleTotalNumber));
-                                recordedSubCols[c] = numericColSums[c];
-                            }
-                            else
-                            {
-                                xRow.Append(BuildTypedExcelCell(c, rowNum, raw, isHeader: false, forceTotalStyle: true, TrackWidth, out double? val));
-                                if (val is double dv) recordedSubCols[c] = dv;
-                            }
-                        }
-
-                        subtotalRowHistory.Add((rowNum, recordedSubCols));
-                        sheetData.Append(xRow);
-                        rowNum++;
-                        dataStartExcelRow = 0;
-                        dataEndExcelRow = 0;
-                        numericColCounts.Clear();
-                        numericColSums.Clear();
-                        continue;
-                    }
-
-                    if (!isHeader)
-                    {
-                        if (dataStartExcelRow == 0) dataStartExcelRow = rowNum;
-                        dataEndExcelRow = rowNum;
-                    }
-
-                    var rowNumericValues = new Dictionary<int, double>();
-                    for (int c = 0; c < cols; c++)
-                    {
-                        string raw = textGrid[r, c];
-                        if (!isHeader && hSpec is not null && c == hSpec.TargetCol &&
-                            hSpec.OperandCols.All(opCol => opCol < c && rowNumericValues.ContainsKey(opCol)) &&
-                            TryParseCleanNumber(raw, out _, out _))
-                        {
-                            string formula;
-                            double computed;
-                            if (hSpec.Op == HorizontalOp.Diff && hSpec.OperandCols.Length == 2)
-                            {
-                                int cA = hSpec.OperandCols[0], cB = hSpec.OperandCols[1];
-                                formula = $"{ColumnLetter(cA)}{rowNum}-{ColumnLetter(cB)}{rowNum}";
-                                computed = rowNumericValues[cA] - rowNumericValues[cB];
-                            }
-                            else if (hSpec.Op == HorizontalOp.Product && hSpec.OperandCols.Length == 2)
-                            {
-                                int cA = hSpec.OperandCols[0], cB = hSpec.OperandCols[1];
-                                formula = $"{ColumnLetter(cA)}{rowNum}*{ColumnLetter(cB)}{rowNum}";
-                                computed = rowNumericValues[cA] * rowNumericValues[cB];
-                            }
-                            else
-                            {
-                                formula = BuildSafeRowSumFormula(hSpec.OperandCols, rowNum);
-                                computed = hSpec.OperandCols.Sum(op => rowNumericValues[op]);
-                            }
-
-                            TrackWidth(c, raw);
-                            xRow.Append(MakeFormulaCell(c, rowNum, formula, computed, StyleDecimal));
-                            numericColCounts[c] = numericColCounts.GetValueOrDefault(c) + 1;
-                            numericColSums[c] = numericColSums.GetValueOrDefault(c) + computed;
-                            rowNumericValues[c] = computed;
-                            continue;
-                        }
-
-                        S.Cell cell = BuildTypedExcelCell(c, rowNum, raw, isHeader, forceTotalStyle: false, TrackWidth, out double? summableVal);
-                        if (!isHeader && summableVal is double sv)
-                        {
-                            numericColCounts[c] = numericColCounts.GetValueOrDefault(c) + 1;
-                            numericColSums[c] = numericColSums.GetValueOrDefault(c) + sv;
-                            rowNumericValues[c] = sv;
-                        }
-                        xRow.Append(cell);
-                    }
-
-                    sheetData.Append(xRow);
-                    rowNum++;
-                }
-
-                // Auto-append live =SUM(...) Audit Total row when a numeric table has >=3 rows & no explicit total
-                if (!blockHadExplicitTotal && dataStartExcelRow > 0 && dataEndExcelRow < rowNum &&
-                    (dataEndExcelRow - dataStartExcelRow + 1) >= 3 &&
-                    numericColCounts.Values.Any(cnt => cnt >= 3))
-                {
-                    var totalRow = new S.Row { RowIndex = rowNum, Height = 21.0, CustomHeight = true };
-                    totalRow.Append(MakeStringCell(0, rowNum, "Total (Auto-Formula)", StyleTotalText));
-                    TrackWidth(0, "Total (Auto-Formula)");
-
-                    for (int c = 1; c < cols; c++)
-                    {
-                        if (numericColCounts.GetValueOrDefault(c) >= 3)
-                        {
-                            string col = ColumnLetter(c);
-                            string formula = $"SUM({col}{dataStartExcelRow}:{col}{dataEndExcelRow})";
-                            totalRow.Append(MakeFormulaCell(c, rowNum, formula, numericColSums.GetValueOrDefault(c), StyleTotalNumber));
-                            TrackWidth(c, "99,999,999.00");
-                        }
-                        else
-                        {
-                            totalRow.Append(MakeEmptyStyledCell(c, rowNum, StyleTotalText));
-                        }
-                    }
-                    sheetData.Append(totalRow);
-                    rowNum++;
-                }
-            }
-            prevEndedWithTable = blocks.LastOrDefault(b => b is not ImagePageBlock) is TablePageBlock;
-        }
-
-        // Strict CT_Worksheet order: sheetViews -> cols -> sheetData -> mergeCells -> pageSetup
-        var ws = new S.Worksheet();
-
-        var sheetView = new S.SheetView { WorkbookViewId = 0U };
-        if (isFirstSheet) sheetView.TabSelected = true;
-        if (firstTableHeaderRow > 0 && firstTableHeaderRow <= 10)
-        {
-            sheetView.Append(new S.Pane
-            {
-                VerticalSplit = firstTableHeaderRow,
-                TopLeftCell = $"A{firstTableHeaderRow + 1}",
-                ActivePane = S.PaneValues.BottomLeft,
-                State = S.PaneStateValues.Frozen
-            });
-        }
-        ws.Append(new S.SheetViews(sheetView));
-
-        var colsEl = new S.Columns();
-        for (int c = 0; c < sheetColCount; c++)
-        {
-            double width = colWidths.GetValueOrDefault(c, 14.0);
-            uint colOne = (uint)(c + 1);
-            colsEl.Append(new S.Column { Min = colOne, Max = colOne, Width = width, CustomWidth = true });
-        }
-        if (colsEl.HasChildren) ws.Append(colsEl);
-
-        ws.Append(sheetData);
-        if (merges.HasChildren)
-        {
-            merges.Count = (uint)merges.ChildElements.Count;
-            ws.Append(merges);
-        }
-
-        wsPart.Worksheet = ws;
-        wsPart.Worksheet.Save();
-
-        sheets.Append(new S.Sheet
-        {
-            Id = wbPart.GetIdOfPart(wsPart),
-            SheetId = sheetId,
-            Name = sheetName.Length > 31 ? sheetName[..31] : sheetName
-        });
     }
 
     private static string BuildSafeRowSumFormula(int[] operandCols, uint rowNum)
@@ -3311,138 +2958,6 @@ public static partial class PdfConverterService
         if (checkedRows >= 2 && sumMatches == checkedRows)
             return new HorizontalFormulaSpec(lastCol, HorizontalOp.Sum, operandCols);
         return null;
-    }
-
-    private static S.Cell BuildTypedExcelCell(
-        int colIdx,
-        uint rowNum,
-        string raw,
-        bool isHeader,
-        bool forceTotalStyle,
-        Action<int, string> trackWidth,
-        out double? summableNumeric)
-    {
-        summableNumeric = null;
-        string clean = SanitizeXml(raw.Trim());
-        if (clean.Length > 0) trackWidth(colIdx, clean);
-
-        if (isHeader)
-            return MakeStringCell(colIdx, rowNum, clean, StyleHeader);
-
-        if (clean.Length == 0)
-            return MakeEmptyStyledCell(colIdx, rowNum, forceTotalStyle ? StyleTotalText : StyleText);
-
-        ExcelCellKind kind = ClassifyCellValue(clean, out double numVal, out double oaDate);
-        if (kind is ExcelCellKind.DecimalNumber or ExcelCellKind.IntegerNumber)
-            summableNumeric = numVal;
-
-        return kind switch
-        {
-            ExcelCellKind.DecimalNumber => MakeNumericCell(colIdx, rowNum, numVal, forceTotalStyle ? StyleTotalNumber : StyleDecimal),
-            ExcelCellKind.IntegerNumber => MakeNumericCell(colIdx, rowNum, numVal, forceTotalStyle ? StyleTotalNumber : StyleInteger),
-            ExcelCellKind.Percentage => MakeNumericCell(colIdx, rowNum, numVal, StylePercent),
-            ExcelCellKind.Date => MakeNumericCell(colIdx, rowNum, oaDate, StyleDate),
-            _ => MakeStringCell(colIdx, rowNum, clean, forceTotalStyle ? StyleTotalText : StyleText)
-        };
-    }
-
-    private static S.Cell MakeEmptyStyledCell(int colIdx, uint rowNum, uint style) => new()
-    {
-        CellReference = ColumnLetter(colIdx) + rowNum.ToString(CultureInfo.InvariantCulture),
-        StyleIndex = style
-    };
-
-    private static S.Cell MakeStringCell(int colIdx, uint rowNum, string text, uint style) => new()
-    {
-        CellReference = ColumnLetter(colIdx) + rowNum.ToString(CultureInfo.InvariantCulture),
-        DataType = S.CellValues.InlineString,
-        StyleIndex = style,
-        InlineString = new S.InlineString(new S.Text(text) { Space = SpaceProcessingModeValues.Preserve })
-    };
-
-    private static S.Cell MakeNumericCell(int colIdx, uint rowNum, double value, uint style) => new()
-    {
-        CellReference = ColumnLetter(colIdx) + rowNum.ToString(CultureInfo.InvariantCulture),
-        DataType = S.CellValues.Number,
-        StyleIndex = style,
-        CellValue = new S.CellValue(value.ToString("G15", CultureInfo.InvariantCulture))
-    };
-
-    private static S.Cell MakeFormulaCell(int colIdx, uint rowNum, string formula, double cachedValue, uint style) => new()
-    {
-        CellReference = ColumnLetter(colIdx) + rowNum.ToString(CultureInfo.InvariantCulture),
-        StyleIndex = style,
-        CellFormula = new S.CellFormula(formula),
-        CellValue = new S.CellValue(cachedValue.ToString("G15", CultureInfo.InvariantCulture))
-    };
-
-    private static S.Stylesheet BuildCompleteExcelStylesheet()
-    {
-        const uint numFmtDecimal = 164;
-        const uint numFmtInteger = 165;
-        const uint numFmtPercent = 166;
-        const uint numFmtDate = 167;
-
-        var numFmts = new S.NumberingFormats(
-            new S.NumberingFormat { NumberFormatId = numFmtDecimal, FormatCode = "#,##0.00;(#,##0.00);\"-\"" },
-            new S.NumberingFormat { NumberFormatId = numFmtInteger, FormatCode = "#,##0;(#,##0);\"-\"" },
-            new S.NumberingFormat { NumberFormatId = numFmtPercent, FormatCode = "0.00%" },
-            new S.NumberingFormat { NumberFormatId = numFmtDate, FormatCode = "dd-mmm-yyyy" })
-        { Count = 4U };
-
-        var fonts = new S.Fonts(
-            new S.Font(new S.FontSize { Val = 10 }, new S.FontName { Val = "Calibri" }),
-            new S.Font(new S.Bold(), new S.FontSize { Val = 11 }, new S.Color { Rgb = "FFFFFFFF" }, new S.FontName { Val = "Calibri" }),
-            new S.Font(new S.Bold(), new S.FontSize { Val = 10 }, new S.Color { Rgb = "FF1F2937" }, new S.FontName { Val = "Calibri" }),
-            new S.Font(new S.Italic(), new S.FontSize { Val = 9.5 }, new S.Color { Rgb = "FF4B5563" }, new S.FontName { Val = "Calibri" }))
-        { Count = 4U };
-
-        var fills = new S.Fills(
-            new S.Fill(new S.PatternFill { PatternType = S.PatternValues.None }),
-            new S.Fill(new S.PatternFill { PatternType = S.PatternValues.Gray125 }),
-            new S.Fill(new S.PatternFill(new S.ForegroundColor { Rgb = "FF1F3864" }) { PatternType = S.PatternValues.Solid }),
-            new S.Fill(new S.PatternFill(new S.ForegroundColor { Rgb = "FFE8EEF5" }) { PatternType = S.PatternValues.Solid }),
-            new S.Fill(new S.PatternFill(new S.ForegroundColor { Rgb = "FFF2F4F8" }) { PatternType = S.PatternValues.Solid }))
-        { Count = 5U };
-
-        var borders = new S.Borders(
-            new S.Border(new S.LeftBorder(), new S.RightBorder(), new S.TopBorder(), new S.BottomBorder(), new S.DiagonalBorder()),
-            new S.Border(
-                new S.LeftBorder(new S.Color { Rgb = "FFD9DFE6" }) { Style = S.BorderStyleValues.Thin },
-                new S.RightBorder(new S.Color { Rgb = "FFD9DFE6" }) { Style = S.BorderStyleValues.Thin },
-                new S.TopBorder(new S.Color { Rgb = "FFD9DFE6" }) { Style = S.BorderStyleValues.Thin },
-                new S.BottomBorder(new S.Color { Rgb = "FFD9DFE6" }) { Style = S.BorderStyleValues.Thin },
-                new S.DiagonalBorder()),
-            new S.Border(
-                new S.LeftBorder(new S.Color { Rgb = "FFD9DFE6" }) { Style = S.BorderStyleValues.Thin },
-                new S.RightBorder(new S.Color { Rgb = "FFD9DFE6" }) { Style = S.BorderStyleValues.Thin },
-                new S.TopBorder(new S.Color { Rgb = "FF4A5568" }) { Style = S.BorderStyleValues.Thin },
-                new S.BottomBorder(new S.Color { Rgb = "FF4A5568" }) { Style = S.BorderStyleValues.Double },
-                new S.DiagonalBorder()))
-        { Count = 3U };
-
-        var cellStyleFormats = new S.CellStyleFormats(
-            new S.CellFormat { NumberFormatId = 0U, FontId = 0U, FillId = 0U, BorderId = 0U })
-        { Count = 1U };
-
-        var cellFormats = new S.CellFormats(
-            new S.CellFormat { NumberFormatId = 0U, FontId = 0U, FillId = 0U, BorderId = 1U, FormatId = 0U, ApplyBorder = true, Alignment = new S.Alignment { Vertical = S.VerticalAlignmentValues.Center, WrapText = true }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = 0U, FontId = 1U, FillId = 2U, BorderId = 0U, FormatId = 0U, ApplyFont = true, ApplyFill = true, Alignment = new S.Alignment { Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = 0U, FontId = 2U, FillId = 3U, BorderId = 1U, FormatId = 0U, ApplyFont = true, ApplyFill = true, ApplyBorder = true, Alignment = new S.Alignment { Vertical = S.VerticalAlignmentValues.Center, WrapText = true }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = numFmtDecimal, FontId = 0U, FillId = 0U, BorderId = 1U, FormatId = 0U, ApplyNumberFormat = true, ApplyBorder = true, Alignment = new S.Alignment { Horizontal = S.HorizontalAlignmentValues.Right, Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = numFmtInteger, FontId = 0U, FillId = 0U, BorderId = 1U, FormatId = 0U, ApplyNumberFormat = true, ApplyBorder = true, Alignment = new S.Alignment { Horizontal = S.HorizontalAlignmentValues.Right, Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = numFmtPercent, FontId = 0U, FillId = 0U, BorderId = 1U, FormatId = 0U, ApplyNumberFormat = true, ApplyBorder = true, Alignment = new S.Alignment { Horizontal = S.HorizontalAlignmentValues.Right, Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = numFmtDate, FontId = 0U, FillId = 0U, BorderId = 1U, FormatId = 0U, ApplyNumberFormat = true, ApplyBorder = true, Alignment = new S.Alignment { Horizontal = S.HorizontalAlignmentValues.Center, Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = 0U, FontId = 2U, FillId = 4U, BorderId = 2U, FormatId = 0U, ApplyFont = true, ApplyFill = true, ApplyBorder = true, Alignment = new S.Alignment { Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = numFmtDecimal, FontId = 2U, FillId = 4U, BorderId = 2U, FormatId = 0U, ApplyNumberFormat = true, ApplyFont = true, ApplyFill = true, ApplyBorder = true, Alignment = new S.Alignment { Horizontal = S.HorizontalAlignmentValues.Right, Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true },
-            new S.CellFormat { NumberFormatId = 0U, FontId = 3U, FillId = 0U, BorderId = 0U, FormatId = 0U, ApplyFont = true, Alignment = new S.Alignment { Vertical = S.VerticalAlignmentValues.Center }, ApplyAlignment = true })
-        { Count = 10U };
-
-        var cellStyles = new S.CellStyles(
-            new S.CellStyle { Name = "Normal", FormatId = 0U, BuiltinId = 0U })
-        { Count = 1U };
-
-        return new S.Stylesheet(numFmts, fonts, fills, borders, cellStyleFormats, cellFormats, cellStyles);
     }
 
     // =======================================================================
@@ -3580,16 +3095,6 @@ public static partial class PdfConverterService
         return k is ExcelCellKind.DecimalNumber or ExcelCellKind.IntegerNumber;
     }
 
-    private static bool RowLooksNumeric(string[,] grid, int row, int cols)
-    {
-        int nums = 0;
-        for (int c = 1; c < cols; c++)
-        {
-            if (IsSummableNumeric(grid[row, c])) nums++;
-        }
-        return nums >= 1;
-    }
-
     private static bool TryParseCleanNumber(string raw, out double value, out bool hasDecimals)
     {
         value = 0;
@@ -3604,7 +3109,7 @@ public static partial class PdfConverterService
             negative = true;
             s = s[1..^1].Trim();
         }
-        s = s.Replace("₹", "").Replace("INR", "").Replace("Rs.", "").Replace("Rs", "").Replace("$", "").Replace(",", "").Trim();
+        s = s.Replace("₹", "").Replace("INR", "").Replace("Rs.", "").Replace("Rs", "").Replace("USD", "").Replace("$", "").Replace("€", "").Replace("£", "").Replace(",", "").Trim();
         if (s.Length == 0 || s.Contains(' ')) return false;
 
         hasDecimals = s.Contains('.');
@@ -3632,20 +3137,12 @@ public static partial class PdfConverterService
         return gaps[gaps.Count / 2];
     }
 
-    private static int ComputeBeforeSpacingTwips(double prevBottomY, double nextTopY, double medianGap)
-    {
-        double gapPt = Math.Max(0, prevBottomY - nextTopY);
-        if (gapPt <= medianGap * 1.25) return 20;
-        double extraPt = Math.Min(gapPt - medianGap * 0.55, 36.0);
-        return (int)Math.Round(extraPt * 20.0);
-    }
-
     private static bool IsJustifiedParagraph(List<LinePageBlock> lines, double pageMaxR)
     {
         int fullRight = 0;
         for (int i = 0; i < lines.Count - 1; i++)
         {
-            if (Math.Abs(pageMaxR - lines[i].Line.Right) <= 6.0) fullRight++;
+            if (Math.Abs(pageMaxR - lines[i].Line.Right) <= 2.5) fullRight++;
         }
         return fullRight >= Math.Max(1, lines.Count - 1);
     }
@@ -3740,7 +3237,7 @@ public static partial class PdfConverterService
         return col - 1;
     }
 
-    private static List<StyledTextSpan> MapOcrWordsToStyledSpans(OcrPageResult ocr, PdfPageSize sz, PageCoordMap coordMap)
+    private static List<StyledTextSpan> MapOcrWordsToStyledSpans(OcrPageResult ocr, PdfPageSize sz, PageCoordMap coordMap, double lean = 0)
     {
         double sx = sz.WidthPt / Math.Max(1, ocr.ImageWidth);
         double sy = sz.HeightPt / Math.Max(1, ocr.ImageHeight);
@@ -3768,9 +3265,25 @@ public static partial class PdfConverterService
                 t = sz.HeightPt - w.Y * sy;
                 estH = w.Height * sy;
             }
-            list.Add(new StyledTextSpan(l, r, b, t, w.Text, "Calibri", Math.Clamp(estH * 0.85, 7.5, 22.0), false, false, false, "1F1F1F", WholeWord: true));
+            list.Add(new StyledTextSpan(l, r, b, t, w.Text, "Calibri", Math.Clamp(estH * 0.85, 7.5, 22.0), false, false, false, "1F1F1F", WholeWord: true, Lean: lean));
         }
-        return WithEvenSizes(list);
+        return WithoutSignatures(WithEvenSizes(list), [.. ocr.Words.Select(w => w.Confidence)]);
+    }
+
+    /// <summary>
+    /// A signature comes back from the recognition as a few large words that mean nothing. They are taken out, and the signature stays in the picture.
+    /// In real scans not one word of such a line was surer than 0.37, while a large heading always had some that were quite sure.
+    /// </summary>
+    internal static List<StyledTextSpan> WithoutSignatures(List<StyledTextSpan> words, IReadOnlyList<float> sure)
+    {
+        if (words.Count < 8) return words;
+        double usual = words.Select(w => w.FontSizePt).Order().ElementAt(words.Count / 2);
+        var of = new Dictionary<StyledTextSpan, float>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < words.Count; i++) of[words[i]] = sure[i];
+        var gone = new HashSet<StyledTextSpan>(ReferenceEqualityComparer.Instance);
+        foreach (VisualLine line in GroupSpansIntoVisualLines([.. words.Where(w => w.FontSizePt > 1.5 * usual)]))
+            if (line.Runs.TrueForAll(r => of.GetValueOrDefault(r, 1) < 0.45)) gone.UnionWith(line.Runs);
+        return gone.Count == 0 ? words : [.. words.Where(w => !gone.Contains(w))];
     }
 
     /// <summary>The box round a recognised word is lower when no letter goes up or down. One line has one size, and most lines have the size of the page's text.</summary>
@@ -3808,7 +3321,8 @@ public static partial class PdfConverterService
     internal static List<(double Left, double Right)> DetectHorizontalColumns(
         IReadOnlyList<(double Left, double Right, double Top, double Bottom)> boxes,
         double pageWidthPt,
-        int minColumns = 2)
+        int minColumns = 2,
+        int mayCross = 1)
     {
         var cols = new List<(double Left, double Right)>();
         if (boxes.Count < 6 || pageWidthPt <= 40) return cols;
@@ -3832,7 +3346,7 @@ public static partial class PdfConverterService
         var cutXs = new List<double>();
         for (int i = searchStart; i <= searchEnd; i++)
         {
-            if (occ[i] <= 1)
+            if (occ[i] <= mayCross)
             {
                 if (gutterStart < 0) gutterStart = i;
             }

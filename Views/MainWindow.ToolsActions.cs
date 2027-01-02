@@ -3,7 +3,6 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Microsoft.Win32;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using MessageBoxResult = System.Windows.MessageBoxResult;
@@ -24,7 +23,7 @@ public partial class MainWindow
                 Dispatcher.BeginInvoke(() =>
                 {
                     if (!_isClosed)
-                        _activeView.ShowToast($"{operation} failed: {ex.Plain()}");
+                        SayFailed($"{operation} did not work", ex.Plain());
                 });
             }
         });
@@ -33,7 +32,7 @@ public partial class MainWindow
     {
         AppLogger.Error(category, $"{operation} failed", ex);
         if (!_isClosed)
-            _activeView.ShowToast($"{operation} failed: {ex.Plain()}");
+            SayFailed($"{operation} did not work", ex.Plain());
     }
 
     // -----------------------------------------------------------------------
@@ -78,24 +77,18 @@ public partial class MainWindow
             DefaultExt = ".pdf"
         };
         DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-        if (saveDlg.ShowDialog(this) != true) return;
+        if (Outside.Choose(saveDlg, this) != true) return;
         DialogPathMemory.RememberSavePath(saveDlg.FileName);
         string outPath = saveDlg.FileName;
-        bool conflictOpen = _tabs.Any(t => string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
-            || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
-        if (conflictOpen)
-        {
-            MessageBox.Show(this, $"\"{Path.GetFileName(outPath)}\" is currently open in a tab or window.\n\nClose that tab first or choose a different filename.", "File Open Elsewhere", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
         string? pwd = eng.OpenedPassword;
         List<int> pages = [.. zeroBasedPages];
+        Func<byte[], byte[]> likeSource = ProtectedLike(eng);
         try
         {
             await RunBusyTaskAsync($"Extracting {Words.N(pages.Count, "page")}...", () =>
             {
                 byte[] extracted = PdfOperations.ExtractPages(eng.RawBytes, pwd, pages);
-                PdfOperations.SaveAtomic(outPath, extracted);
+                PdfOperations.SaveAtomic(outPath, likeSource(extracted));
                 return true;
             });
             OpenPdfFile(outPath);
@@ -121,18 +114,19 @@ public partial class MainWindow
             DefaultExt = ".pdf"
         };
         DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-        if (saveDlg.ShowDialog(this) != true) return;
+        if (Outside.Choose(saveDlg, this) != true) return;
         DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
         string? pwd = eng.OpenedPassword;
         List<int> selected = [.. dlg.SelectedPageIndices];
+        Func<byte[], byte[]> likeSource = ProtectedLike(eng);
         try
         {
             await RunBusyTaskAsync($"Extracting {Words.N(selected.Count, "page")}...", () =>
             {
                 byte[] extracted = PdfOperations.ExtractPages(eng.RawBytes, pwd, selected);
-                PdfOperations.SaveAtomic(outPath, extracted);
+                PdfOperations.SaveAtomic(outPath, likeSource(extracted));
                 return true;
             });
             OpenPdfFile(outPath);
@@ -156,6 +150,7 @@ public partial class MainWindow
                 tabEngines.Select(eng => (eng.FileName, eng.FilePath, eng.RawBytes, eng.OpenedPassword, eng.PageCount)).ToList());
 
             string? mergedOutPath = null;
+            bool wasProtected = false;
             var dlg = new MergeDialog(openList) { Owner = this };
             if (files is not null) dlg.Loaded += (_, _) => dlg.AddPaths(files);
             dlg.ExecuteInDialogAsync = async (d, ctx) =>
@@ -168,7 +163,7 @@ public partial class MainWindow
                     DefaultExt = ".pdf"
                 };
                 DialogPathMemory.ApplySaveDirectory(saveDlg);
-                if (saveDlg.ShowDialog(ctx.Dialog) != true) return false;
+                if (Outside.Choose(saveDlg, ctx.Dialog) != true) return false;
                 DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
                 var sources = d.ResultSources.ToList();
@@ -192,6 +187,7 @@ public partial class MainWindow
                         return true;
                     }, $"Combining {Words.N(sources.Count, "PDF file")}...");
                     mergedOutPath = outPath;
+                    wasProtected = sources.Any(f => !string.IsNullOrEmpty(f.Password));
                     return true;
                 }
                 catch (OperationCanceledException)
@@ -208,6 +204,7 @@ public partial class MainWindow
             };
             if (!await ShowToolAsync(dlg, null) || string.IsNullOrEmpty(mergedOutPath)) return;
             OpenPdfFile(mergedOutPath);
+            if (wasProtected) SayUnprotected(mergedOutPath);
         }
         catch (OperationCanceledException) { /* Expected cancellation */ }
         catch (Exception ex)
@@ -236,7 +233,10 @@ public partial class MainWindow
         return standalone;
     }
 
-    private async void SplitPdf_Click(object sender, RoutedEventArgs e)
+    private void SplitPdf_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Split PDF", () => SplitPdfAsync(sender, e));
+
+    private async Task SplitPdfAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("split");
         PdfEngine? eng = AcquireEngineForTool("Select PDF to Split", out bool isStandalone);
@@ -256,7 +256,7 @@ public partial class MainWindow
 
                 var folderDlg = new OpenFolderDialog { Title = "Choose Output Folder for Split PDFs" };
                 DialogPathMemory.ApplyOutputFolder(folderDlg, initDir);
-                if (folderDlg.ShowDialog(ctx.Dialog) != true) return false;
+                if (Outside.Choose(folderDlg, ctx.Dialog) != true) return false;
                 DialogPathMemory.RememberOutputFolder(folderDlg.FolderName);
 
                 string outDir = folderDlg.FolderName;
@@ -266,6 +266,8 @@ public partial class MainWindow
                 string rangeExpr = d.RangeExpression;
                 int pagesPerChunk = d.PagesPerChunk;
                 double maxMb = d.MaxSizeMb;
+                Func<byte[], byte[]> likeSource = ProtectedLike(eng);
+                if (IsProtected(eng)) maxMb *= 0.98; // the protection takes some room of its own
 
                 try
                 {
@@ -290,7 +292,7 @@ public partial class MainWindow
                                 ct.ThrowIfCancellationRequested();
                                 report($"Writing part {i + 1} of {parts.Count}...", 50 + (i * 50.0 / Math.Max(1, parts.Count)));
                                 string outPath = paths[i];
-                                PdfOperations.SaveAtomic(outPath, parts[i].Bytes);
+                                PdfOperations.SaveAtomic(outPath, likeSource(parts[i].Bytes));
                                 first ??= outPath;
                             }
                             return (parts.Count, first);
@@ -313,12 +315,10 @@ public partial class MainWindow
                     return false;
                 }
             };
-            if (!await ShowToolAsync(dlg, eng)) return;
-
-            if (splitFirstFile is not null)
-                PromptOpenExportedFile(splitFirstFile, "Split Complete", $"Created {Words.N(splitCount, "split PDF file")} in:\n{splitOutDir}", openInKoraKagaz: true);
-            else
-                MessageBox.Show(this, $"Created {Words.N(splitCount, "split PDF file")} in:\n{splitOutDir}", "Split Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+            TabDoc? tab = FindTabForEngine(eng);
+            if (!await ShowToolAsync(dlg, eng, saysItself: true)) return;
+            if (splitFirstFile is not null) NoteSaved(splitCount == 1 ? splitFirstFile : splitOutDir, "Split into " + Words.N(splitCount, "file"), "Saved in " + splitOutDir, tab, dlg, SplitPdf_Click, folderOnly: splitCount > 1);
+            else MessageBox.Show(this, "No file was made: these pages are not in the document.", "Split PDF", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
@@ -326,7 +326,10 @@ public partial class MainWindow
         }
     }
 
-    private async void CompressPdf_Click(object sender, RoutedEventArgs e)
+    private void CompressPdf_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Compress PDF", () => CompressPdfAsync(sender, e));
+
+    private async Task CompressPdfAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("compress");
         PdfEngine? eng = AcquireEngineForTool("Select PDF to Compress", out bool isStandalone);
@@ -350,6 +353,7 @@ public partial class MainWindow
             CompressResult? compressResult = null;
             string compressOutPath = string.Empty;
             string compressExtraNote = string.Empty;
+            bool compressMissed = false;
             var dlg = new CompressDialog(eng.FileName, eng.FileLength, eng, previewPageIdx) { Owner = this };
             dlg.ExecuteInDialogAsync = async (d, ctx) =>
             {
@@ -360,7 +364,7 @@ public partial class MainWindow
                     DefaultExt = ".pdf"
                 };
                 DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-                if (saveDlg.ShowDialog(ctx.Dialog) != true) return false;
+                if (Outside.Choose(saveDlg, ctx.Dialog, eng) != true) return false;
                 DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
                 string outPath = saveDlg.FileName;
@@ -376,18 +380,10 @@ public partial class MainWindow
                     if (owSigned != MessageBoxResult.Yes) return false;
                 }
 
-                TabDoc? activeTab = isStandalone ? null : FindTabForEngine(eng);
-                bool conflictOther = _tabs.Any(t => !ReferenceEquals(t, activeTab) && string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
-                    || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
-                if (conflictOther)
-                {
-                    MessageBox.Show(ctx.Dialog, $"\"{Path.GetFileName(outPath)}\" is currently open in another tab or window.\n\nClose that tab first or choose a different filename.", "File Open Elsewhere", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return false;
-                }
 
                 string? pwd = eng.OpenedPassword;
-                bool wasEncrypted = eng.IsEncrypted;
-                uint origPerms = eng.DocumentPermissions;
+                Func<byte[], byte[]> likeSource = ProtectedLike(eng);
+                bool closed = IsProtected(eng);
                 CompressPreset preset = d.SelectedPreset;
                 double targetMb = d.TargetSizeMb;
 
@@ -406,8 +402,9 @@ public partial class MainWindow
                             CompressResult r;
                             if (preset == CompressPreset.TargetSizeMb)
                             {
-                                long capBytes = (long)Math.Round(targetMb * 1024.0 * 1024.0);
+                                long capBytes = (long)Math.Round(targetMb * 1024.0 * 1024.0 * (closed ? 0.98 : 1)); // the protection takes some room of its own
                                 TargetCompressResult tr = PdfOperations.CompressToTargetSize(srcBytes, pwd, capBytes, minReadableDpi: 96, allowRasterFallback: true, progress: prog, ct: ct);
+                                compressMissed = !tr.MetTarget;
                                 extraNote = tr.MetTarget
                                     ? $"\nBelow {targetMb:0.##} MB, " + (tr.AppliedDpi == 0 ? "nothing in it looks different." : $"text stays text, pictures have {tr.AppliedDpi} DPI.")
                                     : $"\n{targetMb:0.##} MB cannot be reached without making the text unreadable. This is the smallest good version.";
@@ -426,24 +423,8 @@ public partial class MainWindow
                             }
                             ct.ThrowIfCancellationRequested();
 
-                            byte[] finalOut = r.Bytes;
-                            if (wasEncrypted)
-                            {
-                                var (outStillEnc, _) = PdfOperations.InspectPdfSecurity(finalOut, pwd);
-                                if (!outStillEnc && PdfProtectionCopy.Remember(srcBytes, pwd) is { } like && PdfProtectionCopy.Apply(finalOut, like, pwd) is { } same)
-                                {
-                                    finalOut = same;
-                                    r = new CompressResult(finalOut, r.OriginalBytes, finalOut.LongLength);
-                                }
-                                else if (!outStillEnc && !string.IsNullOrEmpty(pwd))
-                                {
-                                    bool allowPrint = (origPerms & 0x0004u) != 0;
-                                    bool allowCopy = (origPerms & 0x0010u) != 0;
-                                    bool allowModify = (origPerms & 0x0008u) != 0;
-                                    finalOut = PdfOperations.Protect(finalOut, null, pwd, pwd, allowPrint, allowCopy, allowModify);
-                                    r = new CompressResult(finalOut, r.OriginalBytes, finalOut.LongLength);
-                                }
-                            }
+                            byte[] finalOut = likeSource(r.Bytes);
+                            r = new CompressResult(finalOut, r.OriginalBytes, finalOut.LongLength);
 
                             report("Saving compressed PDF...", 98);
                             PdfOperations.SaveAtomic(outPath, finalOut);
@@ -468,16 +449,13 @@ public partial class MainWindow
                     return false;
                 }
             };
-            if (!await ShowToolAsync(dlg, eng) || compressResult is null) return;
+            TabDoc? tab = FindTabForEngine(eng);
+            if (!await ShowToolAsync(dlg, eng, saysItself: true) || compressResult is null) return;
+            ShowNewContent(compressOutPath, eng.OpenedPassword);
 
-            double origKb = compressResult.OriginalBytes / 1024.0;
-            double compKb = compressResult.CompressedBytes / 1024.0;
-            double pct = compressResult.OriginalBytes > 0 ? Math.Max(0.0, (1.0 - (double)compressResult.CompressedBytes / compressResult.OriginalBytes) * 100.0) : 0.0;
-            string changeNote = compressResult.CompressedBytes >= compressResult.OriginalBytes
-                ? "Already well-optimized — kept original file to prevent size inflation."
-                : $"Saved: {pct:0.0}% ({(compressResult.OriginalBytes - compressResult.CompressedBytes) / 1024.0:0.0} KB smaller)";
-            string summary = $"Original: {PdfOperations.FormatSizeShort(compressResult.OriginalBytes)} ({origKb:0.0} KB)\nOutput: {PdfOperations.FormatSizeShort(compressResult.CompressedBytes)} ({compKb:0.0} KB)\n{changeNote}{compressExtraNote}";
-            PromptOpenExportedFile(compressOutPath, "Compression Complete", summary, openInKoraKagaz: true);
+            bool smaller = compressResult.CompressedBytes < compressResult.OriginalBytes;
+            NoteSaved(compressOutPath, smaller ? $"Compressed, {(1.0 - (double)compressResult.CompressedBytes / compressResult.OriginalBytes) * 100:0}% smaller" : "Already as small as it gets",
+                $"{PdfOperations.FormatSizeShort(compressResult.OriginalBytes)} → {PdfOperations.FormatSizeShort(compressResult.CompressedBytes)}{compressExtraNote.Replace("\n", " · ")}", tab, dlg, CompressPdf_Click, stays: compressMissed);
         }
         finally
         {
@@ -505,18 +483,10 @@ public partial class MainWindow
                 DefaultExt = ".pdf"
             };
             DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-            if (saveDlg.ShowDialog(this) != true) return;
+            if (Outside.Choose(saveDlg, this, eng) != true) return;
             DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
             string outPath = saveDlg.FileName;
-            TabDoc? activeTab = FindTabForEngine(eng);
-            bool conflictOther = _tabs.Any(t => !ReferenceEquals(t, activeTab) && string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
-                || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
-            if (conflictOther)
-            {
-                MessageBox.Show(this, $"\"{Path.GetFileName(outPath)}\" is currently open in another tab or window.\n\nClose that tab first or choose a different filename.", "File Open Elsewhere", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
 
             string? pwd = eng.OpenedPassword;
             string userPwd = dlg.UserPassword, ownerPwd = dlg.OwnerPassword;
@@ -532,16 +502,11 @@ public partial class MainWindow
                 PdfOperations.SaveAtomic(outPath, outBytes);
                 return true;
             });
+            string signedNote = SignatureNote(eng);
+            ShowNewContent(outPath, unlock ? null : string.IsNullOrEmpty(userPwd) ? ownerPwd : userPwd);
 
-            MessageBox.Show(
-                this,
-                unlock ? "Saved unlocked PDF copy." : "Saved AES-256 encrypted PDF.",
-                "PDF Security",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
-
-            if (unlock)
-                OpenPdfFile(outPath);
+            ShowToolNote(unlock ? "Saved without a password" : "Saved with a password", Path.GetFileName(outPath) + "." + signedNote, stays: signedNote.Length > 0, null,
+                ("Show in folder", () => ShowInFolder(outPath)), ("Open", () => OpenMade(outPath, true)));
         }
         catch (OperationCanceledException) { /* Expected cancellation */ }
         catch (Exception ex)
@@ -629,30 +594,32 @@ public partial class MainWindow
         {
             PdfEngine? eng = Settled(_activeView);
             if (eng is null) return;
-            int annotCount = _activeView.AnnotationCount;
-            if (annotCount == 0)
+            // Asked of the document itself: the page view reads them in the background and may not be ready yet
+            var (annotCount, fieldCount) = await Task.Run(() => (eng.ReadAllAnnotations().Count, eng.ReadFormFields().Count));
+            if (annotCount + fieldCount == 0)
             {
-                MessageBox.Show(this, "This document has no interactive annotations to flatten.", "Flatten Annotations", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "This document has no notes, drawings or form fields.", "Make Notes and Forms Permanent", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
+            string what = string.Join(" and ", new[] { annotCount > 0 ? Words.N(annotCount, "note") : "", fieldCount > 0 ? Words.N(fieldCount, "form field") : "" }.Where(s => s.Length > 0));
 
             if (MessageBox.Show(
                     this,
-                    $"Flatten {Words.N(annotCount, "interactive annotation")} permanently into the page content?\n\nHighlights, notes, stamps, drawings, and images will remain visible but can no longer be moved or deleted (Ctrl+Z can undo before saving).",
-                    "Flatten Annotations",
+                    $"Make {what} a fixed part of the pages?\n\nEverything stays visible, but can no longer be moved, filled in or deleted. Ctrl+Z takes it back until you save.",
+                    "Make Notes and Forms Permanent",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question) != MessageBoxResult.Yes)
                 return;
 
             string? pwd = eng.OpenedPassword;
-            byte[] flattened = await RunBusyTaskAsync("Flattening annotations...", ct => PdfOperations.FlattenAnnotations(eng.RawBytes, pwd, ct: ct));
-            if (ApplyEditToView(_activeView, flattened, expectedEngine: eng, actionLabel: "Flatten Annotations"))
-                _activeView.ShowToast($"{annotCount} notes are now part of the page — Ctrl+S to save");
+            byte[] flattened = await RunBusyTaskAsync("Making notes and forms permanent...", ct => PdfOperations.FlattenAnnotations(eng.RawBytes, pwd, ct: ct));
+            if (ApplyEditToView(_activeView, flattened, expectedEngine: eng, actionLabel: "Make Notes and Forms Permanent"))
+                _activeView.ShowToast($"{what} {(annotCount + fieldCount == 1 ? "is" : "are")} now part of the page — Ctrl+S to save");
         }
         catch (OperationCanceledException) { /* Expected cancellation */ }
         catch (Exception ex)
         {
-            ReportAsyncEventFailure("PagePrep", "Flatten Annotations", ex);
+            ReportAsyncEventFailure("PagePrep", "Make Notes and Forms Permanent", ex);
         }
     }
 
@@ -685,7 +652,10 @@ public partial class MainWindow
         }
     }
 
-    private async void NormalizeDeskew_Click(object sender, RoutedEventArgs e)
+    private void NormalizeDeskew_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Straighten Scans", () => NormalizeDeskewAsync(sender, e));
+
+    private async Task NormalizeDeskewAsync(object sender, RoutedEventArgs e)
     {
         if (!EnsureViewerActive() || _activeView.Engine is null) return;
         PdfEngine eng = Settled(_activeView)!;
@@ -718,9 +688,15 @@ public partial class MainWindow
                 return false;
             }
         };
+        TabDoc? tab = FindTabForEngine(eng);
         if (!await ShowToolAsync(dlg, eng, resultNotSaved: true) || normalizedBytes is null) return;
-        if (TakeResult(eng, fileName, normalizedBytes, "straightened"))
-            _activeView.ShowToast("Pages straightened — Ctrl+S to save");
+        if (tab is not null && ReferenceEquals(tab.Engine, eng) && normalizedBytes.AsSpan().SequenceEqual(eng.RawBytes))
+        {
+            NoteUnchanged("Nothing to straighten", $"The pages of {fileName} are in order already", tab, dlg, NormalizeDeskew_Click);
+            return;
+        }
+        if (TakeResult(eng, fileName, normalizedBytes, "straightened") && tab is not null)
+            NoteApplied(tab, "Pages straightened", $"In {fileName}, not saved yet", dlg, NormalizeDeskew_Click);
     }
 
     private void ManageLinks_Click(object sender, RoutedEventArgs e)
@@ -770,7 +746,10 @@ public partial class MainWindow
         MessageBox.Show(this, $"{outcome}.\n\n{string.Join("\n", problems.Take(15))}{more}", title, MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
-    private async void OfficeToPdf_Click(object sender, RoutedEventArgs e)
+    private void OfficeToPdf_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Office to PDF", () => OfficeToPdfAsync(sender, e));
+
+    private async Task OfficeToPdfAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("office_to_pdf");
         var dlg = new OfficeToPdfDialog { Owner = this };
@@ -780,6 +759,8 @@ public partial class MainWindow
         {
             foreach (string pdfPath in dlg.GeneratedPdfPaths.Take(5))
                 if (File.Exists(pdfPath)) OpenPdfFile(pdfPath);
+            if (dlg.GeneratedPdfPaths.Count > 5)
+                ShowToolNote($"{dlg.GeneratedPdfPaths.Count} PDFs made", $"The first 5 are open. All of them are in {Path.GetDirectoryName(dlg.GeneratedPdfPaths[0])}", stays: false, null, ("Open folder", () => Outside.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{Path.GetDirectoryName(dlg.GeneratedPdfPaths[0])}\"") { UseShellExecute = true })));
         }
     }
 
@@ -875,7 +856,7 @@ public partial class MainWindow
         if (!SessionRecoveryStore.Enabled) SessionRecoveryStore.PurgeAll();
         PrimaryView.TrimMemoryCaches();
         if (_splitEnabled) SplitView.TrimMemoryCaches();
-        PersistAppPreferencesNow();
+        bool kept = PersistAppPreferencesNow();
         SyncToolbar();
 
         if (dlg.ReplayFirstRunRequested)
@@ -910,14 +891,16 @@ public partial class MainWindow
         }
         else
         {
-            _activeView.ShowToast("Settings saved");
+            if (kept) _activeView.ShowToast("Settings saved");
+            else SayFailed("Settings could not be stored", "They are used now, but will be gone after you close the app. The disk may be full.");
         }
     }
 
     private void EnginesAndDependencies_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new EnginesAndDependenciesDialog(DependencyUpdaterService.LastReport) { Owner = this };
+        var dlg = new EnginesAndDependenciesDialog { Owner = this };
         dlg.ShowDialog();
+        NoteParts(DependencyUpdaterService.InspectLocal());
         SyncToolbar();
     }
 
@@ -983,24 +966,41 @@ public partial class MainWindow
             HighClaritySupersampling: _uxState.HighClaritySupersampling);
     }
 
-    private void PersistAppPreferencesNow()
+    /// <summary>False when the settings could not be written.</summary>
+    private bool PersistAppPreferencesNow() => !_persistWindowState || _isClosed || IsFullScreen || WindowStateStore.Save(StateToKeep());
+
+    /// <summary>
+    /// Says that a new version waits or that a part needs attention: a button on the home screen and one in the bar below the pages.
+    /// Never a window of its own, because at the start somebody wants to read a document.
+    /// </summary>
+    internal void UpdateStatusUpdateBadge(AppUpdateCheckResult? res)
     {
-        if (!_persistWindowState || _isClosed || IsFullScreen) return;
-        WindowStateStore.Save(StateToKeep());
+        string? note = res is { IsUpdateAvailable: true, LatestRelease: AppReleaseInfo rel } && !AppUpdaterService.IsVersionSkipped(rel.Version) ? $"Update to {rel.Version}" : null;
+        _noteIsParts = note is null && _partsToLookAt is not null;
+        if (_noteIsParts) note = _partsToLookAt!.HasRequiredIssue ? "A part is missing" : "Update for a part";
+        string tip = _noteIsParts ? _partsToLookAt!.Summary : "A new version of KoraKagaz is there. See what changed and install it when it suits you.";
+        StatusUpdateBadgeText.Text = note ?? "";
+        HomeNoteBtn.Content = note;
+        StatusUpdateBadgeBtn.ToolTip = HomeNoteBtn.ToolTip = tip;
+        System.Windows.Automation.AutomationProperties.SetName(StatusUpdateBadgeBtn, note ?? "");
+        StatusUpdateBadgeBtn.Visibility = HomeNoteBtn.Visibility = note is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void UpdateStatusUpdateBadge(AppUpdateCheckResult? res)
+    private DependencyCheckReport? _partsToLookAt;
+    private bool _noteIsParts;
+
+    private void HomeNote_Click(object sender, RoutedEventArgs e)
     {
-        if (StatusUpdateBadgeBtn is null || StatusUpdateBadgeText is null) return;
-        if (res is { IsUpdateAvailable: true, LatestRelease: AppReleaseInfo rel } && !AppUpdaterService.IsVersionSkipped(rel.Version))
-        {
-            StatusUpdateBadgeText.Text = $"Update v{rel.Version}";
-            StatusUpdateBadgeBtn.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            StatusUpdateBadgeBtn.Visibility = Visibility.Collapsed;
-        }
+        if (!_noteIsParts) { CheckForAppUpdates_Click(sender, e); return; }
+        new EnginesAndDependenciesDialog(_partsToLookAt) { Owner = this }.ShowDialog();
+        NoteParts(DependencyUpdaterService.InspectLocal());
+        SyncToolbar();
+    }
+
+    internal void NoteParts(DependencyCheckReport report)
+    {
+        _partsToLookAt = report.HasAnyUpdate ? report : null;
+        UpdateStatusUpdateBadge(_cachedAppUpdateResult);
     }
 
     private void CheckForAppUpdates_Click(object sender, RoutedEventArgs e)
@@ -1010,7 +1010,7 @@ public partial class MainWindow
             _cachedAppUpdateResult is { IsUpdateAvailable: true } ? _cachedAppUpdateResult : null,
             autoCheckOnOpen: autoCheck,
             confirmBeforeInstall: ConfirmSafeShutdownForUpdate,
-            onPreferencesChanged: PersistAppPreferencesNow)
+            onPreferencesChanged: () => PersistAppPreferencesNow())
         {
             Owner = this
         };
@@ -1034,9 +1034,6 @@ public partial class MainWindow
         }
         _ = RunBackgroundAppUpdateCheckAsync(isInitialStartup: true);
     }
-
-    private bool IsWindowActivelyFocusedForModalPrompt()
-        => !_isClosed && IsLoaded && IsVisible && IsActive && WindowState != WindowState.Minimized;
 
     private async Task RunBackgroundAppUpdateCheckAsync(bool isInitialStartup)
     {
@@ -1063,25 +1060,6 @@ public partial class MainWindow
             if (_isClosed || !IsLoaded) return;
 
             UpdateStatusUpdateBadge(res);
-            // Zero-blink hygiene: never open a modal dialog when KoraKagaz is inactive/minimized in the background
-            // (Windows flashes the taskbar button whenever an inactive window spawns a modal dialog).
-            if (!_appUpdatePromptShown && !AppUpdaterService.IsVersionSkipped(res.LatestRelease.Version) && IsWindowActivelyFocusedForModalPrompt())
-            {
-                _appUpdatePromptShown = true;
-                var dlg = new AppUpdateDialog(
-                    res,
-                    autoCheckOnOpen: false,
-                    confirmBeforeInstall: ConfirmSafeShutdownForUpdate,
-                    onPreferencesChanged: PersistAppPreferencesNow)
-                {
-                    Owner = this
-                };
-                dlg.ShowDialog();
-                if (dlg.LatestCheckResult is not null)
-                    _cachedAppUpdateResult = dlg.LatestCheckResult;
-                PersistAppPreferencesNow();
-                UpdateStatusUpdateBadge(_cachedAppUpdateResult);
-            }
         }
         catch (Exception ex)
         {
@@ -1111,23 +1089,8 @@ public partial class MainWindow
 
             // 1. Instant local check on every startup (always offline)
             DependencyCheckReport local = await Task.Run(() => DependencyUpdaterService.InspectLocal());
-            if (local.HasRequiredIssue && !_depCheckPromptShown && IsWindowActivelyFocusedForModalPrompt())
-            {
-                _depCheckPromptShown = true;
-                MessageBoxResult res = MessageBox.Show(
-                    this,
-                    $"KoraKagaz detected a missing or outdated required dependency:\n\n{local.Summary}\n\nOpen Engines & Dependency Updater now to install or update it?",
-                    "Dependency Update Required",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
-                if (res == MessageBoxResult.Yes)
-                {
-                    var dlg = new EnginesAndDependenciesDialog(local) { Owner = this };
-                    dlg.ShowDialog();
-                    SyncToolbar();
-                }
-                return;
-            }
+            if (_isClosed) return;
+            if (local.HasRequiredIssue) { NoteParts(local); return; }
 
             // 2. Scheduled periodic check (default every 7 days, respects AutoCheckEnabled & Strict Offline mode)
             if (!DependencyUpdaterService.ShouldRunPeriodicCheck(
@@ -1140,22 +1103,7 @@ public partial class MainWindow
             }
 
             DependencyCheckReport online = await DependencyUpdaterService.CheckForUpdatesAsync(allowOnlineCatalog: true);
-            if (online.HasAnyUpdate && !_depCheckPromptShown && IsWindowActivelyFocusedForModalPrompt())
-            {
-                _depCheckPromptShown = true;
-                MessageBoxResult res = MessageBox.Show(
-                    this,
-                    $"{online.Summary}\n\nWould you like to open Engines & Dependency Updater to review versions and install updates?",
-                    "Dependency Updates Available",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Information);
-                if (res == MessageBoxResult.Yes)
-                {
-                    var dlg = new EnginesAndDependenciesDialog(online) { Owner = this };
-                    dlg.ShowDialog();
-                    SyncToolbar();
-                }
-            }
+            if (!_isClosed) NoteParts(online);
         }
         catch (Exception ex)
         {
@@ -1171,7 +1119,7 @@ public partial class MainWindow
         List<RecoveryEntry> entries = SessionRecoveryStore.LoadOrphanedEntries();
         if (entries.Count == 0) return;
 
-        string names = string.Join("\n", entries.Take(5).Select(e => $"• {e.FileName} (saved {WindowsDateTime.FormatDateTime(e.SavedUtc.ToLocalTime())})"));
+        string names = string.Join("\n", entries.Take(5).Select(e => $"• {e.FileName} (saved {WindowsDateTime.FormatDateTime(e.SavedUtc.ToLocalTime())})")) + (entries.Count > 5 ? $"\nand {entries.Count - 5} more" : "");
         MessageBoxResult res = MessageBox.Show(
             this,
             $"KoraKagaz found {Words.N(entries.Count, "unsaved document")} from a previous unexpected shutdown:\n\n{names}\n\nRecover them now?",
@@ -1277,7 +1225,7 @@ public partial class MainWindow
             (int files, int scripts) = await RunBusyTaskAsync("Looking for hidden data...", () =>
             {
                 try { return PdfComposer.CountHidden(PdfComposer.Prepare(eng.RawBytes, eng.OpenedPassword)); }
-                catch (InvalidDataException) { return (0, 0); }
+                catch (InvalidDataException) { return (-1, -1); }
             });
             if (!ReferenceEquals(_activeView.Engine, eng)) return;
             var dlg = new SanitizeDialog(eng.FileName, meta, _activeView.AnnotationCount, bookmarkCount, files, scripts) { Owner = this };
@@ -1372,17 +1320,23 @@ public partial class MainWindow
 
         try
         {
-            (byte[] scrubbed, string pageNote, List<string> remainingLeaks, List<string> leakLocations) = await RunBusyTaskAsync($"Applying {Words.N(regions.Count, "permanent redaction")}...", ct =>
+            (byte[] scrubbed, string pageNote, List<string> remainingLeaks, List<string> leakLocations, string notChecked) = await RunBusyTaskAsync($"Applying {Words.N(regions.Count, "permanent redaction")}...", ct =>
             {
                 PdfRedaction.RedactionResult done = PdfRedaction.Redact(eng.RawBytes, pwd, regions, ct: ct, terms: burnedTerms);
                 byte[] s = done.Pdf;
                 ct.ThrowIfCancellationRequested();
-                List<string> leaks = PdfRedaction.VerifyRedactedPdfLeaksDetailed(s, null, burnedTerms, out List<string> locs);
-                return (s, done.Note, leaks, locs);
+                try
+                {
+                    List<string> leaks = PdfRedaction.VerifyRedactedPdfLeaksDetailed(s, null, burnedTerms, out List<string> locs);
+                    return (s, done.Note, leaks, locs, "");
+                }
+                catch (PdfRedaction.NotCheckedException ex) { return (s, done.Note, new List<string>(), new List<string>(), ex.Message); }
             });
 
             if (!ApplyEditToView(_activeView, scrubbed, expectedEngine: eng, actionLabel: "Permanent Redaction")) return;
-            if (remainingLeaks.Count > 0)
+            if (notChecked.Length > 0)
+                MessageBox.Show(this, $"{Words.N(regions.Count, "redaction")} applied for good. {pageNote}\n\n{notChecked}\n\nLook through those yourself before you share the file, or use Remove Hidden Data.", "Redaction Not Fully Checked", MessageBoxButton.OK, MessageBoxImage.Warning);
+            else if (remainingLeaks.Count > 0)
             {
                 string whereText = leakLocations.Count > 0
                     ? $"\n\nDetected in: {string.Join(", ", leakLocations.Take(8))}{(leakLocations.Count > 8 ? $" (+{leakLocations.Count - 8} more)" : "")}"
@@ -1440,10 +1394,10 @@ public partial class MainWindow
         }
 
         bool ownsReturnedCert = initialOptions is null || !ReferenceEquals(dlg.ResultOptions.Certificate, initialOptions.Certificate);
-        ExecuteSignPdf(targetView, dlg.ResultOptions, disposeCertOnFinish: ownsReturnedCert);
+        RunUiAction("DSC", "Signing", () => ExecuteSignPdfAsync(targetView, dlg.ResultOptions, disposeCertOnFinish: ownsReturnedCert));
     }
 
-    private void ExecuteSignPdf(PdfViewControl view, SignatureOptions opts, bool disposeCertOnFinish = false)
+    private async Task ExecuteSignPdfAsync(PdfViewControl view, SignatureOptions opts, bool disposeCertOnFinish = false)
     {
         PdfEngine? eng = Settled(view);
         if (eng is null)
@@ -1459,7 +1413,7 @@ public partial class MainWindow
             DefaultExt = ".pdf"
         };
         DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-        if (saveDlg.ShowDialog(this) != true)
+        if (Outside.Choose(saveDlg, this, eng) != true)
         {
             if (disposeCertOnFinish) { try { opts.Certificate.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ } }
             return;
@@ -1467,26 +1421,26 @@ public partial class MainWindow
         DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
         string outPath = saveDlg.FileName;
-        TabDoc? activeTab = FindTabForEngine(eng);
-        bool conflictOther = _tabs.Any(t => !ReferenceEquals(t, activeTab) && string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
-            || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
-        if (conflictOther)
-        {
-            if (disposeCertOnFinish) { try { opts.Certificate.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ } }
-            MessageBox.Show(this, $"\"{Path.GetFileName(outPath)}\" is currently open in another tab or window.\n\nClose that tab first or choose a different filename.", "File Open Elsewhere", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
 
         bool succeeded = false;
-        BeginTaskProgress((opts.IncludeTimestamp || opts.EmbedLtvDss) ? "Applying digital signature (RFC 3161 TSA & LTV)..." : "Applying digital signature...");
-        Mouse.OverrideCursor = Cursors.Wait;
+        string? missing = null;
         try
         {
-            byte[] srcBytes = (eng.HasOpenFileLock && string.Equals(outPath, eng.FilePath, StringComparison.OrdinalIgnoreCase))
-                ? eng.DetachFileStreamForOverwrite()
-                : eng.RawBytes;
-            // Keep on UI thread so Windows USB DSC token PIN dialog attaches cleanly to the main window.
-            byte[] signedBytes = PdfSignatureService.SignPdf(srcBytes, eng.OpenedPassword, opts);
+            byte[] srcBytes = eng.RawBytes;
+            PdfSignatureService.LtvValidationBundle? proofs = opts.EmbedLtvDss
+                ? await RunBusyTaskAsync("Asking the issuer of the certificate...", () => PdfSignatureService.GatherProofs(opts)) : null;
+            // On the app's own thread, so that the PIN window of a USB token opens in front of the app
+            byte[] signedBytes = PdfSignatureService.SignHere(srcBytes, eng.OpenedPassword, opts, proofs, out int place);
+            bool stamped = false;
+            if (opts.IncludeTimestamp)
+                signedBytes = await RunBusyTaskAsync("Fetching the time stamp...", () => PdfSignatureService.WithTimeStamp(signedBytes, place, opts, out stamped));
+            missing = PdfSignatureService.MissingFrom(opts, proofs, stamped);
+            if (_tabs.FirstOrDefault(t => string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase)) is { } open)
+            {
+                if (ReferenceEquals(open.Engine, eng) ? !ReferenceEquals(eng.RawBytes, srcBytes) : string.Equals(eng.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The document was changed while it was being signed. Nothing was saved. Sign it again.");
+                if (open.Engine.HasOpenFileLock) open.Engine.DetachFileStreamForOverwrite();
+            }
             PdfOperations.SaveAtomic(outPath, signedBytes);
             succeeded = true;
         }
@@ -1497,15 +1451,15 @@ public partial class MainWindow
         }
         finally
         {
-            EndTaskProgress();
             if (disposeCertOnFinish) { try { opts.Certificate.Dispose(); } catch (Exception) { /* Best-effort resource teardown */ } }
         }
 
-        if (succeeded)
+        if (succeeded && !_isClosed)
         {
             view.CancelSignaturePlacement();
-            MessageBox.Show(this, $"Digitally signed PDF saved to:\n{outPath}", "Digital Signature Applied", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowNewContent(outPath, eng.OpenedPassword);
             OpenPdfFile(outPath);
+            ShowToolNote(missing is null ? "Signed" : "Signed, but something is missing", $"Saved as {Path.GetFileName(outPath)}. {missing ?? "Any change after this breaks the signature."}", stays: missing is not null, null, ("Show in folder", () => ShowInFolder(outPath)));
         }
     }
 
@@ -1557,7 +1511,10 @@ public partial class MainWindow
         }
     }
 
-    private async void OcrPdf_Click(object sender, RoutedEventArgs e)
+    private void OcrPdf_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Recognise Text", () => OcrPdfAsync(sender, e));
+
+    private async Task OcrPdfAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("ocr");
         PdfEngine? eng = AcquireEngineForTool("Select PDF for Offline OCR", out bool isStandalone);
@@ -1621,13 +1578,15 @@ public partial class MainWindow
                     return false;
                 }
             };
-            if (!await ShowToolAsync(dlg, eng, resultNotSaved: true)) return;
+            TabDoc? tab = FindTabForEngine(eng);
+            // Text alone, and a file that is not open, need a place to be saved
+            if (!await ShowToolAsync(dlg, eng, resultNotSaved: true, asksFirst: () => ocrSearchable ? isStandalone && ocrCountResult > 0 : !string.IsNullOrWhiteSpace(ocrTextResult))) return;
 
             if (ocrSearchable)
             {
                 if (ocrCountResult == 0 || ocrPdfResult is null)
                 {
-                    MessageBox.Show(this, "No pages required OCR (selected pages already contain selectable text or had no recognizable text).", "OCR", MessageBoxButton.OK, MessageBoxImage.Information);
+                    NoteUnchanged("No text recognised", "These pages have real text already, or no letters were found", tab, dlg, OcrPdf_Click);
                     return;
                 }
 
@@ -1640,16 +1599,17 @@ public partial class MainWindow
                         DefaultExt = ".pdf"
                     };
                     DialogPathMemory.ApplySaveDirectory(savePdf, eng.FilePath);
-                    if (savePdf.ShowDialog(this) != true) return;
+                    if (Outside.Choose(savePdf, this) != true) return;
                     DialogPathMemory.RememberSavePath(savePdf.FileName);
                     PdfOperations.SaveAtomic(savePdf.FileName, ocrPdfResult);
-                    PromptOpenExportedFile(savePdf.FileName, "OCR Complete", $"Embedded invisible searchable OCR text on {Words.N(ocrCountResult, "page")} and saved to:\n{savePdf.FileName}{DoubtHint(ocrDoubts.Count)}", openInKoraKagaz: true);
+                    NoteSaved(savePdf.FileName, "Text recognised", $"On {Words.N(ocrCountResult, "page")}{DoubtHint(ocrDoubts.Count)}", null, dlg, OcrPdf_Click, stays: ocrDoubts.Count > 0);
                 }
                 else if (TakeResult(eng, fileName, ocrPdfResult, "text recognised"))
                 {
-                    MessageBox.Show(this, $"Embedded invisible searchable OCR text on {Words.N(ocrCountResult, "page")} (including embedded scanned images on hybrid pages). You can now select, copy, and Ctrl+F search.{DoubtHint(ocrDoubts.Count)}\n\nPress Ctrl+S to save.", "OCR Complete", MessageBoxButton.OK, MessageBoxImage.Information);
-                    if (ocrDoubts.Count > 0)
+                    if (tab is null) return;
+                    void Compare()
                     {
+                        if (!GoToTab(tab)) return;
                         PdfViewControl view = _activeView;
                         PdfEngine? shown = view.Engine;
                         // Another document or a later change may have moved the pages; then the places no longer hold.
@@ -1659,11 +1619,18 @@ public partial class MainWindow
                             else view.ShowToast("The document has changed since the text was recognised");
                         }) { Owner = this }.Show();
                     }
+                    NoteApplied(tab, "Text recognised", $"On {Words.N(ocrCountResult, "page")} of {fileName}, not saved yet{DoubtHint(ocrDoubts.Count)}", dlg, OcrPdf_Click,
+                        stays: ocrDoubts.Count > 0, more: ocrDoubts.Count > 0 ? ("Compare numbers", Compare) : null);
                 }
             }
             else
             {
                 string text = ocrTextResult ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    NoteUnchanged("No text recognised", "No letters were found on these pages", tab, dlg, OcrPdf_Click);
+                    return;
+                }
                 var saveDlg = new SaveFileDialog
                 {
                     Filter = "Text File (*.txt)|*.txt",
@@ -1671,12 +1638,13 @@ public partial class MainWindow
                     DefaultExt = ".txt"
                 };
                 DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-                if (saveDlg.ShowDialog(this) == true)
+                if (Outside.Choose(saveDlg, this) == true)
                 {
                     DialogPathMemory.RememberSavePath(saveDlg.FileName);
-                    SafeFile.WriteText(saveDlg.FileName, text, System.Text.Encoding.UTF8, allowEmpty: true);
+                    SafeFile.WriteText(saveDlg.FileName, text, System.Text.Encoding.UTF8);
+                    NoteSaved(saveDlg.FileName, "Text recognised", $"Saved as {Path.GetFileName(saveDlg.FileName)}", tab, dlg, OcrPdf_Click, openHere: false);
                 }
-                else if (!string.IsNullOrWhiteSpace(text))
+                else
                 {
                     if (PdfViewControl.TrySetClipboardText(text))
                         MessageBox.Show(this, $"Copied {text.Length} recognized characters to clipboard.", "OCR Complete", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1692,15 +1660,20 @@ public partial class MainWindow
     }
 
     private static string DoubtHint(int count) =>
-        count == 0 ? "" : $"\n\n{count} number{(count == 1 ? "" : "s")} should be compared with the page.";
+        count == 0 ? "" : $". {count} number{(count == 1 ? "" : "s")} should be compared with the page";
 
-    private async void ExportWord_Click(object sender, RoutedEventArgs e)
+    private void ExportWord_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Export to Word", () => ExportWordAsync(sender, e));
+
+    private async Task ExportWordAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("word");
         PdfEngine? eng = Settled(_activeView);
         if (eng is null) return;
 
         string? wordOutPath = null;
+        var stayed = new HashSet<int>();
+        bool recognised = false;
         var dlg = new ExportOfficeDialog(eng.FileName, eng.PageCount, isExcel: false, eng) { Owner = this };
         dlg.ExecuteInDialogAsync = async (d, ctx) =>
         {
@@ -1711,7 +1684,7 @@ public partial class MainWindow
                 DefaultExt = ".docx"
             };
             DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-            if (saveDlg.ShowDialog(ctx.Dialog) != true) return false;
+            if (Outside.Choose(saveDlg, ctx.Dialog) != true) return false;
             DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
             string outPath = saveDlg.FileName;
@@ -1728,7 +1701,8 @@ public partial class MainWindow
                 {
                     var progress = new Progress<string>(msg => report(msg, null));
                     byte[] srcBytes = await Task.Run(() => eng.RawBytes, ct);
-                    await PdfConverterService.ExportToWordAsync(srcBytes, pwd, outPath, d.SelectedPages, d.UseOcrForScanned, d.TableStyle, progress, ct);
+                    stayed.Clear();
+                    await PdfConverterService.ExportToWordAsync(srcBytes, pwd, outPath, d.SelectedPages, recognised = d.UseOcrForScanned, d.TableStyle, progress, ct, stayed);
                     return true;
                 }, $"Converting {Words.N(d.SelectedPages.Count, "page")} to Word...");
                 wordOutPath = outPath;
@@ -1750,11 +1724,15 @@ public partial class MainWindow
                 PdfOcrService.DefaultLanguageTag = prevLangW;
             }
         };
-        if (!await ShowToolAsync(dlg, eng) || string.IsNullOrEmpty(wordOutPath)) return;
-        PromptOpenExportedFile(wordOutPath, "Export to Word Complete", $"Exported Word document:\n{wordOutPath}");
+        TabDoc? tab = FindTabForEngine(eng);
+        if (!await ShowToolAsync(dlg, eng, saysItself: true) || string.IsNullOrEmpty(wordOutPath)) return;
+        NoteSaved(wordOutPath, "Saved for Word", $"{Path.GetFileName(wordOutPath)}\n{PdfConverterService.AboutPictures(stayed.Count, recognised)}".Trim(), tab, dlg, ExportWord_Click, openHere: false);
     }
 
-    private async void ExportExcel_Click(object sender, RoutedEventArgs e)
+    private void ExportExcel_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Export to Excel", () => ExportExcelAsync(sender, e));
+
+    private async Task ExportExcelAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("excel");
         PdfEngine? eng = Settled(_activeView);
@@ -1771,7 +1749,7 @@ public partial class MainWindow
                 DefaultExt = ".xlsx"
             };
             DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-            if (saveDlg.ShowDialog(ctx.Dialog) != true) return false;
+            if (Outside.Choose(saveDlg, ctx.Dialog) != true) return false;
             DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
             string outPath = saveDlg.FileName;
@@ -1810,8 +1788,9 @@ public partial class MainWindow
                 PdfOcrService.DefaultLanguageTag = prevLangX;
             }
         };
-        if (!await ShowToolAsync(dlg, eng) || string.IsNullOrEmpty(excelOutPath)) return;
-        PromptOpenExportedFile(excelOutPath, "Export to Excel Complete", $"Exported Excel workbook:\n{excelOutPath}");
+        TabDoc? tab = FindTabForEngine(eng);
+        if (!await ShowToolAsync(dlg, eng, saysItself: true) || string.IsNullOrEmpty(excelOutPath)) return;
+        NoteSaved(excelOutPath, "Saved for Excel", Path.GetFileName(excelOutPath), tab, dlg, ExportExcel_Click, openHere: false);
     }
 
     private void ExportPowerPoint_Click(object sender, RoutedEventArgs e)
@@ -1823,7 +1802,10 @@ public partial class MainWindow
     private void ExportMarkdown_Click(object sender, RoutedEventArgs e)
         => RunExtendedExport(ExtendedExportKind.Markdown, "markdown", "Markdown Document (*.md)|*.md", ".md");
 
-    private async void RunExtendedExport(ExtendedExportKind kind, string usageKey, string filter, string ext)
+    private void RunExtendedExport(ExtendedExportKind kind, string usageKey, string filter, string ext)
+        => RunUiAction("Tools", "Export", () => RunExtendedExportAsync(kind, usageKey, filter, ext));
+
+    private async Task RunExtendedExportAsync(ExtendedExportKind kind, string usageKey, string filter, string ext)
     {
         ToolUsageStore.Record(usageKey);
         PdfEngine? eng = Settled(_activeView);
@@ -1831,6 +1813,8 @@ public partial class MainWindow
 
         string label = kind switch { ExtendedExportKind.PowerPoint => "PowerPoint", ExtendedExportKind.Html => "HTML", _ => "Markdown" };
         string? extOutPath = null;
+        var stayed = new HashSet<int>();
+        bool recognised = false;
         var dlg = new ExportExtendedDialog(eng.FileName, eng.PageCount, kind) { Owner = this };
         dlg.ExecuteInDialogAsync = async (d, ctx) =>
         {
@@ -1841,7 +1825,7 @@ public partial class MainWindow
                 DefaultExt = ext
             };
             DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-            if (saveDlg.ShowDialog(ctx.Dialog) != true) return false;
+            if (Outside.Choose(saveDlg, ctx.Dialog) != true) return false;
             DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
             string outPath = saveDlg.FileName;
@@ -1858,10 +1842,12 @@ public partial class MainWindow
                 {
                     var progress = new Progress<string>(msg => report(msg, null));
                     byte[] srcBytes = await Task.Run(() => eng.RawBytes, ct);
+                    stayed.Clear();
+                    recognised = d.UseOcrForScanned;
                     if (kind == ExtendedExportKind.PowerPoint)
-                        await PdfConverterService.ExportToPowerPointAsync(srcBytes, pwd, outPath, d.SelectedPages, d.UseOcrForScanned, progress, ct);
+                        await PdfConverterService.ExportToPowerPointAsync(srcBytes, pwd, outPath, d.SelectedPages, d.UseOcrForScanned, progress, ct, stayed);
                     else if (kind == ExtendedExportKind.Html)
-                        await PdfConverterService.ExportToHtmlAsync(srcBytes, pwd, outPath, d.SelectedPages, d.UseOcrForScanned, d.SecondaryOptionChecked, progress, ct);
+                        await PdfConverterService.ExportToHtmlAsync(srcBytes, pwd, outPath, d.SelectedPages, d.UseOcrForScanned, d.SecondaryOptionChecked, progress, ct, stayed);
                     else
                         await PdfConverterService.ExportToMarkdownAsync(srcBytes, pwd, outPath, d.SelectedPages, d.UseOcrForScanned, d.SecondaryOptionChecked, progress, ct);
                     return true;
@@ -1885,8 +1871,9 @@ public partial class MainWindow
                 PdfOcrService.DefaultLanguageTag = prevLang;
             }
         };
-        if (!await ShowToolAsync(dlg, eng) || string.IsNullOrEmpty(extOutPath)) return;
-        PromptOpenExportedFile(extOutPath, $"Export to {label} Complete", $"Exported {label} file:\n{extOutPath}");
+        TabDoc? tab = FindTabForEngine(eng);
+        if (!await ShowToolAsync(dlg, eng, saysItself: true) || string.IsNullOrEmpty(extOutPath)) return;
+        NoteSaved(extOutPath, $"Saved as {label}", $"{Path.GetFileName(extOutPath)}\n{PdfConverterService.AboutPictures(stayed.Count, recognised)}".Trim(), tab, dlg, (_, _) => RunExtendedExport(kind, usageKey, filter, ext), openHere: false);
     }
 
     private async void ConvertToPdfA_Click(object sender, RoutedEventArgs e)
@@ -1912,18 +1899,11 @@ public partial class MainWindow
                     DefaultExt = ".pdf"
                 };
                 DialogPathMemory.ApplySaveDirectory(saveDlg, eng.FilePath);
-                if (saveDlg.ShowDialog(ctx.Dialog) != true) return false;
+                if (Outside.Choose(saveDlg, ctx.Dialog, eng) != true) return false;
                 DialogPathMemory.RememberSavePath(saveDlg.FileName);
 
+                (PdfAConformance conformance, bool flatten) = (d.SelectedConformance, d.FlattenAnnotations); // the window may only be read here, not beside it
                 string outPath = saveDlg.FileName;
-                TabDoc? activeTab = FindTabForEngine(eng);
-                bool conflictOther = _tabs.Any(t => !ReferenceEquals(t, activeTab) && string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
-                    || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
-                if (conflictOther)
-                {
-                    MessageBox.Show(ctx.Dialog, $"\"{Path.GetFileName(outPath)}\" is currently open in another tab or window.\n\nClose that tab first or choose a different filename.", "File Open Elsewhere", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return false;
-                }
 
                 try
                 {
@@ -1934,14 +1914,14 @@ public partial class MainWindow
                     {
                         return await Task.Run(() =>
                         {
-                            report("Building ISO 19005 archival structure...", 35);
-                            byte[] pdfaBytes = PdfArchivalService.ConvertToPdfA(srcBytes, pwd, d.SelectedConformance, d.FlattenAnnotations, Path.GetFileNameWithoutExtension(eng.FileName), ct: ct);
+                            report("Making the PDF/A file...", 35);
+                            byte[] pdfaBytes = PdfArchivalService.ConvertToPdfA(srcBytes, pwd, conformance, flatten, Path.GetFileNameWithoutExtension(eng.FileName), ct: ct);
                             ct.ThrowIfCancellationRequested();
-                            report("Saving & validating PDF/A compliance...", 85);
+                            report("Saving and checking...", 85);
                             PdfOperations.SaveAtomic(outPath, pdfaBytes);
                             return PdfArchivalService.ValidatePdfA(pdfaBytes);
                         }, ct);
-                    }, "Converting document to PDF/A archival format...");
+                    }, "This can take a moment for long documents");
                     pdfaOutPath = outPath;
                     return true;
                 }
@@ -1957,48 +1937,17 @@ public partial class MainWindow
                     return false;
                 }
             };
-            if (!await ShowToolAsync(dlg, eng) || string.IsNullOrEmpty(pdfaOutPath) || pdfaVerified is null) return;
-            PromptOpenExportedFile(
-                pdfaOutPath,
-                "PDF/A Archival Conversion Complete",
-                $"Saved PDF/A archival copy:\n{pdfaOutPath}\n\nVerification: {pdfaVerified.Summary}",
-                openInKoraKagaz: true,
-                icon: pdfaVerified.IsCompliant ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            TabDoc? tab = FindTabForEngine(eng);
+            if (!await ShowToolAsync(dlg, eng, saysItself: true) || string.IsNullOrEmpty(pdfaOutPath) || pdfaVerified is null) return;
+            bool wasProtected = IsProtected(eng);
+            string signedNote = SignatureNote(eng);
+            ShowNewContent(pdfaOutPath, null);
+            NoteSaved(pdfaOutPath, pdfaVerified.IsCompliant ? "Saved as PDF/A" : "Saved, but not fully PDF/A", (pdfaVerified.IsCompliant ? $"{Path.GetFileName(pdfaOutPath)} keeps its look for many years ({pdfaVerified.DeclaredConformance})." : pdfaVerified.Summary) + (wasProtected ? " It opens without a password: PDF/A may not have one." : "") + signedNote, tab, dlg, ConvertToPdfA_Click, stays: !pdfaVerified.IsCompliant);
         }
         catch (OperationCanceledException) { /* Expected cancellation */ }
         catch (Exception ex)
         {
             ReportAsyncEventFailure("Archive", "Convert to PDF/A", ex);
-        }
-    }
-
-    private void PromptOpenExportedFile(
-        string outPath,
-        string title,
-        string summaryMessage,
-        bool openInKoraKagaz = false,
-        MessageBoxImage icon = MessageBoxImage.Information)
-    {
-        string question = openInKoraKagaz
-            ? $"{summaryMessage}\n\nOpen the saved PDF in KoraKagaz now?"
-            : $"{summaryMessage}\n\nOpen the exported file now?";
-        if (MessageBox.Show(this, question, title, MessageBoxButton.YesNo, icon) == MessageBoxResult.Yes && File.Exists(outPath))
-        {
-            if (openInKoraKagaz)
-            {
-                OpenPdfFile(outPath);
-            }
-            else
-            {
-                try
-                {
-                    Outside.Start(new System.Diagnostics.ProcessStartInfo(outPath) { UseShellExecute = true });
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.Warn("Convert", "Could not launch exported file", ex.Message);
-                }
-            }
         }
     }
 }

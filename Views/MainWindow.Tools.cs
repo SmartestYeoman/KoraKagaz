@@ -84,8 +84,7 @@ public partial class MainWindow
                 var rows = new List<(AppTool, Button)>();
                 foreach (AppTool tool in group)
                 {
-                    Button row = ToolRow(tool.Icon, tool.Name, tool.What, "KoraKagazInk2Brush", tool.Open, tool.Keys);
-                    row.Tag = tool.NeedsPdf;
+                    Button row = ToolRow(tool.Icon, tool.Name, tool.What, "KoraKagazInk2Brush", (_, _) => RunTool(tool), tool.Keys);
                     ToolsSidebarPanel.Children.Add(row);
                     rows.Add((tool, row));
                 }
@@ -96,7 +95,7 @@ public partial class MainWindow
         }
 
         string q = filter.Trim();
-        bool hasPdf = _activeView?.Engine is not null, any = false;
+        bool any = false;
         foreach (var (header, rows) in _toolGroups)
         {
             bool shown = false;
@@ -104,7 +103,6 @@ public partial class MainWindow
             {
                 bool fits = Fits(q, tool.Name, tool.What, tool.Words, tool.Group);
                 row.Visibility = fits ? Visibility.Visible : Visibility.Collapsed;
-                row.IsEnabled = hasPdf || !tool.NeedsPdf;
                 shown |= fits;
             }
             header.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
@@ -149,35 +147,89 @@ public partial class MainWindow
 
     // ----- Search with Ctrl+K -----
 
+    /// <summary>
+    /// Everything the app can do, for Ctrl+K. A tool that works on a PDF is there without one too and then asks for the file.
+    /// A new button needs a line here, or one in the list of the test CheckPaletteIsComplete that says where it is found.
+    /// </summary>
     internal List<PaletteEntry> BuildCommandPaletteEntries()
     {
         PdfEngine? pdf = _activeView?.Engine;
-        var list = Tools.Where(t => pdf is not null || !t.NeedsPdf)
-            .Select(t => new PaletteEntry(t.Group, t.Name, t.Words, t.Keys, () => t.Open(this, new RoutedEventArgs()), t.Icon, t.What)).ToList();
-        void Add(string group, string icon, string name, string words, string? keys, RoutedEventHandler open) => list.Add(new(group, name, words, keys, () => open(this, new RoutedEventArgs()), icon));
+        var list = Tools.Select(t => new PaletteEntry(t.Group, t.Name, t.Words, t.Keys, () => RunTool(t), t.Icon, t.What, t.Open.Method.Name)).ToList();
+        void Add(string group, string icon, string name, string words, string? keys, RoutedEventHandler open, bool needsPdf = false) =>
+            list.Add(new(group, name, words, keys, () => RunTool(name, needsPdf, open), icon, null, open.Method.Name));
+        // What looks at or changes the open page; without one there is nothing to ask for
+        void Page(string group, string icon, string name, string words, string? keys, string does, Action<PdfViewControl> act)
+        {
+            if (pdf is not null) list.Add(new(group, name, words, keys, () => { if (EnsureViewerActive()) act(_activeView!); }, icon, null, does));
+        }
+        void OnPage(string group, string icon, string name, string words, string? keys, RoutedEventHandler open) { if (pdf is not null) Add(group, icon, name, words, keys, open); }
 
         Add("File", "open", "Open a PDF", "browse file", "Ctrl+O", Open_Click);
-        if (pdf is not null)
+        OnPage("File", "save", "Save", "write", "Ctrl+S", Save_Click);
+        OnPage("File", "save", "Save a Copy", "save as another name place", "Ctrl+Shift+S", SaveCopy_Click);
+        Add("File", "print", "Print", "duplex booklet paper", "Ctrl+P", Print_Click, true);
+        OnPage("Edit", "undo", "Undo", "take back step", "Ctrl+Z", Undo_Click);
+        OnPage("Edit", "redo", "Redo", "step again", "Ctrl+Y", Redo_Click);
+
+        Add("Pages", "plus", "Insert Pages from Another PDF", "append add", null, InsertPages_Click, true);
+        Add("Pages", "export", "Save Some Pages as a New PDF", "extract subset", null, ExtractPages_Click, true);
+        Page("Pages", "rotate", "Turn This Page for Good", "rotate permanent", null, "SidebarRotatePage_Click", v => v.RotatePagePermanent(v.CurrentPage - 1, 90));
+        Page("Pages", "trash", "Delete This Page", "remove", "Ctrl+Del", "SidebarDeletePage_Click", v => v.DeleteCurrentPage());
+
+        Add("Convert", "export", "Export to Word (.docx)", "docx", null, ExportWord_Click, true);
+        Add("Convert", "export", "Export to Excel (.xlsx)", "xlsx", null, ExportExcel_Click, true);
+        Add("Convert", "export", "Export to PowerPoint (.pptx)", "slides", null, ExportPowerPoint_Click, true);
+        Add("Convert", "export", "Export to a Web Page (.html)", "html", null, ExportHtml_Click, true);
+        Add("Convert", "export", "Export to Markdown (.md)", "text", null, ExportMarkdown_Click, true);
+        Add("Convert", "image", "Export Pages as Pictures", "images png jpg", null, ExportPagesAsImages_Click, true);
+        Add("Convert", "archive", "Convert to PDF/A for Archives", "pdfa iso", null, ConvertToPdfA_Click, true);
+        Add("Convert", "table", "Copy a Table to Word", "snip", null, CopyTableToWordSnip_Click, true);
+
+        OnPage("Mark", "highlight", "Highlight the Selected Text", "marker yellow colour", "Ctrl+H", Highlight_Click);
+        Page("Mark", "markup", "Underline the Selected Text", "line under", null, "QuickUnderline_Click", v => v.AddTextMarkupSelection(PdfAnnotKind.Underline, Color.FromRgb(30, 136, 229)));
+        Page("Mark", "markup", "Strike Out the Selected Text", "strikethrough cross", null, "QuickStrikeout_Click", v => v.AddTextMarkupSelection(PdfAnnotKind.Strikeout, Color.FromRgb(229, 57, 53)));
+        Page("Edit", "close", "Delete the Selected Text", "remove words", "Del", "QuickDeleteText_Click", v => v.DeleteSelectedPdfText());
+        Add("Mark", "note", "Note on the Page", "sticky comment", "N", NoteMode_Click, true);
+        Add("Mark", "markup", "Show or Hide Drawing Tools", "markup highlight ink colour width", "M", MarkupBar_Click, true);
+        foreach (var (name, icon, words, keys, does, mode) in new (string, string, string, string?, string, PdfToolMode)[]
         {
-            Add("File", "save", "Save", "write", "Ctrl+S", Save_Click);
-            Add("File", "print", "Print", "duplex booklet paper", "Ctrl+P", Print_Click);
-            Add("Pages", "plus", "Insert Pages from Another PDF", "append add", null, InsertPages_Click);
-            Add("Pages", "export", "Save Some Pages as a New PDF", "extract subset", null, ExtractPages_Click);
-            Add("Convert", "export", "Export to Word (.docx)", "docx", null, ExportWord_Click);
-            Add("Convert", "export", "Export to Excel (.xlsx)", "xlsx", null, ExportExcel_Click);
-            Add("Convert", "export", "Export to PowerPoint (.pptx)", "slides", null, ExportPowerPoint_Click);
-            Add("Convert", "export", "Export to a Web Page (.html)", "html", null, ExportHtml_Click);
-            Add("Convert", "export", "Export to Markdown (.md)", "text", null, ExportMarkdown_Click);
-            Add("Convert", "image", "Export Pages as Pictures", "images png jpg", null, ExportPagesAsImages_Click);
-            Add("Convert", "archive", "Convert to PDF/A for Archives", "pdfa iso", null, ConvertToPdfA_Click);
-            Add("Convert", "table", "Copy a Table to Word", "snip", null, CopyTableToWordSnip_Click);
-            Add("View", "search", "Search in All Open Tabs", "find multi", "Ctrl+Shift+F", (_, _) => { if (EnsureViewerActive()) _activeView?.OpenSearchBar(allTabs: true); });
-            Add("View", "comments", "Show or Hide Comments", "notes annotations", "Ctrl+Shift+C", CommentsSidebar_Click);
-            Add("View", "markup", "Show or Hide Drawing Tools", "markup highlight ink", "M", MarkupBar_Click);
-        }
-        Add("View", "ai", "Show or Hide the AI Assistant", "chat summarize ask", "Ctrl+Shift+A", (_, _) => SetAiSidebarVisible(!_aiSidebarVisible));
+            ("Draw with a Pen", "markup", "ink freehand", null, "MarkupInk_Click", PdfToolMode.DrawInk),
+            ("Draw a Box", "crop", "rectangle frame shape", null, "MarkupRect_Click", PdfToolMode.DrawRect),
+            ("Draw a Line", "minus", "shape", null, "MarkupLine_Click", PdfToolMode.DrawLine),
+            ("Draw an Arrow", "chevRight", "shape point", null, "MarkupArrow_Click", PdfToolMode.DrawArrow),
+            ("Write on the Page", "editText", "typewriter text box add words", "T", "MarkupText_Click", PdfToolMode.AddTypewriter)
+        }) Page("Mark", icon, name, words, keys, does, v => v.SetToolMode(mode));
+        Add("Protect", "redact", "Black Out an Area by Hand", "redact frame box", null, RedactMode_Click, true);
+
+        OnPage("View", "search", "Find in This PDF", "search text words", "Ctrl+F", Search_Click);
+        Page("View", "search", "Search in All Open Tabs", "find multi", "Ctrl+Shift+F", "AllTabsSearch_Click", v => v.OpenSearchBar(allTabs: true));
+        Page("View", "command", "Go to a Page", "jump number", "Ctrl+G", "GoToPage", _ => Dispatcher.BeginInvoke(() => { PageBox.Focus(); PageBox.SelectAll(); }));
+        OnPage("View", "chevLeft", "Page Before", "previous back", null, PrevPage_Click);
+        OnPage("View", "chevRight", "Next Page", "forward", null, NextPage_Click);
+        OnPage("View", "plus", "Zoom In", "larger bigger", "Ctrl++", ZoomIn_Click);
+        OnPage("View", "minus", "Zoom Out", "smaller", "Ctrl+-", ZoomOut_Click);
+        Page("View", "eye", "Show at 100%", "zoom actual real size", "Ctrl+0", "ActualSize", v => v.SetZoom(1));
+        OnPage("View", "eye", "Fit the Width", "zoom window", "Ctrl+1", FitWidth_Click);
+        OnPage("View", "eye", "Fit the Whole Page", "zoom window", "Ctrl+2", FitPage_Click);
+        OnPage("View", "rotate", "Turn the View Right", "rotate clockwise", "Ctrl+R", Rotate_Click);
+        Page("View", "rotate", "Turn the View Left", "rotate counter", "Ctrl+Shift+R", "TurnLeft", v => v.RotateCounterClockwise());
+        OnPage("View", "spread", "Two Pages Side by Side", "spread book layout", null, SpreadMode_Click);
+        OnPage("View", "splitview", "Two PDFs Side by Side", "split view", null, SplitView_Click);
+        OnPage("View", "nightPage", "Dark Pages for the Night", "invert", null, NightPages_Click);
+        OnPage("View", "select", "Select Text", "cursor pointer normal", "V", SelectMode_Click);
+        OnPage("View", "hand", "Move the Page by Hand", "pan drag", "H", HandMode_Click);
+        OnPage("View", "sidebar", "Show or Hide Pages and Bookmarks", "sidebar thumbnails", "Ctrl+B", ToggleSidebar_Click);
+        OnPage("View", "comments", "Show or Hide Comments", "notes annotations", "Ctrl+Shift+C", CommentsSidebar_Click);
+        Add("View", "ai", "Show or Hide the AI Assistant", "chat summarize ask", "Ctrl+Shift+A", AiSidebarToggle_Click);
+        if (pdf is not null) foreach (var (name, words, open) in new (string, string, RoutedEventHandler)[]
+        {
+            ("Translate with AI", "language hindi english", AiTranslate_Click), ("Look for Risks and Dates with AI", "review clauses audit flags", AiAuditFlags_Click),
+            ("Tables to Excel with AI", "extract", AiExtractExcel_Click), ("Suggest What to Redact with AI", "private data", AiRedactSuggest_Click)
+        }) list.Add(new("AI", name, words, null, () => { SetAiSidebarVisible(true); open(this, new RoutedEventArgs()); }, "ai", null, open.Method.Name));
+        Add("View", "tools", "Show or Hide All Tools", "panel side", "F2", ToolsSidebarToggle_Click);
         Add("View", "tools", "Show or Hide the Quick Tools Bar", "mode layout", "Alt+M", StatusWorkspaceMode_Click);
         Add("View", "nightPage", "Switch Between Light and Dark", "theme", null, ToggleTheme_Click);
+        Add("App", "home", "Home Screen", "start recent", null, HomeLogo_Click);
         Add("App", "windows", "New Window", "multi", "Ctrl+Shift+N", NewWindow_Click);
         Add("App", "settings", "Settings", "preferences", "Ctrl+,", Settings_Click);
         Add("App", "keyboard", "Keyboard Shortcuts", "hotkeys", "F1", KeyboardShortcuts_Click);

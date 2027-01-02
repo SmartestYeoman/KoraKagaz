@@ -493,8 +493,41 @@ internal static class PdfFontReducer
         t["loca"] = places;
         t["glyf"] = shapes.ToArray();
         if (codeTable is not null) t["cmap"] = codeTable;
-        string[] tables = keepNames ? ["OS/2", "cmap", "cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "post", "prep"] : ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"];
+        // A font that goes into a document keeps what it is called. Without that nobody can tell later what the text is written in
+        if (codeTable is null || t.GetValueOrDefault("name") is not { } names || ShortNames(names) is not { } called) t.Remove("name");
+        else t["name"] = called;
+        string[] tables = keepNames ? ["OS/2", "cmap", "cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post", "prep"] : ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"];
         return SingleByteFont.Join([.. tables.Where(t.ContainsKey).Select(n => (n, t[n]))]);
+    }
+
+    /// <summary>Family, style, full and technical name in English. The rest of that table is licence text and translations.</summary>
+    private static byte[]? ShortNames(byte[] table)
+    {
+        if (table.Length < 6) return null;
+        int count = U16(table, 2), texts = U16(table, 4);
+        var kept = new List<(int Id, byte[] Text)>();
+        for (int i = 0; i < count && 18 + i * 12 <= table.Length; i++)
+        {
+            int at = 6 + i * 12, id = U16(table, at + 6), length = U16(table, at + 8), from = texts + U16(table, at + 10);
+            if (U16(table, at) == 3 && U16(table, at + 2) == 1 && U16(table, at + 4) == 0x409 && id is (1 or 2 or 4) && from + length <= table.Length) kept.Add((id, table[from..(from + length)]));
+        }
+        string Said(int id) => Encoding.BigEndianUnicode.GetString(kept.Find(k => k.Id == id).Text ?? []);
+        if (Said(1).Length == 0) return null;
+        // The technical name is made from the others. Some fonts have an odd one, such as GoudyOldStyleT-Bold, by which Windows does not know them
+        string style = Said(2).Replace(" ", "");
+        kept.Add((6, Encoding.BigEndianUnicode.GetBytes(Said(1).Replace(" ", "") + (style is "" or "Regular" ? "" : "-" + style))));
+        var result = new byte[6 + kept.Count * 12 + kept.Sum(k => k.Text.Length)];
+        void Put(int at, int value) => BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(at), (ushort)value);
+        int start = 6 + kept.Count * 12, offset = 0;
+        Put(2, kept.Count); Put(4, start);
+        for (int i = 0; i < kept.Count; i++)
+        {
+            int[] record = [3, 1, 0x409, kept[i].Id, kept[i].Text.Length, offset];
+            for (int r = 0; r < 6; r++) Put(6 + i * 12 + r * 2, record[r]);
+            kept[i].Text.CopyTo(result, start + offset);
+            offset += kept[i].Text.Length;
+        }
+        return result;
     }
 
     /// <summary>What two copies of a font must share before their letters can be put together.</summary>

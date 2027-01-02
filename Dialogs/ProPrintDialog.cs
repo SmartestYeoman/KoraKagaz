@@ -12,7 +12,6 @@ using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
 using ComboBox = System.Windows.Controls.ComboBox;
 using Image = System.Windows.Controls.Image;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using RadioButton = System.Windows.Controls.RadioButton;
@@ -1220,7 +1219,7 @@ public sealed class PrintPreviewDialog : FluentWindow
             DefaultExt = ".pdf"
         };
         DialogPathMemory.ApplySaveDirectory(dlg, Path.GetDirectoryName(_engine.FilePath));
-        if (dlg.ShowDialog(this) != true) return;
+        if (Outside.Choose(dlg, this) != true) return;
         DialogPathMemory.RememberSavePath(dlg.FileName);
 
         string outPath = dlg.FileName;

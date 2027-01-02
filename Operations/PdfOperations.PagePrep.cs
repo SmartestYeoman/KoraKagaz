@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
+using PdfSharp.Pdf.Advanced;
 using PdfSharp.Pdf.IO;
 
 namespace KoraKagaz;
@@ -327,7 +328,25 @@ public static partial class PdfOperations
         return found;
     }
 
-    public static byte[] FlattenAnnotations(byte[] pdfBytes, string? password, IReadOnlyList<int>? pageIndices = null, CancellationToken ct = default)
+    /// <summary>Takes the visible stamps of digital signatures off the page and notes where they stood.</summary>
+    private static void TakeSealsLocked(IntPtr page, int pageIndex, IntPtr form, List<(int Page, PdfRect Area)> seals)
+    {
+        for (int i = PdfiumNative.FPDFPage_GetAnnotCount(page) - 1; i >= 0; i--)
+        {
+            IntPtr annot = PdfiumNative.FPDFPage_GetAnnot(page, i);
+            if (annot == IntPtr.Zero) continue;
+            bool seal = PdfiumNative.FPDFAnnot_GetFormFieldType(form, annot) == PdfiumNative.FPDF_FORMFIELD_SIGNATURE;
+            bool placed = PdfiumNative.FPDFAnnot_GetRect(annot, out var r);
+            PdfiumNative.FPDFPage_CloseAnnot(annot);
+            if (!seal || !placed || Math.Abs(r.Right - r.Left) < 4 || Math.Abs(r.Top - r.Bottom) < 4) continue;
+            if (PdfiumNative.FPDFPage_RemoveAnnot(page, i)) seals.Add((pageIndex, new PdfRect(Math.Min(r.Left, r.Right), Math.Max(r.Top, r.Bottom), Math.Max(r.Left, r.Right), Math.Min(r.Top, r.Bottom))));
+        }
+    }
+
+    /// <param name="withoutSeals">When given, the stamps of digital signatures are left out and their places are put in here.</param>
+    private const string NoBookmarks = "The bookmarks of this PDF could not be taken over. The result has none.";
+
+    public static byte[] FlattenAnnotations(byte[] pdfBytes, string? password, IReadOnlyList<int>? pageIndices = null, CancellationToken ct = default, List<(int Page, PdfRect Area)>? withoutSeals = null)
     {
         var sw = Stopwatch.StartNew();
         if (PagesWithUprightNotes(pdfBytes, password, pageIndices) is { Count: > 0 } turned)
@@ -335,6 +354,62 @@ public static partial class PdfOperations
             try { if (PdfComposer.StandNotesUp(PdfComposer.Prepare(pdfBytes, password), turned) is { } stood) (pdfBytes, password) = (stood, null); }
             catch (InvalidDataException ex) { AppLogger.Warn("PagePrep", "Note icons on turned pages are flattened as they lie", ex.Message); }
         }
+        bool links = false;
+        if (HasLinks(pdfBytes, password))
+        {
+            try { if (PdfComposer.Links(PdfComposer.Prepare(pdfBytes, password), setAside: true) is { } without) (pdfBytes, password, links) = (without, null, true); }
+            catch (InvalidDataException ex)
+            {
+                AppLogger.Warn("PagePrep", "The links of the document cannot be kept", ex.Message);
+                LeftOut.Say("The structure of this PDF is damaged or unusual. Its links can no longer be clicked in the result.");
+            }
+        }
+        byte[] flat = FlattenPages(pdfBytes, password, pageIndices, withoutSeals, sw, ct);
+        return links ? PdfComposer.Links(PdfComposer.Prepare(flat, null), setAside: false) ?? flat : flat;
+    }
+
+    /// <summary>The document with a drawing for each note on these pages that came without one: PDFium makes them when a page is shown.</summary>
+    internal static byte[] WithDrawnNotes(byte[] pdfBytes, IReadOnlyList<int> pages)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdfBytes, null);
+            IntPtr dot = PdfiumNative.FPDFBitmap_Create(8, 8, 1);
+            try
+            {
+                foreach (int p in pages)
+                {
+                    IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, p);
+                    if (page == IntPtr.Zero) continue;
+                    PdfiumNative.FPDF_RenderPageBitmap(dot, page, 0, 0, 8, 8, 0, 1); // 1 = FPDF_ANNOT
+                    PdfiumNative.FPDF_ClosePage(page);
+                }
+            }
+            finally { PdfiumNative.FPDFBitmap_Destroy(dot); }
+            return SavePdfiumDocLocked(src.Doc);
+        }
+    }
+
+    private static bool HasLinks(byte[] pdfBytes, string? password)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdfBytes, password);
+            for (int p = 0; p < src.PageCount; p++)
+            {
+                IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, p);
+                if (page == IntPtr.Zero) continue;
+                int at = 0;
+                bool has = PdfiumNative.FPDFLink_Enumerate(page, ref at, out _);
+                PdfiumNative.FPDF_ClosePage(page);
+                if (has) return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] FlattenPages(byte[] pdfBytes, string? password, IReadOnlyList<int>? pageIndices, List<(int Page, PdfRect Area)>? withoutSeals, Stopwatch sw, CancellationToken ct)
+    {
         lock (PdfiumNative.SyncRoot)
         {
             using var src = new PdfiumDocHandle(pdfBytes, password);
@@ -365,6 +440,7 @@ public static partial class PdfOperations
                         PdfiumNative.FORM_OnAfterLoadPage(page, hForm);
                     try
                     {
+                        if (withoutSeals is not null && hForm != IntPtr.Zero) TakeSealsLocked(page, pIdx, hForm, withoutSeals);
                         int rc = PdfiumNative.FPDFPage_Flatten(page, PdfiumNative.FLAT_NORMALDISPLAY);
                         if (rc == PdfiumNative.FLATTEN_SUCCESS) flattenedPages++;
                     }
@@ -387,23 +463,6 @@ public static partial class PdfOperations
             byte[] result = SavePdfiumDocLocked(src.Doc);
             AppLogger.Action("PagePrep", $"Flattened annotations on {flattenedPages}/{targets.Count} page(s) (vector) in {sw.ElapsedMilliseconds}ms");
             return result;
-        }
-    }
-
-    public static PdfMetadataInfo ReadMetadata(byte[] pdfBytes, string? password)
-    {
-        lock (PdfiumNative.SyncRoot)
-        {
-            using var src = new PdfiumDocHandle(pdfBytes, password);
-            return new PdfMetadataInfo(
-                PdfEngine.ReadMetaTagLocked(src.Doc, "Title"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "Author"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "Subject"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "Keywords"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "Creator"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "Producer"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "CreationDate"),
-                PdfEngine.ReadMetaTagLocked(src.Doc, "ModDate"));
         }
     }
 
@@ -447,9 +506,13 @@ public static partial class PdfOperations
                 using var bmEng = PdfEngine.OpenBytes(working, "san.pdf", "san.pdf", workPwd);
                 var existingBms = bmEng.GetBookmarks();
                 if (existingBms.Count > 0)
-                    preservedBms = existingBms.Select(b => new EditableBookmark(b.Title, Math.Max(0, b.PageIndex))).ToList();
+                    preservedBms = [.. ListBookmarks(existingBms).Select(b => b with { From = -1 })];
             }
-            catch (Exception ex) { AppLogger.Warn("PagePrep", "Bookmark preservation read skipped", ex.Message); }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("PagePrep", "The bookmarks could not be read", ex.Message);
+                LeftOut.Say(NoBookmarks);
+            }
         }
 
         byte[] cleaned;
@@ -459,10 +522,15 @@ public static partial class PdfOperations
             int[] all = Enumerable.Range(0, src.PageCount).ToArray();
             cleaned = ImportPagesToCleanPdfLocked(src.Doc, all);
         }
+        LeftOut.Say("The structure of this PDF is damaged or unusual, so it was made again from its pages. Links and form fields can no longer be used in the result.");
         if (preservedBms is { Count: > 0 })
         {
             try { cleaned = SaveBookmarks(cleaned, null, preservedBms); }
-            catch (Exception ex) { AppLogger.Warn("PagePrep", "Bookmark restore after sanitize skipped", ex.Message); }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("PagePrep", "The bookmarks could not be put back", ex.Message);
+                LeftOut.Say(NoBookmarks);
+            }
         }
         AppLogger.Action("PagePrep", $"Sanitized PDF (meta={stripMetadata}, bookmarks={removeBookmarks}, flatten={flattenAnnotations}) in {sw.ElapsedMilliseconds}ms");
         return cleaned;
@@ -620,44 +688,36 @@ public static partial class PdfOperations
         return doc ?? throw new InvalidOperationException("Could not open PDF for structural editing.");
     }
 
-    private static void CopyBookmarkTree(PdfOutlineCollection target, IReadOnlyList<BookmarkItem> items, PdfDocument outDoc)
+    /// <summary>A tree of bookmarks as a list, each with its depth and its place in the document.</summary>
+    internal static List<EditableBookmark> ListBookmarks(IReadOnlyList<BookmarkItem> tree)
     {
-        foreach (BookmarkItem bm in items)
+        var list = new List<EditableBookmark>();
+        void Add(IReadOnlyList<BookmarkItem> items, int level)
         {
-            if (string.IsNullOrWhiteSpace(bm.Title)) continue;
-            int idx = Math.Clamp(bm.PageIndex, 0, Math.Max(0, outDoc.PageCount - 1));
-            PdfOutline added = target.Add(bm.Title.Trim(), outDoc.Pages[idx], true);
-            if (bm.Children.Count > 0)
-                CopyBookmarkTree(added.Outlines, bm.Children, outDoc);
+            foreach (BookmarkItem b in items) { list.Add(new EditableBookmark(b.Title, b.PageIndex, level, list.Count)); Add(b.Children, level + 1); }
         }
+        Add(tree, 0);
+        return list;
     }
 
+    /// <summary>Writes the list of bookmarks. One that was there before (<see cref="EditableBookmark.From"/>) keeps the exact place it leads to, its colour and whether it is folded.</summary>
     public static byte[] SaveBookmarks(byte[] pdfBytes, string? password, IReadOnlyList<EditableBookmark> bookmarks)
     {
         var sw = Stopwatch.StartNew();
+        bookmarks = [.. bookmarks.Where(b => !string.IsNullOrWhiteSpace(b.Title))];
         // Prefer Modify in-place so /AcroForm, /Metadata (XMP), PDF/A /OutputIntents, and /ViewerPreferences stay 100% intact.
         try
         {
             using var modDoc = OpenSharpWithFallback(pdfBytes, password, PdfDocumentOpenMode.Modify);
-            modDoc.Outlines.Clear();
-            int added = 0;
-            foreach (EditableBookmark bm in bookmarks)
-            {
-                if (string.IsNullOrWhiteSpace(bm.Title)) continue;
-                int idx = Math.Clamp(bm.PageIndex, 0, Math.Max(0, modDoc.PageCount - 1));
-                modDoc.Outlines.Add(bm.Title.Trim(), modDoc.Pages[idx], true);
-                added++;
-            }
-            if (added == 0)
-                modDoc.Internals.Catalog.Elements.Remove("/Outlines");
-
+            WriteOutline(modDoc, bookmarks);
             byte[] modOut = SaveSharpToBytes(modDoc);
-            AppLogger.Action("Bookmarks", $"Saved {added} bookmark(s) (in-place structure-preserving) in {sw.ElapsedMilliseconds}ms");
+            AppLogger.Action("Bookmarks", $"Saved {bookmarks.Count} bookmark(s) (in-place structure-preserving) in {sw.ElapsedMilliseconds}ms");
             return modOut;
         }
         catch (Exception ex)
         {
             AppLogger.Warn("Bookmarks", "In-place Modify bookmark save skipped (falling back to Import rebuild)", ex.Message);
+            LeftOut.Say("The structure of this PDF is damaged or unusual, so it was made again from its pages. Form fields can no longer be filled in the result.");
         }
 
         using var inDoc = OpenSharpWithFallback(pdfBytes, password, PdfDocumentOpenMode.Import);
@@ -668,17 +728,66 @@ public static partial class PdfOperations
 
         for (int p = 0; p < inDoc.PageCount; p++)
             outDoc.AddPage(inDoc.Pages[p]);
-
-        foreach (EditableBookmark bm in bookmarks)
-        {
-            if (string.IsNullOrWhiteSpace(bm.Title)) continue;
-            int idx = Math.Clamp(bm.PageIndex, 0, Math.Max(0, outDoc.PageCount - 1));
-            outDoc.Outlines.Add(bm.Title.Trim(), outDoc.Pages[idx], true);
-        }
+        WriteOutline(outDoc, [.. bookmarks.Select(b => b with { From = -1 })]);
 
         byte[] output = SaveSharpToBytes(outDoc);
         AppLogger.Action("Bookmarks", $"Saved {bookmarks.Count} bookmark(s) in {sw.ElapsedMilliseconds}ms");
         return output;
+    }
+
+    private static void WriteOutline(PdfDocument doc, IReadOnlyList<EditableBookmark> bookmarks)
+    {
+        // What is there, in the order PdfEngine.GetBookmarks reads it
+        var old = new List<PdfDictionary>();
+        var seen = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance);
+        void Read(PdfDictionary parent, int depth)
+        {
+            if (depth > 16) return;
+            for (var b = ResolveSharpItem(parent.Elements["/First"]) as PdfDictionary; b is not null && seen.Add(b); b = ResolveSharpItem(b.Elements["/Next"]) as PdfDictionary) { old.Add(b); Read(b, depth + 1); }
+        }
+        PdfDictionary catalog = doc.Internals.Catalog;
+        if (ResolveSharpItem(catalog.Elements["/Outlines"]) is PdfDictionary was) Read(was, 0);
+        catalog.Elements.Remove("/Outlines");
+        if (bookmarks.Count == 0) return;
+
+        PdfDictionary Made() { var d = new PdfDictionary(doc); doc.Internals.AddObject(d); return d; }
+        PdfDictionary root = Made();
+        root.Elements.SetName("/Type", "/Outlines");
+        catalog.Elements["/Outlines"] = root.Reference;
+        var path = new List<PdfDictionary> { root };
+        var open = new Dictionary<PdfDictionary, bool>(ReferenceEqualityComparer.Instance) { [root] = true };
+        var made = new List<PdfDictionary>();
+        foreach (EditableBookmark bm in bookmarks)
+        {
+            int level = Math.Clamp(bm.Level, 0, path.Count - 1);
+            path.RemoveRange(level + 1, path.Count - level - 1);
+            PdfDictionary parent = path[level], item = Made();
+            PdfDictionary? from = bm.From >= 0 && bm.From < old.Count ? old[bm.From] : null;
+            item.Elements["/Title"] = new PdfString(bm.Title.Trim(), PdfStringEncoding.Unicode);
+            item.Elements["/Parent"] = parent.Reference;
+            if (parent.Elements["/Last"] is PdfReference before)
+            {
+                item.Elements["/Prev"] = before;
+                ((PdfDictionary)before.Value).Elements["/Next"] = item.Reference;
+            }
+            else parent.Elements["/First"] = item.Reference;
+            parent.Elements["/Last"] = item.Reference;
+            foreach (string kept in bm.NewTarget ? new[] { "/C", "/F" } : ["/C", "/F", "/Dest", "/A"])
+                if (from?.Elements[kept] is { } value) item.Elements[kept] = value is PdfReference ? value : value.Clone();
+            if ((from is null || bm.NewTarget) && bm.PageIndex >= 0)
+                item.Elements["/Dest"] = new PdfArray(doc, doc.Pages[Math.Clamp(bm.PageIndex, 0, Math.Max(0, doc.PageCount - 1))].Reference!, new PdfName("/XYZ"), new PdfLiteral("null"), new PdfLiteral("null"), new PdfLiteral("null"));
+            open[item] = from is null || from.Elements.GetInteger("/Count") >= 0;
+            made.Add(item);
+            path.Add(item);
+        }
+        // How many lines a bookmark shows below it; a folded one says so with a minus
+        var lines = new Dictionary<PdfDictionary, int>(ReferenceEqualityComparer.Instance);
+        foreach (PdfDictionary item in Enumerable.Reverse(made).Append(root))
+        {
+            int shown = lines.GetValueOrDefault(item);
+            if (shown > 0) item.Elements.SetInteger("/Count", open[item] ? shown : -shown);
+            if (item.Elements["/Parent"] is PdfReference up) lines[(PdfDictionary)up.Value] = lines.GetValueOrDefault((PdfDictionary)up.Value) + 1 + (open[item] ? shown : 0);
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -61,6 +62,44 @@ public static partial class PdfOperations
             if (loaded is not null) return loaded;
         }
         return null;
+    }
+
+    /// <summary>A PDF writes "BookmanOldStyle" or "Trebuchet-MS", Windows "Bookman Old Style" and "Trebuchet MS".</summary>
+    private static string PlainFontKey(string family) => string.Concat(family.Where(char.IsLetterOrDigit)).ToLowerInvariant() switch
+    {
+        "times" or "timesnewromanps" or "timesnewromanpsmt" => "timesnewroman",
+        "helvetica" or "arialmt" => "arial",
+        "courier" => "couriernew",
+        "franklingothic" => "franklingothicmedium",
+        string plain => plain
+    };
+
+    private static readonly Lazy<Dictionary<string, System.Windows.Media.FontFamily>> InstalledFonts = new(() =>
+        Fonts.SystemFontFamilies.GroupBy(f => PlainFontKey(f.Source.Split('#')[^1])).ToDictionary(g => g.Key, g => g.First()));
+
+    internal static bool IsInstalled(string family) => InstalledFonts.Value.ContainsKey(PlainFontKey(family));
+
+    /// <summary>The font of Windows with this name, if it is there, may be put into a document and has every letter of the text.</summary>
+    private static byte[]? InstalledFontBytes(string key, bool bold, bool italic, string? text)
+    {
+        try
+        {
+            if (!InstalledFonts.Value.TryGetValue(key, out System.Windows.Media.FontFamily? family)) return null;
+            var face = new Typeface(family, italic ? FontStyles.Italic : FontStyles.Normal, bold ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
+            if (!face.TryGetGlyphTypeface(out GlyphTypeface glyphs) || glyphs.EmbeddingRights == FontEmbeddingRight.RestrictedLicense) return null;
+            if ((text ?? "").EnumerateRunes().Any(r => !Rune.IsWhiteSpace(r) && !glyphs.CharacterToGlyphMap.ContainsKey(r.Value))) return null;
+            string cacheKey = glyphs.FontUri.ToString();
+            if (FontBytesCache.TryGetValue(cacheKey, out byte[]? known)) return known;
+            _ = int.TryParse(glyphs.FontUri.Fragment.TrimStart('#'), out int index);
+            byte[]? ttf = ExtractStandaloneTtfFromTtc(File.ReadAllBytes(glyphs.FontUri.LocalPath), index);
+            if (ttf is { Length: > 4 } && ttf[0] == 'O') ttf = null; // letters drawn another way, which cannot be embedded as TrueType
+            return FontBytesCache[cacheKey] = ttf;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or InvalidOperationException)
+        {
+            AppLogger.Warn("PdfOps", $"The font '{key}' of Windows could not be used", ex.Message);
+            return null;
+        }
     }
 
     /// <summary>Extracts a standalone single-face TTF from a TrueType Collection (.ttc, e.g. Windows 11 Nirmala.ttc) so PDFium FPDFText_LoadFont loads it cleanly.</summary>
@@ -160,18 +199,13 @@ public static partial class PdfOperations
         string raw = (fontFamilyChoice ?? "Helvetica").Trim();
         bool isBold = raw.Contains("Bold", StringComparison.OrdinalIgnoreCase);
         bool isItalic = raw.Contains("Italic", StringComparison.OrdinalIgnoreCase) || raw.Contains("Oblique", StringComparison.OrdinalIgnoreCase);
-        bool isUnicodeExplicit = raw.Contains("Unicode", StringComparison.OrdinalIgnoreCase) || raw.Contains("Hindi", StringComparison.OrdinalIgnoreCase) || raw.Contains("Nirmala", StringComparison.OrdinalIgnoreCase);
+        bool isUnicodeExplicit = raw.Contains("Hindi", StringComparison.OrdinalIgnoreCase) || raw.Contains("Nirmala", StringComparison.OrdinalIgnoreCase);
 
         if (isUnicodeExplicit || ContainsIndic(sampleText))
             return LoadBestFontLocked(doc, sampleText, "Helvetica", bold: isBold, preferUnicode: true);
 
-        string baseFam = raw
-            .Replace("Bold Italic", "", StringComparison.OrdinalIgnoreCase)
-            .Replace("Bold Oblique", "", StringComparison.OrdinalIgnoreCase)
-            .Replace("Bold", "", StringComparison.OrdinalIgnoreCase)
-            .Replace("Italic", "", StringComparison.OrdinalIgnoreCase)
-            .Replace("Oblique", "", StringComparison.OrdinalIgnoreCase)
-            .Trim();
+        // Whole words only: "Segoe UI Semibold" is a family of its own
+        string baseFam = Regex.Replace(raw, @"\s*\b(Bold|Italic|Oblique)\b", "", RegexOptions.IgnoreCase).Trim();
 
         bool nonAscii = ContainsNonAscii(sampleText);
 
@@ -213,128 +247,12 @@ public static partial class PdfOperations
             }
         }
 
-        // Exact Windows TrueType font lookup for Office/modern PDF fonts (Calibri, Arial, Cambria, Georgia, Verdana, Segoe UI, Consolas, Tahoma, etc.)
-        string key = baseFam.Replace(" ", "").ToLowerInvariant();
-        string[]? ttfCandidates = key switch
+        string key = PlainFontKey(baseFam);
+        if (InstalledFontBytes(key, isBold, isItalic, sampleText) is { } ttf)
         {
-            "calibri" => (isBold, isItalic) switch
-            {
-                (true, true) => ["calibriz.ttf", "calibrib.ttf", "calibri.ttf"],
-                (true, false) => ["calibrib.ttf", "calibri.ttf"],
-                (false, true) => ["calibrii.ttf", "calibri.ttf"],
-                _ => ["calibri.ttf"]
-            },
-            "arial" or "helvetica" => (isBold, isItalic) switch
-            {
-                (true, true) => ["arialbi.ttf", "arialbd.ttf", "arial.ttf"],
-                (true, false) => ["arialbd.ttf", "arial.ttf"],
-                (false, true) => ["ariali.ttf", "arial.ttf"],
-                _ => ["arial.ttf"]
-            },
-            "timesnewroman" or "times" => (isBold, isItalic) switch
-            {
-                (true, true) => ["timesbi.ttf", "timesbd.ttf", "times.ttf"],
-                (true, false) => ["timesbd.ttf", "times.ttf"],
-                (false, true) => ["timesi.ttf", "times.ttf"],
-                _ => ["times.ttf"]
-            },
-            "cambria" => (isBold, isItalic) switch
-            {
-                (true, true) => ["cambriaz.ttf", "cambriab.ttf", "cambria.ttc"],
-                (true, false) => ["cambriab.ttf", "cambria.ttc"],
-                (false, true) => ["cambriai.ttf", "cambria.ttc"],
-                _ => ["cambria.ttc", "cambria.ttf"]
-            },
-            "georgia" => (isBold, isItalic) switch
-            {
-                (true, true) => ["georgiaz.ttf", "georgiab.ttf", "georgia.ttf"],
-                (true, false) => ["georgiab.ttf", "georgia.ttf"],
-                (false, true) => ["georgiai.ttf", "georgia.ttf"],
-                _ => ["georgia.ttf"]
-            },
-            "verdana" => (isBold, isItalic) switch
-            {
-                (true, true) => ["verdanaz.ttf", "verdanab.ttf", "verdana.ttf"],
-                (true, false) => ["verdanab.ttf", "verdana.ttf"],
-                (false, true) => ["verdanai.ttf", "verdana.ttf"],
-                _ => ["verdana.ttf"]
-            },
-            "segoeui" => (isBold, isItalic) switch
-            {
-                (true, true) => ["segoeuiz.ttf", "segoeuib.ttf", "segoeui.ttf"],
-                (true, false) => ["segoeuib.ttf", "segoeui.ttf"],
-                (false, true) => ["segoeuii.ttf", "segoeui.ttf"],
-                _ => ["segoeui.ttf"]
-            },
-            "tahoma" => isBold ? ["tahomabd.ttf", "tahoma.ttf"] : ["tahoma.ttf"],
-            "trebuchetms" => (isBold, isItalic) switch
-            {
-                (true, true) => ["trebucbi.ttf", "trebucbd.ttf", "trebuc.ttf"],
-                (true, false) => ["trebucbd.ttf", "trebuc.ttf"],
-                (false, true) => ["trebucit.ttf", "trebuc.ttf"],
-                _ => ["trebuc.ttf"]
-            },
-            "consolas" => (isBold, isItalic) switch
-            {
-                (true, true) => ["consolaz.ttf", "consolab.ttf", "consola.ttf"],
-                (true, false) => ["consolab.ttf", "consola.ttf"],
-                (false, true) => ["consolai.ttf", "consola.ttf"],
-                _ => ["consola.ttf"]
-            },
-            "couriernew" or "courier" => (isBold, isItalic) switch
-            {
-                (true, true) => ["courbi.ttf", "courbd.ttf", "cour.ttf"],
-                (true, false) => ["courbd.ttf", "cour.ttf"],
-                (false, true) => ["couri.ttf", "cour.ttf"],
-                _ => ["cour.ttf"]
-            },
-            "garamond" => (isBold, isItalic) switch
-            {
-                (true, _) => ["garabd.ttf", "gara.ttf"],
-                (false, true) => ["garait.ttf", "gara.ttf"],
-                _ => ["gara.ttf"]
-            },
-            "palatinolinotype" => (isBold, isItalic) switch
-            {
-                (true, true) => ["palabi.ttf", "palab.ttf", "pala.ttf"],
-                (true, false) => ["palab.ttf", "pala.ttf"],
-                (false, true) => ["palai.ttf", "pala.ttf"],
-                _ => ["pala.ttf"]
-            },
-            "aptos" => (isBold, isItalic) switch
-            {
-                (true, true) => ["aptos-bold-italic.ttf", "aptos-bold.ttf", "aptos.ttf"],
-                (true, false) => ["aptos-bold.ttf", "aptos.ttf"],
-                (false, true) => ["aptos-italic.ttf", "aptos.ttf"],
-                _ => ["aptos.ttf"]
-            },
-            "bookantiqua" => (isBold, isItalic) switch
-            {
-                (true, true) => ["antquabi.ttf", "antquab.ttf", "bkant.ttf"],
-                (true, false) => ["antquab.ttf", "bkant.ttf"],
-                (false, true) => ["antquai.ttf", "bkant.ttf"],
-                _ => ["bkant.ttf"]
-            },
-            "centurygothic" => (isBold, isItalic) switch
-            {
-                (true, true) => ["gothicbi.ttf", "gothicb.ttf", "gothic.ttf"],
-                (true, false) => ["gothicb.ttf", "gothic.ttf"],
-                (false, true) => ["gothici.ttf", "gothic.ttf"],
-                _ => ["gothic.ttf"]
-            },
-            "franklingothic" => isBold ? ["framd.ttf", "framdit.ttf"] : ["framd.ttf"],
-            _ => null
-        };
-
-        if (ttfCandidates is not null)
-        {
-            byte[]? ttf = TryReadWindowsFontBytes(isBold, ttfCandidates);
-            if (ttf is { Length: > 1024 })
-            {
-                ttf = PdfFontReducer.ForText(ttf, sampleText);
-                IntPtr cidFont = PdfiumNative.FPDFText_LoadFont(doc, ttf, (uint)ttf.Length, PdfiumNative.FPDF_FONT_TRUETYPE, cid: true);
-                if (cidFont != IntPtr.Zero) return cidFont;
-            }
+            ttf = PdfFontReducer.ForText(ttf, sampleText);
+            IntPtr cidFont = PdfiumNative.FPDFText_LoadFont(doc, ttf, (uint)ttf.Length, PdfiumNative.FPDF_FONT_TRUETYPE, cid: true);
+            if (cidFont != IntPtr.Zero) return cidFont;
         }
 
         // Graceful fallback to closest standard family (preserving Bold & Italic)
@@ -453,7 +371,7 @@ public static partial class PdfOperations
         EditableTextBlock? found = HitTestTextBlockCore(pdfBytes, password, pageIndex, pdfPoint, selectionBox: null, selectionLineRects: null, selectedText: null);
         if (found is null) return null;
         Color sampledBg = SampleBackgroundColorAtRect(pdfBytes, password, pageIndex, found.Bounds);
-        return found with { SampledBackgroundColor = sampledBg };
+        return found with { SampledBackgroundColor = found.SampledBackgroundColor ?? sampledBg };
     }
 
     /// <summary>
@@ -478,8 +396,12 @@ public static partial class PdfOperations
         EditableTextBlock? found = HitTestTextBlockCore(pdfBytes, password, pageIndex, center, union, selectionRects, selectedText);
         if (found is null) return null;
         Color sampledBg = SampleBackgroundColorAtRect(pdfBytes, password, pageIndex, found.Bounds);
-        return found with { SampledBackgroundColor = sampledBg };
+        return found with { SampledBackgroundColor = found.SampledBackgroundColor ?? sampledBg };
     }
+
+    // Between the ink of two letters of one word lie up to 0.2 of the size, with a space between them 0.35 and more
+    private const double GapOfASpace = 0.27;
+    private const float MaxTextSize = 288f; // letters of a watermark are often larger than an inch
 
     private sealed record CollectedTextRun(
         int Idx,
@@ -496,7 +418,8 @@ public static partial class PdfOperations
         string FontFamily,
         bool IsBold,
         bool IsItalic,
-        bool IsInvisible = false);
+        bool IsInvisible = false,
+        PdfRect? Window = null);
 
     private static string ReadFontNameSafe(Func<byte[]?, UIntPtr, UIntPtr> getter)
     {
@@ -516,7 +439,8 @@ public static partial class PdfOperations
     private static (string Family, bool Bold, bool Italic) DetectFontFromTextObjectLocked(
         IntPtr textObj,
         PdfiumNative.FS_MATRIX effMat,
-        string sampleText)
+        string sampleText,
+        Dictionary<IntPtr, PdfEngine.FontInside> fontsInside)
     {
         string rawBase = string.Empty;
         string rawFam = string.Empty;
@@ -540,6 +464,8 @@ public static partial class PdfOperations
         catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
         catch (Exception ex) { AppLogger.Warn("EditText", "Font descriptor probe fallback", ex.Message); }
 
+        try { (rawBase, weight) = PdfEngine.NameAndWeight(PdfiumNative.FPDFTextObj_GetFont(textObj), rawBase, weight, fontsInside); }
+        catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
         string probeName = !string.IsNullOrWhiteSpace(rawBase) ? rawBase : rawFam;
         bool nameBold = IsBoldFontName(probeName) || IsBoldFontName(rawFam);
         bool nameItalic = IsItalicFontName(probeName) || IsItalicFontName(rawFam);
@@ -584,7 +510,7 @@ public static partial class PdfOperations
             || name.Contains("Oblique", StringComparison.OrdinalIgnoreCase)
             || name.Contains("Slant", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith("-It", StringComparison.OrdinalIgnoreCase)
-            || name.EndsWith("It", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("It", StringComparison.Ordinal)
             || name.Contains("BdIt", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -670,9 +596,22 @@ public static partial class PdfOperations
                         }
                     }
 
+                    // The end of a word that its cell cuts off lies under the next cell, so a chosen word easily touches two cells.
+                    // One text written over both would run over the rest of the row: the cell with the larger part is meant.
+                    if (bands.Count == 1 && matched.Exists(m => m.Window != matched[0].Window))
+                    {
+                        PdfRect band = bands[0];
+                        double Part(CollectedTextRun m) => Math.Min(m.Box.Right, Math.Max(band.Left, band.Right)) - Math.Max(m.Box.Left, Math.Min(band.Left, band.Right));
+                        PdfRect? meant = matched.GroupBy(m => m.Window).MaxBy(g => g.Sum(Part))!.Key;
+                        matched.RemoveAll(m => m.Window != meant);
+                    }
+                    matched = OneDirection(matched, bands);
                     if (matched.Count > 0)
                     {
-                        var visualLines = GroupRunsIntoVisualLines(matched);
+                        // Lines are looked for in the direction of the text; "page" gives the same piece as it stands on the page
+                        var page0 = new Dictionary<CollectedTextRun, CollectedTextRun>(ReferenceEqualityComparer.Instance);
+                        foreach (CollectedTextRun m in matched) page0[Along(m)] = m;
+                        var visualLines = GroupRunsIntoVisualLines([.. page0.Keys]);
                         var sbAll = new StringBuilder();
                         var lineBaselines = new List<double>(visualLines.Count);
                         double firstLineOriginX = double.NaN;
@@ -686,8 +625,8 @@ public static partial class PdfOperations
                             lineBaselines.Add(rowBase);
                             if (li == 0)
                             {
-                                firstLineOriginX = row[0].MatX;
-                                firstLineBaseY = rowBase;
+                                firstLineOriginX = page0[row[0]].MatX;
+                                firstLineBaseY = Math.Abs(row[0].AngleDeg) >= 0.75 ? page0[row[0]].MatY : rowBase;
                             }
 
                             var sbLine = new StringBuilder();
@@ -696,7 +635,7 @@ public static partial class PdfOperations
                                 if (c > 0)
                                 {
                                     double gap = row[c].Box.Left - row[c - 1].Box.Right;
-                                    if (gap > row[c].VisualSizePt * 0.16 && !sbLine.ToString().EndsWith(' ') && !row[c].Text.StartsWith(' '))
+                                    if (gap > row[c].VisualSizePt * GapOfASpace && !sbLine.ToString().EndsWith(' ') && !row[c].Text.StartsWith(' '))
                                         sbLine.Append(' ');
                                 }
                                 sbLine.Append(row[c].Text);
@@ -727,9 +666,8 @@ public static partial class PdfOperations
                             matched.Min(c => c.Box.Bottom));
 
                         CollectedTextRun primary = PickDominantStyleRun(matched);
-                        var det = SampleFontStyleAtBoundsLocked(textPage, visualLines[0].Count > 0
-                            ? new PdfRect(visualLines[0].Min(c => c.Box.Left), visualLines[0].Max(c => c.Box.Top), visualLines[0].Max(c => c.Box.Right), visualLines[0].Min(c => c.Box.Bottom))
-                            : mergedBox, primary);
+                        PdfRect Around(List<CollectedTextRun> row) => new(row.Min(c => page0[c].Box.Left), row.Max(c => page0[c].Box.Top), row.Max(c => page0[c].Box.Right), row.Min(c => page0[c].Box.Bottom));
+                        var det = SampleFontStyleAtBoundsLocked(textPage, visualLines[0].Count > 0 ? Around(visualLines[0]) : mergedBox, primary, own: visualLines[0]);
 
                         bool anyInForm = matched.Any(c => c.InForm);
                         double topOriginX = Math.Abs(primary.AngleDeg) >= 0.75
@@ -739,9 +677,7 @@ public static partial class PdfOperations
                             ? firstLineBaseY
                             : (!double.IsNaN(det.BaselineY) ? det.BaselineY : firstLineBaseY);
 
-                        List<PdfRect> linePatches = visualLines
-                            .Select(r => new PdfRect(r.Min(c => c.Box.Left), r.Max(c => c.Box.Top), r.Max(c => c.Box.Right), r.Min(c => c.Box.Bottom)))
-                            .ToList();
+                        List<PdfRect> linePatches = [.. visualLines.Select(Around)];
 
                         return new EditableTextBlock(
                             PageIndex: pageIndex,
@@ -760,14 +696,17 @@ public static partial class PdfOperations
                             TextAngleDeg: primary.AngleDeg,
                             IsInFormXObject: anyInForm,
                             SelectionLineRects: linePatches,
-                            LineStepPt: lineStepPt);
+                            LineStepPt: lineStepPt,
+                            Window: matched.TrueForAll(m => m.Window == matched[0].Window) ? matched[0].Window : null);
                     }
 
                     float estFs = bands.Count > 0
                         ? Math.Clamp((float)(bands.Select(b => Math.Abs(b.Top - b.Bottom)).OrderBy(v => v).ElementAt(bands.Count / 2) * 0.86), 7f, 48f)
                         : Math.Clamp((float)((sel.Top - sel.Bottom) * 0.86), 7f, 48f);
                     var detScan = SampleFontStyleAtBoundsLocked(textPage, bands[0], fallbackRun: null, fallbackSizePt: estFs, fallbackColor: Colors.Black);
-                    return new EditableTextBlock(
+                    // The recognised text of a scan knows in which direction it runs
+                    var hidden = OneDirection(RecognisedIn(CollectAllPageTextRunsLocked(page, textPage, includeInvisible: true), bands), bands);
+                    return AsPrintedLocked(src.Doc, new EditableTextBlock(
                         PageIndex: pageIndex,
                         ObjectIndices: [],
                         Bounds: sel,
@@ -781,7 +720,8 @@ public static partial class PdfOperations
                         DetectedItalic: detScan.IsItalic,
                         BaselineY: detScan.BaselineY,
                         OriginX: detScan.OriginX,
-                        SelectionLineRects: bands.ToList());
+                        TextAngleDeg: hidden.Count > 0 ? hidden[0].AngleDeg : 0,
+                        SelectionLineRects: bands.ToList()), hidden);
                 }
 
                 int Nearest()
@@ -790,10 +730,15 @@ public static partial class PdfOperations
                     double bestDist = double.MaxValue;
                     for (int k = 0; k < textObjs.Count; k++)
                     {
-                        PdfRect b = textObjs[k].Box;
-                        double dx = pdfPoint.X < b.Left ? b.Left - pdfPoint.X : pdfPoint.X > b.Right ? pdfPoint.X - b.Right : 0.0;
-                        double dy = pdfPoint.Y < b.Bottom ? b.Bottom - pdfPoint.Y : pdfPoint.Y > b.Top ? pdfPoint.Y - b.Top : 0.0;
-                        double d = Math.Sqrt(dx * dx + dy * dy);
+                        double d = Strips(textObjs[k]).Min(b =>
+                        {
+                            double dx = pdfPoint.X < b.Left ? b.Left - pdfPoint.X : pdfPoint.X > b.Right ? pdfPoint.X - b.Right : 0.0;
+                            double dy = pdfPoint.Y < b.Bottom ? b.Bottom - pdfPoint.Y : pdfPoint.Y > b.Top ? pdfPoint.Y - b.Top : 0.0;
+                            return Math.Sqrt(dx * dx + dy * dy);
+                        });
+                        // A small text on top of a large watermark is meant, not the watermark
+                        if (at >= 0 && d <= bestDist && IsSlanted(textObjs[at].AngleDeg) && !IsSlanted(textObjs[k].AngleDeg)) bestDist = double.MaxValue;
+                        else if (at >= 0 && d >= bestDist - 0.01 && IsSlanted(textObjs[k].AngleDeg)) continue;
                         if (d <= 3.5 && d < bestDist) { bestDist = d; at = k; }
                     }
                     return at;
@@ -820,12 +765,15 @@ public static partial class PdfOperations
                         IsScannedFallback: true);
                 }
 
+                // From here on in the direction of the text, so that a line running up the page is found as one line
+                var asOnPage = new Dictionary<CollectedTextRun, CollectedTextRun>(ReferenceEqualityComparer.Instance);
+                textObjs = [.. textObjs.Select(t => { CollectedTextRun a = Along(t); asOnPage[a] = t; return a; })];
                 CollectedTextRun hitSeed = textObjs[hitIdx];
                 double lineYTol = Math.Max(2.5, hitSeed.VisualSizePt * 0.30);
                 double xGapMax = Math.Max(5.5, hitSeed.VisualSizePt * 0.55);
 
                 var sameLine = textObjs
-                    .Where(t => t.InForm == hitSeed.InForm
+                    .Where(t => t.InForm == hitSeed.InForm && t.Window == hitSeed.Window
                              && Math.Abs(t.AngleDeg - hitSeed.AngleDeg) <= 2.0
                              && Math.Abs(t.Box.Bottom - hitSeed.Box.Bottom) <= lineYTol
                              && (ReferenceEquals(t, hitSeed) || SameStyleRun(hitSeed, t)))
@@ -845,21 +793,23 @@ public static partial class PdfOperations
                     if (c > 0)
                     {
                         double gap = cluster[c].Box.Left - cluster[c - 1].Box.Right;
-                        if (gap > hitSeed.VisualSizePt * 0.16 && !sbCluster.ToString().EndsWith(' ') && !cluster[c].Text.StartsWith(' '))
+                        if (gap > hitSeed.VisualSizePt * GapOfASpace && !sbCluster.ToString().EndsWith(' ') && !cluster[c].Text.StartsWith(' '))
                             sbCluster.Append(' ');
                     }
                     sbCluster.Append(cluster[c].Text);
                 }
 
+                cluster = [.. cluster.Select(c => asOnPage[c])];
+                hitSeed = asOnPage[hitSeed];
                 PdfRect lineBox = new(
                     cluster.Min(c => c.Box.Left),
                     cluster.Max(c => c.Box.Top),
                     cluster.Max(c => c.Box.Right),
                     cluster.Min(c => c.Box.Bottom));
 
-                var detHit = SampleFontStyleAtBoundsLocked(textPage, lineBox, hitSeed);
+                var detHit = SampleFontStyleAtBoundsLocked(textPage, lineBox, hitSeed, own: cluster);
                 bool hitInForm = cluster.Any(c => c.InForm), overPicture = hitSeed.IsInvisible;
-                return new EditableTextBlock(
+                var hit = new EditableTextBlock(
                     PageIndex: pageIndex,
                     ObjectIndices: hitInForm || overPicture ? [] : cluster.Where(c => c.Idx >= 0).Select(c => c.Idx).Distinct().ToArray(),
                     Bounds: lineBox,
@@ -874,7 +824,9 @@ public static partial class PdfOperations
                     OriginX: Math.Abs(hitSeed.AngleDeg) >= 0.75 ? hitSeed.MatX : (!double.IsNaN(detHit.OriginX) ? detHit.OriginX : hitSeed.MatX),
                     TextAngleDeg: hitSeed.AngleDeg,
                     IsInFormXObject: hitInForm,
-                    SelectionLineRects: [lineBox]);
+                    SelectionLineRects: [lineBox],
+                    Window: hitSeed.Window);
+                return overPicture ? AsPrintedLocked(src.Doc, hit, cluster) : hit;
             }
             finally
             {
@@ -923,6 +875,7 @@ public static partial class PdfOperations
     {
         int objCount = PdfiumNative.FPDFPage_CountObjects(page);
         var textObjs = new List<CollectedTextRun>(Math.Min(objCount, 256));
+        var fontsInside = new Dictionary<IntPtr, PdfEngine.FontInside>();
 
         void Collect(IntPtr obj, IntPtr parentForm, int topLevelIdx, PdfiumNative.FS_MATRIX parentMat, bool insideForm, int depth)
         {
@@ -968,6 +921,15 @@ public static partial class PdfOperations
             string txt = ReadTextObjStringLocked(obj, textPage);
             if (string.IsNullOrWhiteSpace(txt) && !includeInvisible) return;
 
+            // A cell of a spreadsheet cuts off what is too long for it. The rest is still in the file, under the cells beside it.
+            PdfRect? window = null;
+            PdfRect seen = PdfEngine.VisibleAreaLocked(obj, parentMat, new PdfRect(-1e6, 1e6, 1e6, -1e6));
+            if (!isInvisible && br - bl > bt - bb && (seen.Left > bl + 1 || seen.Right < br - 1))
+            {
+                (bl, br, window) = (Math.Max(bl, seen.Left), Math.Min(br, seen.Right), seen);
+                if (br - bl < 0.5) return;
+            }
+
             PdfiumNative.FS_MATRIX effMat = PdfiumNative.FPDFPageObj_GetMatrix(obj, out var ownMat)
                 ? (insideForm ? PdfiumNative.FS_MATRIX.Multiply(ownMat, parentMat) : ownMat)
                 : parentMat;
@@ -980,25 +942,32 @@ public static partial class PdfOperations
                 double sy = Math.Sqrt((double)effMat.C * effMat.C + (double)effMat.D * effMat.D);
                 double matScaleY = (sy > 0.01 && sy < 400.0) ? sy : 1.0;
                 double scaled = rawSz * matScaleY;
-                double boxEst = (bt - bb) * 0.92;
-                if (scaled is >= 4.0 and <= 144.0 && (boxEst < 3.0 || (scaled <= boxEst * 2.2 && scaled >= boxEst * 0.45)))
+                PdfRect along = Along(new PdfRect(bl, bt, br, bb), angleDeg);
+                double boxEst = (along.Top - along.Bottom) * 0.92; // the height of the line, also when it runs up or down the page
+                // Some fonts claim letters many times as high as they are; the box of their text is then far too high as well
+                if (scaled is >= 4.0 and <= MaxTextSize && scaled < boxEst * 0.45 && Math.Abs(effMat.B) < 0.01 * Math.Abs(effMat.A) && effMat.F > bb - 1 && effMat.F < bt + 1)
+                {
+                    fsz = (float)scaled;
+                    (bb, bt) = (Math.Max(bb, effMat.F - scaled * 0.25), Math.Min(bt, effMat.F + scaled * 0.95));
+                }
+                else if (scaled is >= 4.0 and <= MaxTextSize && (IsSlanted(angleDeg) || boxEst < 3.0 || (scaled <= boxEst * 2.2 && scaled >= boxEst * 0.45)))
                     fsz = (float)scaled;
                 else
-                    fsz = Math.Clamp((float)boxEst, 5f, 96f);
+                    fsz = Math.Clamp((float)boxEst, 5f, MaxTextSize);
             }
             else
             {
-                fsz = Math.Clamp((float)((bt - bb) * 0.92), 5f, 96f);
+                fsz = Math.Clamp((float)((bt - bb) * 0.92), 5f, MaxTextSize);
             }
 
             Color col = PdfiumNative.FPDFPageObj_GetFillColor(obj, out uint r, out uint g, out uint b, out uint a) && a > 10
-                ? Color.FromRgb((byte)r, (byte)g, (byte)b)
+                ? Color.FromArgb((byte)a, (byte)r, (byte)g, (byte)b)
                 : !insideForm && DrawnLettersLocked(page, topLevelIdx) is >= 0 and int drawn && PdfiumNative.FPDFPageObj_GetFillColor(PdfiumNative.FPDFPage_GetObject(page, drawn), out r, out g, out b, out _)
                     ? Color.FromRgb((byte)r, (byte)g, (byte)b)
                     : Colors.Black;
 
-            var (fam, isBold, isItalic) = DetectFontFromTextObjectLocked(obj, effMat, txt);
-            textObjs.Add(new CollectedTextRun(topLevelIdx, obj, parentForm, new PdfRect(bl, bt, br, bb), txt, fsz, col, angleDeg, insideForm, effMat.E, effMat.F, fam, isBold, isItalic, isInvisible));
+            var (fam, isBold, isItalic) = DetectFontFromTextObjectLocked(obj, effMat, txt, fontsInside);
+            textObjs.Add(new CollectedTextRun(topLevelIdx, obj, parentForm, new PdfRect(bl, bt, br, bb), txt, fsz, col, angleDeg, insideForm, effMat.E, effMat.F, fam, isBold, isItalic, isInvisible, window));
         }
 
         for (int i = 0; i < objCount; i++)
@@ -1040,6 +1009,67 @@ public static partial class PdfOperations
         return lines;
     }
 
+    /// <summary>The box as seen when the text runs from left to right. Text that runs up or down the page has its line height in the width of its box.</summary>
+    private static PdfRect Along(PdfRect b, double angleDeg) => Math.Abs(angleDeg - Math.Round(angleDeg / 90) * 90) > 2 ? b : ((((int)Math.Round(angleDeg / 90) % 4) + 4) % 4) switch
+    {
+        1 => new(b.Bottom, -b.Left, b.Top, -b.Right),
+        2 => new(-b.Right, -b.Bottom, -b.Left, -b.Top),
+        3 => new(-b.Top, b.Right, -b.Bottom, b.Left),
+        _ => b
+    };
+
+    /// <summary>Neither along nor across the page, such as a watermark. The box around such a text also holds much that does not belong to it.</summary>
+    private static bool IsSlanted(double angleDeg) => Math.Abs(angleDeg - Math.Round(angleDeg / 90) * 90) > 2;
+
+    /// <summary>The place of a text: its box, or for a slanted one a row of small boxes along its line.</summary>
+    private static List<PdfRect> Strips(CollectedTextRun r)
+    {
+        if (!IsSlanted(r.AngleDeg)) return [r.Box];
+        double a = r.AngleDeg * Math.PI / 180, cos = Math.Cos(a), sin = Math.Sin(a), size = Math.Max(2, r.VisualSizePt);
+        double w = r.Box.Right - r.Box.Left, h = r.Box.Top - r.Box.Bottom;
+        double length = Math.Max(size * 0.3, Math.Abs(cos) > Math.Abs(sin) ? (w - size * 0.7 * Math.Abs(sin)) / Math.Abs(cos) : (h - size * 0.7 * Math.Abs(cos)) / Math.Abs(sin));
+        var row = new List<PdfRect>();
+        double half = size * 0.3;
+        for (double along = 0; ; along += half)
+        {
+            along = Math.Min(along, length);
+            foreach (double up in new[] { -0.1, 0.2, 0.5, 0.8 })
+            {
+                double x = r.MatX + cos * along - sin * up * size, y = r.MatY + sin * along + cos * up * size;
+                row.Add(new PdfRect(x - half, y + half, x + half, y - half));
+            }
+            if (along >= length || row.Count > 4000) return row;
+        }
+    }
+
+    /// <summary>
+    /// A marked place can hold texts of several directions: words, and a watermark across them. What was marked is the direction
+    /// whose texts together have the same outline as the marked place.
+    /// </summary>
+    private static List<CollectedTextRun> OneDirection(List<CollectedTextRun> runs, IReadOnlyList<PdfRect> bands)
+    {
+        if (runs.Count < 2) return runs;
+        var ways = runs.GroupBy(r => Math.Round(r.AngleDeg / 3)).ToList();
+        if (ways.Count < 2) return runs;
+        double Fits(IEnumerable<CollectedTextRun> way)
+        {
+            double l = way.Min(r => r.Box.Left), t = way.Max(r => r.Box.Top), rr = way.Max(r => r.Box.Right), b = way.Min(r => r.Box.Bottom);
+            double bl = bands.Min(x => Math.Min(x.Left, x.Right)), br = bands.Max(x => Math.Max(x.Left, x.Right)), bb = bands.Min(x => Math.Min(x.Bottom, x.Top)), bt = bands.Max(x => Math.Max(x.Bottom, x.Top));
+            double both = Math.Max(0, Math.Min(rr, br) - Math.Max(l, bl)) * Math.Max(0, Math.Min(t, bt) - Math.Max(b, bb));
+            double alike = both / Math.Max(1, (rr - l) * (t - b) + (br - bl) * (bt - bb) - both);
+            // Words under a watermark can have its outline too, but they fill only a part of it
+            double filled = way.Any(r => IsSlanted(r.AngleDeg)) ? 1 : way.Sum(r => bands.Max(x => Math.Max(0, Math.Min(r.Box.Right, x.Right) - Math.Max(r.Box.Left, x.Left)) * Math.Max(0, Math.Min(r.Box.Top, x.Top) - Math.Max(r.Box.Bottom, x.Bottom)))) / Math.Max(1, bands.Sum(x => (x.Right - x.Left) * (x.Top - x.Bottom)));
+            return alike * Math.Min(1, filled * 1.4);
+        }
+        return [.. ways.OrderByDescending(Fits).First()];
+    }
+
+    private static CollectedTextRun Along(CollectedTextRun r)
+    {
+        PdfRect at = Along(new PdfRect(r.MatX, r.MatY, r.MatX, r.MatY), r.AngleDeg);
+        return r with { Box = Along(r.Box, r.AngleDeg), MatX = at.Left, MatY = at.Bottom };
+    }
+
     private static CollectedTextRun PickDominantStyleRun(List<CollectedTextRun> runs)
     {
         return runs
@@ -1058,12 +1088,14 @@ public static partial class PdfOperations
         double BaselineY,
         double OriginX);
 
+    /// <param name="own">Only letters of these pieces: in the same place can also stand what the cell beside it cuts off.</param>
     private static DetectedTextStyle SampleFontStyleAtBoundsLocked(
         IntPtr textPage,
         PdfRect box,
         CollectedTextRun? fallbackRun,
         float fallbackSizePt = 11f,
-        Color? fallbackColor = null)
+        Color? fallbackColor = null,
+        IReadOnlyList<CollectedTextRun>? own = null)
     {
         string defFam = fallbackRun?.FontFamily ?? "Helvetica";
         bool defBold = fallbackRun?.IsBold ?? false;
@@ -1071,7 +1103,8 @@ public static partial class PdfOperations
         float defSize = fallbackRun?.VisualSizePt ?? fallbackSizePt;
         Color defCol = fallbackRun?.Color ?? fallbackColor ?? Colors.Black;
 
-        if (textPage == IntPtr.Zero)
+        // In the box around a slanted text stand many letters that are not its own
+        if (textPage == IntPtr.Zero || (fallbackRun is not null && IsSlanted(fallbackRun.AngleDeg)))
             return new DetectedTextStyle(defFam, defBold, defItalic, defSize, defCol, double.NaN, double.NaN);
 
         int count = PdfiumNative.FPDFText_CountChars(textPage);
@@ -1079,6 +1112,7 @@ public static partial class PdfOperations
             return new DetectedTextStyle(defFam, defBold, defItalic, defSize, defCol, double.NaN, double.NaN);
 
         var styleCounts = new Dictionary<(string Fam, bool Bold, bool Italic), int>();
+        var fontsInside = new Dictionary<IntPtr, PdfEngine.FontInside>();
         var sizes = new List<double>(32);
         var baselines = new List<double>(32);
         double minOriginX = double.PositiveInfinity;
@@ -1093,6 +1127,7 @@ public static partial class PdfOperations
             if (!PdfiumNative.FPDFText_GetCharBox(textPage, i, out double cl, out double cr, out double cb, out double ct)) continue;
             double cx = (cl + cr) * 0.5, cy = (cb + ct) * 0.5;
             if (cx < box.Left - 0.5 || cx > box.Right + 0.5 || cy < box.Bottom - 0.5 || cy > box.Top + 0.5) continue;
+            if (own is not null && PdfiumNative.FPDFText_GetTextObject(textPage, i) is var of && of != IntPtr.Zero && !own.Any(r => r.ObjHandle == of)) continue;
 
             double rawSz = PdfiumNative.FPDFText_GetFontSize(textPage, i);
             double visSz = rawSz;
@@ -1111,7 +1146,7 @@ public static partial class PdfOperations
                 }
             }
             catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
-            if (visSz is >= 4.0 and <= 144.0) sizes.Add(visSz);
+            if (visSz is >= 4.0 and <= MaxTextSize) sizes.Add(visSz);
 
             if (PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double ox, out double oy))
             {
@@ -1120,7 +1155,7 @@ public static partial class PdfOperations
             }
 
             if (sampledColor is null && PdfiumNative.FPDFText_GetFillColor(textPage, i, out uint r, out uint g, out uint b, out uint a) && a > 10)
-                sampledColor = Color.FromRgb((byte)r, (byte)g, (byte)b);
+                sampledColor = Color.FromArgb((byte)a, (byte)r, (byte)g, (byte)b);
 
             int charWeight = -1;
             try { charWeight = PdfiumNative.FPDFText_GetFontWeight(textPage, i); }
@@ -1130,6 +1165,7 @@ public static partial class PdfOperations
             if (fLen > 1)
             {
                 string rawName = Encoding.UTF8.GetString(fontBuf, 0, (int)Math.Min(fLen, (uint)fontBuf.Length)).TrimEnd('\0');
+                (rawName, charWeight) = PdfEngine.NameAndWeight(PdfEngine.FontOf(textPage, i), rawName, charWeight, fontsInside);
                 bool isBold = charWeight >= 600 || IsBoldFontName(rawName) || (fFlags & 0x00040000) != 0 || defBold;
                 bool isItalic = IsItalicFontName(rawName) || (fFlags & 0x00000040) != 0 || defItalic;
                 string fam = ResolveIntelligentFamily(rawName, rawName, fFlags, string.Empty);
@@ -1541,20 +1577,28 @@ public static partial class PdfOperations
         string? password,
         int pageIndex,
         IReadOnlyList<PdfRect> selectionRects)
-        => DeleteTextSelectionOnPageCore(pdfBytes, password, pageIndex, selectionRects, allowFormUnwrap: true);
+    {
+        byte[] cut = DeleteTextSelectionOnPageCore(pdfBytes, password, pageIndex, selectionRects, allowFormUnwrap: true, exact: true, out IReadOnlyList<PdfRect>? narrow);
+        if (PageCheck.Same(pdfBytes, cut, password, pageIndex, narrow ?? selectionRects, 8, out string found)) return cut;
+        cut = DeleteTextSelectionOnPageCore(pdfBytes, password, pageIndex, selectionRects, allowFormUnwrap: true, exact: false, out narrow);
+        return PageCheck.Same(pdfBytes, cut, password, pageIndex, narrow ?? selectionRects, 8, out found) ? cut : throw PageCheck.Refused("EditText", pageIndex, found);
+    }
 
     private static byte[] DeleteTextSelectionOnPageCore(
         byte[] pdfBytes,
         string? password,
         int pageIndex,
         IReadOnlyList<PdfRect> selectionRects,
-        bool allowFormUnwrap)
+        bool allowFormUnwrap,
+        bool exact,
+        out IReadOnlyList<PdfRect>? slantedPlaces)
     {
+        slantedPlaces = null;
         if (selectionRects.Count == 0) return pdfBytes;
         var sw = Stopwatch.StartNew();
 
+        var covered = new List<PdfRect>();
         var camouflageIndices = new List<int>();
-        Color[]? bandBgColors = null;
 
         lock (PdfiumNative.SyncRoot)
         {
@@ -1569,6 +1613,24 @@ public static partial class PdfOperations
             try
             {
                 var runs = CollectAllPageTextRunsLocked(page, textPage, includeInvisible: true);
+                List<CollectedTextRun> under = [.. runs.Where(r => selectionRects.Any(b => Math.Min(r.Box.Right, b.Right) - Math.Max(r.Box.Left, b.Left) > 0.5
+                    && Math.Min(r.Box.Top, b.Top) - Math.Max(r.Box.Bottom, b.Bottom) >= Math.Min(r.Box.Top - r.Box.Bottom, b.Top - b.Bottom) * 0.4))];
+                double? way = null;
+                List<Point>? recognised = null;
+                if (under.Count > 0)
+                {
+                    List<CollectedTextRun> meant = OneDirection(under, selectionRects);
+                    way = meant[0].AngleDeg;
+                    runs.RemoveAll(r => Math.Abs(r.AngleDeg - way.Value) > 4);
+                    if (meant.TrueForAll(r => r.IsInvisible))
+                    {
+                        meant = RecognisedIn(meant, selectionRects);
+                        runs.RemoveAll(r => r.IsInvisible && !meant.Contains(r));
+                        recognised = [.. meant.Select(r => new Point(r.MatX, r.MatY))];
+                    }
+                    // Along the line of a slanted text, and only where it was marked
+                    if (IsSlanted(way.Value)) slantedPlaces = [.. meant.SelectMany(Strips).Where(s => selectionRects.Any(b => (s.Left + s.Right) / 2 >= b.Left - 1 && (s.Left + s.Right) / 2 <= b.Right + 1 && (s.Top + s.Bottom) / 2 >= b.Bottom - 1 && (s.Top + s.Bottom) / 2 <= b.Top + 1))];
+                }
                 var toRemoveTopIds = new HashSet<int>();
                 var toRemoveFormObjs = new List<(IntPtr ParentForm, IntPtr ObjHandle)>();
                 var seenFormObjs = new HashSet<nint>();
@@ -1689,7 +1751,7 @@ public static partial class PdfOperations
                                 string segText = sbSeg.ToString().Trim();
                                 if (string.IsNullOrEmpty(segText)) continue;
 
-                                var detSeg = SampleFontStyleAtBoundsLocked(textPage, run.Box, run);
+                                var detSeg = SampleFontStyleAtBoundsLocked(textPage, run.Box, run, own: [run]);
                                 string fontChoice = BuildEditFontChoice(detSeg.FontFamily, detSeg.IsBold, detSeg.IsItalic, segText);
                                 double segBaseY = !double.IsNaN(detSeg.BaselineY) ? detSeg.BaselineY : seg[0].Oy;
                                 preservedFragments.Add((segText, seg[0].Ox, segBaseY, run.AngleDeg, detSeg.FontSizePt, detSeg.FillColor, fontChoice));
@@ -1704,8 +1766,24 @@ public static partial class PdfOperations
                         camouflageIndices.Add(bi);
                 }
 
+                // What is painted over are the printed letters, not the box of the recognised text, which can reach into the next line
+                List<(PdfRect Box, Color Paper)> Cover(List<int> which)
+                {
+                    Color[] around = SampleBackgroundColorsBatchLocked(src.Doc, pageIndex, selectionRects, which);
+                    return [.. which.SelectMany((i, k) => recognised is { Count: > 0 } && PrintedLineLocked(src.Doc, pageIndex, selectionRects[i], way ?? 0, "Ag") is { } line ? line.Boxes.Select(b => (b, line.Paper)) : [(selectionRects[i], around[k])])];
+                }
                 if (toRemoveTopIds.Count == 0 && toRemoveFormObjs.Count == 0 && camouflageIndices.Count == 0)
                     return pdfBytes;
+
+                // The letters go out of the page text itself, and nothing else on the page is written anew
+                if (exact && toRemoveTopIds.Count + toRemoveFormObjs.Count > 0 && !toRemoveTopIds.Any(i => DrawnLettersLocked(page, i) >= 0)
+                    && PdfComposer.CutLetters(pdfBytes, password, pageIndex, slantedPlaces ?? selectionRects, drawings: false, out _, way, recognised) is { } cut)
+                {
+                    AppLogger.Action("EditText", $"Deleted selected passage on page {pageIndex + 1} ({selectionRects.Count} band(s), exact) in {sw.ElapsedMilliseconds}ms");
+                    if (camouflageIndices.Count == 0) return cut;
+                    var cover = Cover(camouflageIndices);
+                    return OutOfPictures(Covered(cut, password, pageIndex, [.. cover.Select(k => k.Box)], [.. cover.Select(k => k.Paper)]), password, pageIndex, [.. cover.Select(k => k.Box)]);
+                }
 
                 // PDFium's FPDFFormObj_RemoveObject does not rewrite nested Form XObject streams on FPDFPage_GenerateContent.
                 // Unwrap Form XObjects into top-level page content first so matching vector text objects are truly deleted (0 ghost selection).
@@ -1718,7 +1796,7 @@ public static partial class PdfOperations
                         loadedFonts.Clear();
                         if (textPage != IntPtr.Zero) { PdfiumNative.FPDFText_ClosePage(textPage); textPage = IntPtr.Zero; }
                         if (page != IntPtr.Zero) { PdfiumNative.FPDF_ClosePage(page); page = IntPtr.Zero; }
-                        return DeleteTextSelectionOnPageCore(unwrappedPdf, password, pageIndex, selectionRects, allowFormUnwrap: false);
+                        return DeleteTextSelectionOnPageCore(unwrappedPdf, password, pageIndex, selectionRects, allowFormUnwrap: false, exact: false, out _);
                     }
                 }
 
@@ -1742,9 +1820,7 @@ public static partial class PdfOperations
 
                 if (camouflageIndices.Count > 0)
                 {
-                    bandBgColors = SampleBackgroundColorsBatchLocked(src.Doc, pageIndex, selectionRects, camouflageIndices);
-                    for (int ci = 0; ci < camouflageIndices.Count; ci++)
-                        InsertCamouflagePatchLocked(page, selectionRects[camouflageIndices[ci]], bandBgColors[ci]);
+                    foreach (var (box, paper) in Cover(camouflageIndices)) { InsertCamouflagePatchLocked(page, box, paper); covered.Add(box); }
                 }
 
                 foreach (var frag in preservedFragments)
@@ -1785,7 +1861,7 @@ public static partial class PdfOperations
 
             byte[] result = QpdfGraphicsStates.Keep(pdfBytes, SavePdfiumDocLocked(src.Doc), password);
             AppLogger.Action("EditText", $"Deleted selected passage on page {pageIndex + 1} ({selectionRects.Count} band(s)) in {sw.ElapsedMilliseconds}ms");
-            return result;
+            return OutOfPictures(result, password, pageIndex, covered);
         }
     }
 
@@ -1859,6 +1935,41 @@ public static partial class PdfOperations
         {
             if (bitmap != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(bitmap);
             PdfiumNative.FPDF_ClosePage(page);
+        }
+    }
+
+    private static string StillUnderTheCover(int page) => $"The old words on page {page + 1} are covered, but they stand in a picture of an unusual kind and are still in it. Whoever takes the cover off can read them. Redact takes them out for good.";
+
+    /// <summary>What was painted over goes out of the pictures below as well, or it could be uncovered again.</summary>
+    private static byte[] OutOfPictures(byte[] pdf, string? password, int page, IReadOnlyList<PdfRect> covered)
+    {
+        if (covered.Count == 0) return pdf;
+        byte[]? cut = PdfComposer.CutLetters(pdf, password, page, covered, drawings: false, out string? why, points: true, onlyPictures: true);
+        if (cut is null && why == PdfComposer.NothingThere) return pdf;
+        if (cut is not null && !PageCheck.Same(pdf, cut, password, page, covered, 8, out string seen))
+        {
+            AppLogger.Warn("EditText", $"The picture on page {page + 1} would change elsewhere", seen);
+            (cut, why) = (null, PdfComposer.PictureKept);
+        }
+        if (cut is null || why == PdfComposer.PictureKept) LeftOut.Say(StillUnderTheCover(page));
+        return cut ?? pdf;
+    }
+
+    /// <summary>Paints over places of a page, for text that is part of a picture.</summary>
+    private static byte[] Covered(byte[] pdf, string? password, int pageIndex, IReadOnlyList<PdfRect> rects, Color[] colours)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdf, password);
+            IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
+            if (page == IntPtr.Zero) throw new InvalidOperationException($"Failed to load page {pageIndex + 1}.");
+            try
+            {
+                for (int i = 0; i < rects.Count; i++) InsertCamouflagePatchLocked(page, rects[i], i < colours.Length ? colours[i] : Colors.White);
+                PdfiumNative.FPDFPage_GenerateContent(page);
+            }
+            finally { PdfiumNative.FPDF_ClosePage(page); }
+            return QpdfGraphicsStates.Keep(pdf, SavePdfiumDocLocked(src.Doc), password);
         }
     }
 
@@ -2116,6 +2227,24 @@ public static partial class PdfOperations
         allProtected.AddRange(plan.ManualProtectZones);
         allProtected.AddRange(plan.AutoProtectedLines);
 
+        // The exact way: letters, lines and pictures under the box leave the page text, and the rest of the page is not touched
+        if ((PdfComposer.CutLetters(pdfBytes, password, pageIndex, safeRects, drawings: true, out string? why, points: true) ?? (why == PdfComposer.NothingThere ? pdfBytes : null)) is { } exact)
+        {
+            Color[] paper;
+            lock (PdfiumNative.SyncRoot)
+            {
+                using var src = new PdfiumDocHandle(exact, password);
+                paper = SampleBackgroundColorsBatchLocked(src.Doc, pageIndex, safeRects, [.. Enumerable.Range(0, safeRects.Count)]);
+            }
+            exact = Covered(exact, password, pageIndex, safeRects, paper);
+            if (PageCheck.Same(pdfBytes, exact, password, pageIndex, safeRects, 8, out _))
+            {
+                if (why == PdfComposer.PictureKept) LeftOut.Say(StillUnderTheCover(pageIndex));
+                AppLogger.Action("EraseRegion", $"Erased {Words.N(safeRects.Count, "sub-rect")} on page {pageIndex + 1} (exact, [{Words.N(plan.AutoProtectedLines.Count, "border")}]) in {sw.ElapsedMilliseconds}ms");
+                return exact;
+            }
+        }
+
         // Step 1: Surgically remove all text objects intersecting ONLY the safe non-protected sub-rectangles
         byte[] working = DeleteTextSelectionOnPage(pdfBytes, password, pageIndex, safeRects);
 
@@ -2195,7 +2324,7 @@ public static partial class PdfOperations
                 $"Smart-erased {Words.N(safeRects.Count, "sub-rect")} ({normRect.Right - normRect.Left:0}x{normRect.Top - normRect.Bottom:0}pt, " +
                 $"autoProtect={autoProtectBorders} [{Words.N(plan.AutoProtectedLines.Count, "border")}], manualProtect={plan.ManualProtectZones.Count}, " +
                 $"stripped {Words.N(removedObjs, "obj")}) on page {pageIndex + 1} in {sw.ElapsedMilliseconds}ms");
-            return result;
+            return PageCheck.Same(pdfBytes, result, password, pageIndex, safeRects, 8, out string seen) ? OutOfPictures(result, password, pageIndex, safeRects) : throw PageCheck.Refused("EraseRegion", pageIndex, seen);
         }
     }
 
@@ -2220,9 +2349,13 @@ public static partial class PdfOperations
         Color textColor,
         bool deleteOnly = false,
         Color? camouflageBgColor = null)
+        => ApplyInPlaceTextEdit(pdfBytes, password, target, newText, fontFamilyChoice, fontSizePt, textColor, deleteOnly, camouflageBgColor, exact: true);
+
+    private static byte[] ApplyInPlaceTextEdit(byte[] pdfBytes, string? password, EditableTextBlock target, string newText, string fontFamilyChoice, float fontSizePt, Color textColor, bool deleteOnly, Color? camouflageBgColor, bool exact)
     {
         var sw = Stopwatch.StartNew();
-        fontSizePt = Math.Clamp(fontSizePt, 5f, 96f);
+        byte[] result;
+        fontSizePt = Math.Clamp(fontSizePt, 5f, MaxTextSize);
 
         bool effectiveDelete = deleteOnly || string.IsNullOrWhiteSpace(newText);
         // Clicked beside any text and typed nothing: nothing to remove, so nothing may be painted over
@@ -2231,11 +2364,22 @@ public static partial class PdfOperations
 
         bool unwrappedFormPage = false;
         byte[] workingBytes = pdfBytes;
-        if (target.IsInFormXObject && TryUnwrapFormXObjectsOnPage(pdfBytes, password, target.PageIndex, out byte[] unwrappedPdf))
+        // The letters are taken out of the page text itself; PDFium then only adds the new text and leaves the page as it is
+        IReadOnlyList<PdfRect> places = target.SelectionLineRects is { Count: > 0 } lines0 ? lines0 : [target.Bounds];
+        bool taken = false, nothingThere = target.ObjectIndices.Length == 0 && string.IsNullOrWhiteSpace(target.Text);
+        double? way = target.ObjectIndices.Length > 0 || target.IsInFormXObject ? target.TextAngleDeg : null;
+        bool drawnLetters = LookAt(pdfBytes, password, target, ref places);
+        if (exact && !nothingThere && !drawnLetters)
+        {
+            if (PdfComposer.CutLetters(pdfBytes, password, target.PageIndex, target.RecognisedRects ?? places, drawings: false, out string? why, way, target.RecognisedStarts, target.Window) is { } cut) (workingBytes, taken) = (cut, true);
+            else AppLogger.Info("EditText", $"The older way of editing is used on page {target.PageIndex + 1}: {why}");
+        }
+        if (!taken && target.IsInFormXObject && TryUnwrapFormXObjectsOnPage(pdfBytes, password, target.PageIndex, out byte[] unwrappedPdf))
         {
             workingBytes = unwrappedPdf;
             unwrappedFormPage = true;
         }
+        var written = new List<PdfRect>();
 
         lock (PdfiumNative.SyncRoot)
         {
@@ -2250,8 +2394,9 @@ public static partial class PdfOperations
             IntPtr font = IntPtr.Zero;
             try
             {
-                bool removedVisibleFormVector = false;
-                if (!target.IsScannedFallback && target.ObjectIndices.Length > 0)
+                bool removedVisibleFormVector = taken && target.IsInFormXObject;
+                if (taken) { }
+                else if (!target.IsScannedFallback && target.ObjectIndices.Length > 0)
                 {
                     RemoveTextsLocked(page, target.ObjectIndices);
                 }
@@ -2261,9 +2406,7 @@ public static partial class PdfOperations
                     IntPtr editTextPage = PdfiumNative.FPDFText_LoadPage(page);
                     try
                     {
-                        IReadOnlyList<PdfRect> targetBands = (target.SelectionLineRects is { Count: > 0 })
-                            ? target.SelectionLineRects
-                            : [target.Bounds];
+                        IReadOnlyList<PdfRect> targetBands = target.RecognisedRects ?? (target.SelectionLineRects is { Count: > 0 } ? target.SelectionLineRects : [target.Bounds]);
                         var pageRuns = CollectAllPageTextRunsLocked(page, editTextPage, includeInvisible: true);
                         var rmTop = new HashSet<int>();
                         var rmForm = new List<(IntPtr Form, IntPtr Obj, bool IsVis)>();
@@ -2401,9 +2544,12 @@ public static partial class PdfOperations
                     for (int li = 0; li < lines.Count; li++)
                     {
                         if (string.IsNullOrEmpty(lines[li])) continue;
-                        var txtObj = new ShapedText.Placed(src.Doc, font, fontSizePt, lines[li], bold, textColor, 255);
+                        var txtObj = new ShapedText.Placed(src.Doc, font, fontSizePt, lines[li], bold, textColor, textColor.A);
                         double down = li * lineStep - up;
                         txtObj.Transform(cos, sin, -sin, cos, startXAll - back * cos + down * sin, baseY - back * sin - down * cos);
+                        txtObj.Bounds(out float wl, out float wb, out float wr, out float wt);
+                        written.AddRange(Strips(new CollectedTextRun(-1, IntPtr.Zero, IntPtr.Zero, new PdfRect(wl, wt, wr, wb), lines[li], fontSizePt, textColor, rad == 0 ? 0 : target.TextAngleDeg, false,
+                            startXAll - back * cos + down * sin, baseY - back * sin - down * cos, "", false, false)));
                         txtObj.InsertInto(page);
                     }
                 }
@@ -2416,9 +2562,50 @@ public static partial class PdfOperations
                 PdfiumNative.FPDF_ClosePage(page);
             }
 
-            byte[] result = QpdfGraphicsStates.Keep(workingBytes, SavePdfiumDocLocked(src.Doc), password);
-            AppLogger.Action("EditText", $"{(effectiveDelete ? "Deleted" : "Edited")} text block on page {target.PageIndex + 1} (vector={!target.IsScannedFallback}, camBg={patchFill?.ToString() ?? "none"}) in {sw.ElapsedMilliseconds}ms");
-            return result;
+            result = QpdfGraphicsStates.Keep(workingBytes, SavePdfiumDocLocked(src.Doc), password);
+            // The cell still cuts its text off, or it would run over the cells beside it. Text that was made longer is shown whole.
+            if (taken && !effectiveDelete && target.Window is PdfRect cell && newText.Trim().Length <= target.Text.Length)
+                result = PdfComposer.ClipLastContent(result, password, target.PageIndex, cell) ?? result;
+            AppLogger.Action("EditText", $"{(effectiveDelete ? "Deleted" : "Edited")} text block on page {target.PageIndex + 1} (vector={!target.IsScannedFallback}, exact={taken}, camBg={patchFill?.ToString() ?? "none"}) in {sw.ElapsedMilliseconds}ms");
+        }
+        return PageCheck.Same(pdfBytes, result, password, target.PageIndex, [.. places, .. written], fontSizePt, out string seen)
+            ? target.IsScannedFallback && patchFill is not null ? OutOfPictures(result, password, target.PageIndex, target.SelectionLineRects is { Count: > 1 } covers ? covers : [target.Bounds]) : result
+            : taken ? ApplyInPlaceTextEdit(pdfBytes, password, target, newText, fontFamilyChoice, fontSizePt, textColor, deleteOnly, camouflageBgColor, exact: false)
+            : throw PageCheck.Refused("EditText", target.PageIndex, seen);
+    }
+
+    /// <summary>
+    /// True for Hindi written by this app: drawn letters with unseen text behind them, and both must go together.
+    /// For a slanted text the places become narrow ones along its line.
+    /// </summary>
+    private static bool LookAt(byte[] pdf, string? password, EditableTextBlock target, ref IReadOnlyList<PdfRect> places)
+    {
+        bool slanted = IsSlanted(target.TextAngleDeg);
+        if (target.ObjectIndices.Length == 0 && !slanted) return false;
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdf, password);
+            IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, target.PageIndex);
+            if (page == IntPtr.Zero) return false;
+            try
+            {
+                if (slanted)
+                {
+                    IntPtr textPage = PdfiumNative.FPDFText_LoadPage(page);
+                    try
+                    {
+                        PdfRect box = target.Bounds;
+                        List<PdfRect> along = [.. CollectAllPageTextRunsLocked(page, textPage)
+                            .Where(r => target.ObjectIndices.Length > 0 ? r.Idx >= 0 && target.ObjectIndices.Contains(r.Idx)
+                                : r.InForm && Math.Abs(r.AngleDeg - target.TextAngleDeg) < 2 && r.Box.Left >= box.Left - 1 && r.Box.Right <= box.Right + 1 && r.Box.Bottom >= box.Bottom - 1 && r.Box.Top <= box.Top + 1)
+                            .SelectMany(Strips)];
+                        if (along.Count > 0) places = along;
+                    }
+                    finally { if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage); }
+                }
+                return target.ObjectIndices.Any(i => DrawnLettersLocked(page, i) >= 0);
+            }
+            finally { PdfiumNative.FPDF_ClosePage(page); }
         }
     }
 }

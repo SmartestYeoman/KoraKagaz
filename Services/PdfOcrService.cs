@@ -146,51 +146,6 @@ public static partial class PdfOcrService
         || GetInstalledLanguages().Any(l => l.Tag.StartsWith("hi", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Installs or updates Microsoft Visual C++ 2015-2022+ x64 Runtime via Windows winget (interactive terminal) or opens
-    /// Microsoft's official download link if winget is unavailable. Never uses silent background HTTP downloads.
-    /// </summary>
-    public static async Task<(bool LaunchedWinget, bool NowReady, string Message)> InstallHindiOcrDependenciesAsync()
-    {
-        var (loaded, needsUpdate, _) = CheckVcRedistX64Live();
-        if (loaded && !needsUpdate)
-            return (false, HasTesseractModel("hin"), HasTesseractModel("hin") ? "Hindi OCR dependencies are already up to date." : "VC++ runtime is up to date, but tessdata\\hin.traineddata is missing (reinstall KoraKagaz).");
-
-        string wingetVerb = (loaded && needsUpdate) ? "upgrade" : "install";
-        try
-        {
-            using var proc = Outside.Start(new ProcessStartInfo
-            {
-                FileName = "winget",
-                Arguments = $"{wingetVerb} --id Microsoft.VCRedist.2015+.x64 --exact --accept-package-agreements --accept-source-agreements",
-                UseShellExecute = true
-            });
-            if (proc is not null)
-            {
-                await proc.WaitForExitAsync().ConfigureAwait(false);
-                bool ready = IsVcRedistX64Installed() && HasTesseractModel("hin");
-                return (true, ready, ready
-                    ? "Microsoft Visual C++ x64 Runtime installed — Hindi OCR is ready!"
-                    : "Installer finished. If Hindi OCR is still not detected, restart KoraKagaz once or click Skip to use English.");
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("OCR", "winget unavailable for VC++ Redistributable; opening official Microsoft download", ex.Message);
-        }
-
-        try
-        {
-            Outside.Start(new ProcessStartInfo(VcRedistDownloadUrl) { UseShellExecute = true });
-            return (false, false, "Opened official Microsoft VC++ x64 Runtime download in your browser. Run vc_redist.x64.exe, then click Re-check or Skip.");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("OCR", "Failed to open VC++ Redistributable download link", ex.Message);
-            return (false, false, "Could not launch installer automatically. Please install Microsoft Visual C++ 2015-2022 Redistributable (x64), or click Skip.");
-        }
-    }
-
-    /// <summary>
     /// Ensures Hindi OCR dependencies are ready before running Hindi/Bilingual OCR.
     /// If missing, prompts the user with two choices: Install Dependencies or Skip (continue with English OCR).
     /// Returns false only if the user dismisses/cancels the dialog without choosing Install or Skip.
@@ -2297,7 +2252,7 @@ public static partial class PdfOcrService
                 {
                     bool onlyInvisible = engine.HasOnlyInvisibleText(p);
                     string existingText = engine.GetPageText(p);
-                    TextQualityReport tq = TextQualitySanitizer.EvaluateTextQuality(existingText);
+                    TextQualityReport tq = await TrueText.JudgeAsync(engine, p, existingText, ct).ConfigureAwait(false);
                     bool replaceStaleOcr = onlyInvisible && (
                         tq.NeedsOcrFallback ||
                         (effectiveTag.StartsWith("hi", StringComparison.OrdinalIgnoreCase) && !existingText.Any(ch => ch is >= '\u0900' and <= '\u097F')));
@@ -2328,7 +2283,7 @@ public static partial class PdfOcrService
                 }
 
                 OcrPageResult res = await RecognizePageAsync(engine, p, languageTag, dpi: 300, ct).ConfigureAwait(false);
-                if (existingChars > 0) res = WithoutVisibleText(engine, res);
+                if (existingChars > 0) res = await WithoutVisibleText(engine, res, ct).ConfigureAwait(false);
                 if (res.Words.Count > 0)
                 {
                     ocrResults.Add(res);
@@ -2362,9 +2317,9 @@ public static partial class PdfOcrService
     /// Leaves out words that the page already shows as real text; a hidden copy on top would double every search hit and every copied word.
     /// Real text that is unreadable (a broken font) does not count.
     /// </summary>
-    private static OcrPageResult WithoutVisibleText(PdfEngine engine, OcrPageResult res)
+    private static async Task<OcrPageResult> WithoutVisibleText(PdfEngine engine, OcrPageResult res, CancellationToken ct)
     {
-        if (engine.HasOnlyInvisibleText(res.PageIndex) || TextQualitySanitizer.EvaluateTextQuality(engine.GetPageText(res.PageIndex)).NeedsOcrFallback) return res;
+        if (engine.HasOnlyInvisibleText(res.PageIndex) || (await TrueText.JudgeAsync(engine, res.PageIndex, engine.GetPageText(res.PageIndex), ct).ConfigureAwait(false)).NeedsOcrFallback) return res;
         PageCoordMap map = engine.GetPageCoordMap(res.PageIndex, res.ImageWidth, res.ImageHeight, 0);
         if (!map.IsValid) return res;
         var letters = engine.GetTextLayout(res.PageIndex).Chars.Where(c => c.HasBox).Select(c => map.PdfToDip((c.Left + c.Right) / 2, (c.Bottom + c.Top) / 2)).ToList();
@@ -2730,6 +2685,7 @@ public static partial class PdfOcrService
             IntPtr font = IntPtr.Zero;
             try
             {
+                pdfBytes = QpdfPageTree.ForEditing(pdfBytes, password);
                 mem = SafeHGlobalBuffer.FromBytes(pdfBytes);
                 doc = PdfiumNative.FPDF_LoadMemDocument(mem.Pointer, pdfBytes.Length, password);
                 if (doc == IntPtr.Zero)

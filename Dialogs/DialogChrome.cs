@@ -14,7 +14,6 @@ using Button = System.Windows.Controls.Button;
 using Grid = System.Windows.Controls.Grid;
 using ListBox = System.Windows.Controls.ListBox;
 using ListBoxItem = System.Windows.Controls.ListBoxItem;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using RadioButton = System.Windows.Controls.RadioButton;
@@ -309,11 +308,12 @@ internal static class DialogChrome
             if (leftItems is { Length: > 0 })
             {
                 // In a narrow window the buttons go on a second line instead of under the ones on the right
-                var leftPanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+                var leftPanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
                 for (int i = 0; i < leftItems.Length; i++)
                 {
-                    if (leftItems[i] is FrameworkElement fe && i > 0 && fe.Margin == new Thickness(0))
-                        fe.Margin = new Thickness(8, 0, 0, 0);
+                    // The gap stands on the right, so that a second line begins where the first does
+                    if (leftItems[i] is FrameworkElement fe && fe.Margin == new Thickness(0))
+                        fe.Margin = new Thickness(0, 2, 8, 2);
                     leftPanel.Children.Add(leftItems[i]);
                 }
                 Grid.SetColumn(leftPanel, 0);
@@ -440,7 +440,8 @@ internal static class DialogChrome
         DockPanel.SetDock(rightHost, Dock.Right);
         headerDock.Children.Add(rightHost);
 
-        var titleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        // The title comes last, so that it gets the room that icon and label leave, and is shortened instead of pushing them out
+        var titleLeft = new DockPanel { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
         if (showLogo)
         {
             var mark = KoraKagazBrand.CreateLogoMark(17, animated: false);
@@ -462,14 +463,15 @@ internal static class DialogChrome
             VerticalAlignment = VerticalAlignment.Center
         };
         titleTb.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInkBrush");
-        titleLeft.Children.Add(titleTb);
 
         if (!string.IsNullOrEmpty(subtitleChip))
         {
             var chip = Chip(subtitleChip, "muted");
             chip.Margin = new Thickness(8, 0, 0, 0);
+            DockPanel.SetDock(chip, Dock.Right);
             titleLeft.Children.Add(chip);
         }
+        titleLeft.Children.Add(new MiddleText(titleTb));
 
         headerDock.Children.Add(titleLeft);
         headerBar.Child = headerDock;
@@ -839,7 +841,7 @@ internal static class DialogChrome
         {
             CornerRadius = new CornerRadius(5),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(7, 2, 7, 2),
+            Padding = new Thickness(8, 2, 8, 2),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             SnapsToDevicePixels = false,
@@ -1071,7 +1073,7 @@ internal static class DialogChrome
         {
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 11, 12, 11),
+            Padding = new Thickness(12, 12, 12, 12), // multiples of 4 stay whole at 125 %, otherwise the last line is cut
             Child = sp
         };
         card.SetResourceReference(Border.BackgroundProperty, "KoraKagazWellBrush");
@@ -1400,7 +1402,7 @@ internal static class ListBoxDragReorderBehavior
 
         listBox.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            dragStartPt = e.GetPosition(listBox);
+            dragStartPt = e.At(listBox);
             ListBoxItem? item = FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject);
             dragSourceIdx = item is not null ? listBox.ItemContainerGenerator.IndexFromContainer(item) : -1;
         };
@@ -1411,7 +1413,7 @@ internal static class ListBoxDragReorderBehavior
         {
             if (e.LeftButton != MouseButtonState.Pressed || dragSourceIdx < 0 || dragSourceIdx >= items.Count)
                 return;
-            Vector diff = e.GetPosition(listBox) - dragStartPt;
+            Vector diff = e.At(listBox) - dragStartPt;
             if (Math.Abs(diff.X) < SystemParameters.MinimumHorizontalDragDistance &&
                 Math.Abs(diff.Y) < SystemParameters.MinimumVerticalDragDistance)
                 return;

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -31,7 +32,17 @@ public sealed record XfaFieldInfo(
     IReadOnlyList<string> Options,
     string OnValue = "1",
     string OffValue = "0",
-    bool IsReadOnly = false);
+    bool IsReadOnly = false)
+{
+    /// <summary>Where its value stands when the form itself says so: a path, or empty when the form keeps the field out of its data.</summary>
+    internal string? Bound { get; init; }
+
+    /// <summary>A list can show one thing and keep another ("Rajasthan" and "08"): what is kept, in the order of <see cref="Options"/>. Empty when both are the same.</summary>
+    internal IReadOnlyList<string> Kept { get; init; } = [];
+
+    internal string Shown(string kept) => Kept.Count > 0 && Kept.ToList().IndexOf(kept.Trim()) is >= 0 and var i ? Options[i] : kept;
+    internal string ToKeep(string shown) => Kept.Count > 0 && Options.ToList().IndexOf(shown.Trim()) is >= 0 and var i ? Kept[i] : shown;
+}
 
 public sealed record XfaFormInfo(
     bool IsXfaOnly,
@@ -110,12 +121,23 @@ public static class PdfXfaService
             return null;
 
         var dataValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var dataByLocalName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (!string.IsNullOrWhiteSpace(datasetsXml))
-            CollectDatasetValues(datasetsXml, dataValues, dataByLocalName);
 
         var fields = new List<XfaFieldInfo>();
         string title = "Dynamic XFA Form";
+
+        void ReadData(string formRoot)
+        {
+            if (string.IsNullOrWhiteSpace(datasetsXml)) return;
+            try
+            {
+                XDocument d = ParseXmlSafe(datasetsXml, LoadOptions.None);
+                if ((DataElement(d) ?? d.Root) is { } data) foreach ((string path, XElement at) in DataLeaves(data, formRoot)) dataValues[path] = at.Value.Trim();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("XFA", "The form's data cannot be read", ex.Message);
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(templateXml))
         {
@@ -126,11 +148,15 @@ public static class PdfXfaService
                 string? rootName = rootSubform.Attribute("name")?.Value;
                 if (!string.IsNullOrWhiteSpace(rootName))
                     title = PrettifyName(rootName);
-                WalkTemplateNode(rootSubform, "", "", fields, dataValues, dataByLocalName);
+                ReadData(rootName ?? "");
+                WalkTemplateNode(rootSubform, "", "", fields, dataValues, place: new DataPlace(rootName ?? "", Told: false));
+                Dictionary<string, string> match = MatchBound(fields, [], dataValues.Keys);
+                fields = [.. fields.Select(f => match.TryGetValue(f.Key, out string? path) ? f with { Value = f.Shown(dataValues[path]) } : f)];
             }
         }
 
         // Fallback: if template had no explicit <field> elements, expose <xfa:data> leaf elements directly
+        if (fields.Count == 0 && dataValues.Count == 0) ReadData("");
         if (fields.Count == 0 && dataValues.Count > 0)
         {
             foreach (var kv in dataValues)
@@ -145,11 +171,39 @@ public static class PdfXfaService
     }
 
     /// <summary>Updates &lt;xfa:datasets&gt;&lt;xfa:data&gt; XML directly inside the PDF's /XFA stream so standard XFA viewers &amp; govt portals read the new values natively.</summary>
+    /// <summary>
+    /// Values typed into the ordinary fields of a form that holds its data twice. Those fields are called "Form[0].#subform[1].Row[1].Name[0]":
+    /// counted from 0, with parts that have no name. The form data count from 1.
+    /// </summary>
+    public static byte[] SaveFieldValues(byte[] pdfBytes, string? password, IReadOnlyDictionary<string, string> values)
+    {
+        if (ParseXfa(pdfBytes, password) is not { } info) return pdfBytes;
+        static string Ours(string name) => string.Join('.', name.Split('.').Select(p =>
+            Regex.Replace(p, @"\[(\d{1,6})\]$", m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) is var n and > 0 ? $"[{n + 1}]" : "")));
+        var named = values.GroupBy(v => Ours(v.Key)).ToDictionary(g => g.Key, g => g.First().Value, StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> match = MatchFields(named.Keys, info.Fields.Select(f => f.Key));
+        if (match.Count < named.Count) throw new InvalidOperationException($"{named.Count - match.Count} field(s) have no counterpart in the form data.");
+        return SaveXfaEdits(pdfBytes, password, match.ToDictionary(m => m.Value, m => InTheirWords(info.Fields.First(f => f.Key.Equals(m.Value, StringComparison.OrdinalIgnoreCase)), named[m.Key])));
+
+        // The fields on the page say "Off" for an empty box; the form data has words of its own, such as 0 or No
+        static string InTheirWords(XfaFieldInfo f, string value) => f.Kind switch
+        {
+            XfaFieldKind.CheckBox => value is "Off" or "" || value == f.OffValue && value != f.OnValue ? f.OffValue : f.OnValue,
+            XfaFieldKind.RadioGroup when value.Length > 0 && f.Options.Count > 0 && !f.Options.Contains(value) => throw new InvalidOperationException($"The choice made for \"{f.Caption}\" has no counterpart in the form data."),
+            _ => value,
+        };
+    }
+
     public static byte[] SaveXfaEdits(byte[] pdfBytes, string? password, IReadOnlyDictionary<string, string> updatedValues)
     {
         if (updatedValues.Count == 0 || !ContainsXfaMarker(pdfBytes)) return pdfBytes;
         var sw = Stopwatch.StartNew();
 
+        XfaFormInfo? before = ParseXfa(pdfBytes, password);
+        // Two fields can show the same value: the one that was changed counts, and the other follows
+        foreach (var same in (before?.Fields ?? []).Where(f => f.Bound is { Length: > 0 }).GroupBy(f => f.Bound!.Replace("[1]", ""), StringComparer.OrdinalIgnoreCase).Where(g => g.Skip(1).Any()))
+            if (same.LastOrDefault(f => updatedValues.TryGetValue(f.Key, out string? v) && v != f.Value) is { } changed)
+                updatedValues = updatedValues.Where(u => !same.Any(f => f.Key == u.Key)).Concat(same.Select(f => KeyValuePair.Create(f.Key, updatedValues[changed.Key]))).ToDictionary();
         using PdfDocument doc = OpenSharpForModify(pdfBytes, password);
 
         PdfDictionary? acroForm = ResolveDict(doc.Internals.Catalog.Elements["/AcroForm"]);
@@ -159,7 +213,7 @@ public static class PdfXfaService
         if (xfaItem is PdfDictionary singleStream && singleStream.Stream is not null)
         {
             string xml = DecodeXmlBytes(ReadStreamBytes(singleStream));
-            string updated = PatchDatasetsXml(xml, updatedValues, wrapInXdpDatasetsIfMissing: false);
+            string updated = PatchDatasetsXml(xml, updatedValues, before?.Fields ?? []);
             WriteStreamXml(singleStream, updated);
         }
         else if (xfaItem is PdfArray arr)
@@ -178,13 +232,13 @@ public static class PdfXfaService
             if (datasetsStream is not null && datasetsStream.Stream is not null)
             {
                 string xml = DecodeXmlBytes(ReadStreamBytes(datasetsStream));
-                string updated = PatchDatasetsXml(xml, updatedValues, wrapInXdpDatasetsIfMissing: true);
+                string updated = PatchDatasetsXml(xml, updatedValues, before?.Fields ?? []);
                 WriteStreamXml(datasetsStream, updated);
             }
             else
             {
                 // Create a new datasets stream and insert into /XFA array before postamble
-                string freshXml = PatchDatasetsXml("<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1/></xfa:data></xfa:datasets>", updatedValues, wrapInXdpDatasetsIfMissing: true);
+                string freshXml = PatchDatasetsXml("<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data/></xfa:datasets>", updatedValues, before?.Fields ?? []);
                 var newDict = new PdfDictionary(doc);
                 newDict.CreateStream(Encoding.UTF8.GetBytes(freshXml));
                 doc.Internals.AddObject(newDict);
@@ -197,6 +251,18 @@ public static class PdfXfaService
         using var outMs = new MemoryStream();
         doc.Save(outMs, closeStream: false);
         byte[] result = outMs.ToArray();
+        // These forms go to the authorities: every new value must read back from its own field, and no other field may have changed
+        if (before is not null)
+        {
+            var now = ParseXfa(result, password)?.Fields.ToLookup(f => f.Key, f => f.Value, StringComparer.OrdinalIgnoreCase);
+            foreach (XfaFieldInfo f in before.Fields)
+            {
+                string wanted = updatedValues.FirstOrDefault(u => u.Key.Equals(f.Key, StringComparison.OrdinalIgnoreCase)) is { Key: not null } u ? f.Shown(u.Value) : f.Value;
+                if (now is null || !now[f.Key].Any() || now[f.Key].Any(v => Plain(v) != Plain(wanted)))
+                    throw new InvalidOperationException($"The value of \"{f.Caption}\" cannot be written into this form without touching another field. Nothing was changed. Save it as a standard PDF instead.");
+            }
+            static string Plain(string? v) => (v ?? "").ReplaceLineEndings("\n").Trim();
+        }
         AppLogger.Action("XFA", $"Saved {updatedValues.Count} field value(s) into native XFA datasets XML in {sw.ElapsedMilliseconds}ms");
         return result;
     }
@@ -444,46 +510,108 @@ public static class PdfXfaService
         return (null, null, hasAcroFields);
     }
 
-    private static void CollectDatasetValues(string datasetsXml, Dictionary<string, string> byPath, Dictionary<string, string> byName)
+    /// <summary>Every value the form holds, with its path. The root carries the name the form gives it, also when the data call it something else.</summary>
+    private static List<(string Path, XElement At)> DataLeaves(XElement data, string formRoot)
     {
-        try
+        var leaves = new List<(string, XElement)>();
+        void Walk(XElement el, string path)
         {
-            XDocument doc = ParseXmlSafe(datasetsXml, LoadOptions.None);
-            XElement? dataRoot = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "data") ?? doc.Root;
-            if (dataRoot is null) return;
-
-            void Walk(XElement el, string path, int siblingOccurrence = 0, int siblingTotal = 1)
+            if (!el.HasElements) { leaves.Add((path, el)); return; }
+            var counts = el.Elements().GroupBy(c => c.Name.LocalName, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+            var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (XElement child in el.Elements())
             {
-                string seg = siblingTotal > 1 ? $"{el.Name.LocalName}[{siblingOccurrence + 1}]" : el.Name.LocalName;
-                string cur = string.IsNullOrEmpty(path) ? seg : $"{path}.{seg}";
-                if (!el.HasElements)
-                {
-                    string val = el.Value.Trim();
-                    byPath[cur] = val;
-                    if (!byName.ContainsKey(el.Name.LocalName))
-                        byName[el.Name.LocalName] = val;
-                    return;
-                }
-                var children = el.Elements().ToList();
-                var counts = children.GroupBy(c => c.Name.LocalName, StringComparer.OrdinalIgnoreCase)
-                                     .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-                var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                foreach (XElement child in children)
-                {
-                    string ln = child.Name.LocalName;
-                    int idx = seen.TryGetValue(ln, out int prev) ? prev : 0;
-                    seen[ln] = idx + 1;
-                    Walk(child, cur, idx, counts[ln]);
-                }
+                string name = child.Name.LocalName;
+                int nth = seen[name] = seen.GetValueOrDefault(name) + 1;
+                Walk(child, counts[name] > 1 ? $"{path}.{name}[{nth}]" : $"{path}.{name}");
             }
-            foreach (XElement top in dataRoot.Elements())
-                Walk(top, "");
         }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("XFA", "CollectDatasetValues XML parse fallback", ex.Message);
-        }
+        XElement? first = data.Elements().FirstOrDefault();
+        bool known = formRoot.Length == 0 || data.Elements().Any(e => e.Name.LocalName.Equals(formRoot, StringComparison.OrdinalIgnoreCase));
+        foreach (XElement top in data.Elements()) Walk(top, !known && top == first ? formRoot : top.Name.LocalName);
+        return leaves;
     }
+
+    /// <summary>
+    /// Which value belongs to which field. Reading and writing both go by this, so that what is shown is what gets changed.
+    /// A value that could belong to several fields is given to none: a company's PAN must never show up as its auditor's.
+    /// </summary>
+    private static Dictionary<string, string> MatchFields(IEnumerable<string> fieldKeys, IEnumerable<string> dataPaths)
+    {
+        static string[] Parts(string path) => [.. path.Split('.').Select(x => x.EndsWith("[1]", StringComparison.Ordinal) ? x[..^3] : x)];
+        static bool Within(string[] few, string[] many)
+        {
+            int i = 0;
+            foreach (string m in many) if (i < few.Length && few[i].Equals(m, StringComparison.OrdinalIgnoreCase)) i++;
+            return i == few.Length;
+        }
+        var keys = fieldKeys.Distinct(StringComparer.OrdinalIgnoreCase).Select(k => (Key: k, Parts: Parts(k))).ToList();
+        var paths = dataPaths.Distinct(StringComparer.OrdinalIgnoreCase).Select(k => (Key: k, Parts: Parts(k))).ToList();
+        var keysNamed = keys.ToLookup(k => k.Parts[^1], StringComparer.OrdinalIgnoreCase);
+        var pathsNamed = paths.ToLookup(k => k.Parts[^1], StringComparer.OrdinalIgnoreCase);
+        var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var given = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var k in keys)
+            foreach (var d in pathsNamed[k.Parts[^1]])
+                if (d.Parts.Length == k.Parts.Length && Within(d.Parts, k.Parts)) { found[k.Key] = d.Key; given.Add(d.Key); break; }
+
+        // One side has levels that the other leaves out, such as a page
+        var likely = new List<(string Key, string Path)>();
+        foreach (var k in keys.Where(k => !found.ContainsKey(k.Key)))
+        {
+            var fits = pathsNamed[k.Parts[^1]].Where(d => !given.Contains(d.Key) && (Within(d.Parts, k.Parts) || Within(k.Parts, d.Parts))).Take(2).ToList();
+            if (fits.Count == 1) likely.Add((k.Key, fits[0].Key));
+        }
+        foreach (var g in likely.GroupBy(x => x.Path, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() == 1)) { found[g.First().Key] = g.Key; given.Add(g.Key); }
+
+        // The name alone, where form and data have it only once
+        foreach (var k in keys.Where(k => !found.ContainsKey(k.Key) && keysNamed[k.Parts[^1]].Count() == 1))
+            if (pathsNamed[k.Parts[^1]].Take(2).ToList() is [var only] && given.Add(only.Key)) found[k.Key] = only.Key;
+        return found;
+    }
+
+    /// <summary>The same, and before it what the form says itself about where a value stands. Two fields may show the same value.</summary>
+    private static Dictionary<string, string> MatchBound(IReadOnlyList<XfaFieldInfo> fields, IEnumerable<string> moreKeys, IEnumerable<string> dataPaths)
+    {
+        static string Plain(string path) => path.Replace("[1]", "");
+        List<string> paths = [.. dataPaths];
+        var byPath = paths.GroupBy(Plain, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var told = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (XfaFieldInfo f in fields) if (f.Bound is { Length: > 0 } bound && byPath.TryGetValue(Plain(bound), out string? path)) told[f.Key] = path;
+        var bounds = fields.Where(f => f.Bound is not null).Select(f => f.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var taken = told.Values.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, path) in MatchFields(fields.Select(f => f.Key).Concat(moreKeys).Where(k => !bounds.Contains(k)), paths.Where(p => !taken.Contains(p)))) told[key] = path;
+        return told;
+    }
+
+    /// <summary>The part of the data that a part of the form stands for. Told: the form says so itself, and it is not only the name that fits.</summary>
+    private sealed record DataPlace(string Path, bool Told);
+
+    /// <summary>
+    /// Where the form says that a field or part has its value (bind match="dataRef" ref="$record.Company.Name"). Null when it says nothing about it, or says it in
+    /// a way that is not understood; then the names decide as ever.
+    /// </summary>
+    private static string? BoundTo(XElement node, DataPlace at, string record)
+    {
+        XElement? bind = node.Elements().FirstOrDefault(e => e.Name.LocalName == "bind");
+        string name = node.Attribute("name")?.Value ?? "", how = bind?.Attribute("match")?.Value ?? "once", to = bind?.Attribute("ref")?.Value.Trim() ?? "";
+        if (how == "none") return "";
+        if (how != "dataRef" || to.Length == 0) return at.Told && how == "once" && name.Length > 0 ? $"{at.Path}.{name}" : null;
+        string from = at.Path;
+        if (to.StartsWith("$record", StringComparison.Ordinal)) { from = record; to = to[7..]; }
+        else if (to.StartsWith("$data.", StringComparison.Ordinal)) { from = record; to = to.IndexOf('.', 6) is var dot and > 0 ? to[dot..] : ""; }
+        else if (to.StartsWith("$.", StringComparison.Ordinal)) to = to[1..];
+        to = to.TrimStart('.');
+        // They count from 0, the paths here from 1
+        to = Regex.Replace(to, @"\[(\d{1,6}|\*)\]", m => m.Groups[1].Value is var n && n is not ("*" or "0") ? $"[{int.Parse(n, CultureInfo.InvariantCulture) + 1}]" : "");
+        if (!Regex.IsMatch(to, @"^[\w\-]+(\[\d+\])?(\.[\w\-]+(\[\d+\])?)*$")) { AppLogger.Warn("XFA", "A field is tied to its value in a way that is not followed"); return null; }
+        return from.Length == 0 ? to : $"{from}.{to}";
+    }
+
+    private static XElement? DataElement(XDocument doc) =>
+        doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "data" && e.Name.NamespaceName.StartsWith("http://www.xfa.org/schema/xfa-data", StringComparison.Ordinal))
+        ?? doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "data");
 
     private static void WalkTemplateNode(
         XElement node,
@@ -491,9 +619,12 @@ public static class PdfXfaService
         string sectionTitle,
         List<XfaFieldInfo> fields,
         Dictionary<string, string> dataByPath,
-        Dictionary<string, string> dataByName,
-        string? overrideNodePath = null)
+        string? overrideNodePath = null,
+        DataPlace? place = null,
+        string? record = null)
     {
+        place ??= new DataPlace("", Told: false);
+        record ??= place.Path;
         string nodeName = node.Attribute("name")?.Value ?? string.Empty;
         string nextPath = !string.IsNullOrEmpty(overrideNodePath)
             ? overrideNodePath
@@ -515,10 +646,13 @@ public static class PdfXfaService
                 string subBasePath = string.IsNullOrEmpty(subName) ? nextPath
                     : (string.IsNullOrEmpty(nextPath) ? subName : $"{nextPath}.{subName}");
 
+                string? bound = subName.Length == 0 && !child.Elements().Any(e => e.Name.LocalName == "bind") ? null : BoundTo(child, place, record);
+                DataPlace inside = bound is { Length: > 0 } ? new DataPlace(bound, Told: true) : place;
+
                 int maxRepeat = 0;
-                if (!string.IsNullOrEmpty(subBasePath))
+                if ((bound is { Length: > 0 } ? bound : subBasePath) is { Length: > 0 } counted)
                 {
-                    string prefixBracket = subBasePath + "[";
+                    string prefixBracket = counted + "[";
                     foreach (string k in dataByPath.Keys)
                     {
                         if (k.StartsWith(prefixBracket, StringComparison.OrdinalIgnoreCase))
@@ -536,12 +670,12 @@ public static class PdfXfaService
                     {
                         string repPath = $"{subBasePath}[{ri}]";
                         string repSection = $"{PrettifyName(subName)} #{ri}";
-                        WalkTemplateNode(child, nextPath, repSection, fields, dataByPath, dataByName, overrideNodePath: repPath);
+                        WalkTemplateNode(child, nextPath, repSection, fields, dataByPath, overrideNodePath: repPath, place: inside.Told && inside != place ? inside with { Path = $"{inside.Path}[{ri}]" } : inside, record: record);
                     }
                 }
                 else
                 {
-                    WalkTemplateNode(child, nextPath, curSection, fields, dataByPath, dataByName);
+                    WalkTemplateNode(child, nextPath, curSection, fields, dataByPath, place: inside, record: record);
                 }
             }
             else if (tag == "exclGroup")
@@ -556,9 +690,10 @@ public static class PdfXfaService
                     string optVal = !string.IsNullOrEmpty(itemVal) ? itemVal : (fChild.Attribute("name")?.Value ?? ExtractCaption(fChild) ?? "");
                     if (!string.IsNullOrEmpty(optVal) && !opts.Contains(optVal)) opts.Add(optVal);
                 }
-                string val = LookupValue(gPath, gName, child, dataByPath, dataByName);
+                string val = DefaultOf(child);
+                string? tied = BoundTo(child, place, record);
                 bool readOnly = string.Equals(child.Attribute("access")?.Value, "readOnly", StringComparison.OrdinalIgnoreCase);
-                fields.Add(new XfaFieldInfo(gPath, gName, curSection, caption, XfaFieldKind.RadioGroup, val, opts, IsReadOnly: readOnly));
+                fields.Add(new XfaFieldInfo(gPath, gName, curSection, caption, XfaFieldKind.RadioGroup, val, opts, IsReadOnly: readOnly || tied is "") { Bound = tied });
             }
             else if (tag == "field")
             {
@@ -569,6 +704,7 @@ public static class PdfXfaService
                 string fName = child.Attribute("name")?.Value ?? $"Field{fields.Count + 1}";
                 string fPath = string.IsNullOrEmpty(nextPath) ? fName : $"{nextPath}.{fName}";
                 string caption = ExtractCaption(child) ?? PrettifyName(fName);
+                string? tied = BoundTo(child, place, record);
                 bool readOnly = string.Equals(child.Attribute("access")?.Value, "readOnly", StringComparison.OrdinalIgnoreCase);
 
                 XfaFieldKind kind = uiKind switch
@@ -580,7 +716,7 @@ public static class PdfXfaService
                     _ => string.Equals(ui?.Attribute("multiLine")?.Value, "1", StringComparison.Ordinal) ? XfaFieldKind.MultilineText : XfaFieldKind.Text
                 };
 
-                var opts = new List<string>();
+                var opts = new List<string>(); var kept = new List<string>();
                 string onVal = "1", offVal = "0";
                 var allItems = child.Elements().Where(e => e.Name.LocalName == "items").ToList();
                 if (allItems.Count > 0)
@@ -591,20 +727,27 @@ public static class PdfXfaService
                         ? (saveItems ?? allItems[0])
                         : (dispItems ?? saveItems ?? allItems[0]);
 
+                    if (kind == XfaFieldKind.ChoiceList && saveItems is not null && dispItems is not null)
+                    {
+                        // Lines without a text are left out of both, so that they stay side by side
+                        List<(string Shown, string Kept)> both = [.. dispItems.Elements().Zip(saveItems.Elements(), (d, s) => (d.Value.Trim(), s.Value.Trim())).Where(p => p.Item1.Length > 0).DistinctBy(p => p.Item1)];
+                        opts.AddRange(both.Select(p => p.Shown));
+                        kept.AddRange(both.Select(p => p.Kept));
+                    }
                     var itemTexts = chosen.Elements().Select(e => e.Value.Trim()).Where(s => s.Length > 0).Distinct(StringComparer.Ordinal).ToList();
                     if (kind == XfaFieldKind.CheckBox)
                     {
                         if (itemTexts.Count >= 1) onVal = itemTexts[0];
                         if (itemTexts.Count >= 2) offVal = itemTexts[1];
                     }
-                    else
+                    else if (kept.Count == 0)
                     {
                         opts.AddRange(itemTexts);
                     }
                 }
 
-                string val = LookupValue(fPath, fName, child, dataByPath, dataByName);
-                fields.Add(new XfaFieldInfo(fPath, fName, curSection, caption, kind, val, opts, onVal, offVal, readOnly));
+                var made = new XfaFieldInfo(fPath, fName, curSection, caption, kind, DefaultOf(child), opts, onVal, offVal, readOnly || tied is "") { Bound = tied, Kept = kept };
+                fields.Add(made with { Value = made.Shown(made.Value) });
             }
         }
     }
@@ -616,147 +759,55 @@ public static class PdfXfaService
         return string.IsNullOrWhiteSpace(raw) ? null : raw.TrimEnd(':');
     }
 
-    private static string LookupValue(string path, string name, XElement fieldEl, Dictionary<string, string> byPath, Dictionary<string, string> byName)
-    {
-        if (byPath.TryGetValue(path, out string? v1)) return v1;
-        // For indexed repeating rows (e.g. BoardForm.DirectorRow[2].DIN), match only the same indexed suffix — never copy Row #1
-        if (path.Contains('['))
-        {
-            int br = path.LastIndexOf('[');
-            int dotBefore = br > 0 ? path.LastIndexOf('.', br) : -1;
-            string indexedSuffix = dotBefore >= 0 ? path[dotBefore..] : "." + path;
-            foreach (var kv in byPath)
-                if (kv.Key.EndsWith(indexedSuffix, StringComparison.OrdinalIgnoreCase)) return kv.Value;
-            return fieldEl.Elements().FirstOrDefault(e => e.Name.LocalName == "value")?.Elements().FirstOrDefault()?.Value?.Trim() ?? string.Empty;
-        }
-        int firstDot = path.IndexOf('.');
-        if (firstDot > 0)
-        {
-            string withoutRoot = "." + path[(firstDot + 1)..];
-            foreach (var kv in byPath)
-                if (kv.Key.EndsWith(withoutRoot, StringComparison.OrdinalIgnoreCase)) return kv.Value;
-        }
-        string suffix = "." + name;
-        int suffixHits = 0;
-        string? singleSuffixVal = null;
-        foreach (var kv in byPath)
-        {
-            if (kv.Key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-            {
-                suffixHits++;
-                singleSuffixVal = kv.Value;
-            }
-        }
-        if (suffixHits == 1 && singleSuffixVal is not null) return singleSuffixVal;
-        if (suffixHits == 0 && byName.TryGetValue(name, out string? v2)) return v2;
-        return fieldEl.Elements().FirstOrDefault(e => e.Name.LocalName == "value")?.Elements().FirstOrDefault()?.Value?.Trim() ?? string.Empty;
-    }
+    /// <summary>What the form itself puts into a field nobody has filled in.</summary>
+    private static string DefaultOf(XElement field) =>
+        field.Elements().FirstOrDefault(e => e.Name.LocalName == "value")?.Elements().FirstOrDefault()?.Value?.Trim() ?? string.Empty;
 
-    private static string PatchDatasetsXml(string xml, IReadOnlyDictionary<string, string> updates, bool wrapInXdpDatasetsIfMissing)
+    private static string PatchDatasetsXml(string xml, IReadOnlyDictionary<string, string> updates, IReadOnlyList<XfaFieldInfo> fields)
     {
         XDocument doc = ParseXmlSafe(xml, LoadOptions.PreserveWhitespace);
-        XElement? dataEl = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "data");
+        XElement? dataEl = DataElement(doc);
         if (dataEl is null)
         {
-            if (!wrapInXdpDatasetsIfMissing) return xml;
+            // A form nobody has filled in yet
             XNamespace xfaNs = "http://www.xfa.org/schema/xfa-data/1.0/";
             dataEl = new XElement(xfaNs + "data");
-            if (doc.Root is null)
-            {
-                var dsRoot = new XElement(xfaNs + "datasets", dataEl);
-                doc.Add(dsRoot);
-            }
-            else
-            {
-                doc.Root.Add(dataEl);
-            }
+            XElement root = doc.Root ?? throw new InvalidDataException("The form data of this PDF is empty.");
+            XElement? sets = root.DescendantsAndSelf().FirstOrDefault(e => e.Name.LocalName == "datasets");
+            if (sets is null) root.Add(new XElement(xfaNs + "datasets", dataEl)); else sets.Add(dataEl);
         }
 
-        var pathMap = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase);
-        var containerMap = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase);
-        var nameMap = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase);
-        var nameCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        void Index(XElement el, string path, int siblingOccurrence = 0, int siblingTotal = 1)
+        string formRoot = (fields.Count > 0 ? fields[0].Key : updates.Keys.First()).Split('.')[0];
+        Dictionary<string, XElement> leaves = DataLeaves(dataEl, formRoot).ToDictionary(l => l.Path, l => l.At, StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> match = MatchBound(fields, updates.Keys, leaves.Keys);
+        var bound = fields.Where(f => f.Bound is { Length: > 0 }).GroupBy(f => f.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First().Bound!, StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, shown) in updates)
         {
-            string seg = siblingTotal > 1 ? $"{el.Name.LocalName}[{siblingOccurrence + 1}]" : el.Name.LocalName;
-            string cur = string.IsNullOrEmpty(path) ? seg : $"{path}.{seg}";
-            if (!el.HasElements)
-            {
-                pathMap[cur] = el;
-                nameCounts[el.Name.LocalName] = nameCounts.TryGetValue(el.Name.LocalName, out int prevCnt) ? prevCnt + 1 : 1;
-                nameMap.TryAdd(el.Name.LocalName, el);
-                return;
-            }
-            containerMap[cur] = el;
-            var children = el.Elements().ToList();
-            var counts = children.GroupBy(c => c.Name.LocalName, StringComparer.OrdinalIgnoreCase)
-                                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-            var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (XElement c in children)
-            {
-                string ln = c.Name.LocalName;
-                int idx = seen.TryGetValue(ln, out int prev) ? prev : 0;
-                seen[ln] = idx + 1;
-                Index(c, cur, idx, counts[ln]);
-            }
+            string val = fields.FirstOrDefault(f => f.Key.Equals(key, StringComparison.OrdinalIgnoreCase)) is { } f ? f.ToKeep(shown) : shown;
+            (match.TryGetValue(key, out string? path) ? leaves[path] : Made(bound.GetValueOrDefault(key) ?? key)).Value = val;
         }
-        foreach (XElement top in dataEl.Elements()) Index(top, "");
 
-        XElement defaultContainer = dataEl.Elements().FirstOrDefault() ?? dataEl;
-        foreach (var (key, val) in updates)
+        // A part nobody has filled in yet is made where the form has it
+        XElement Made(string key)
         {
-            int lastDot = key.LastIndexOf('.');
-            string localName = lastDot >= 0 ? key[(lastDot + 1)..] : key;
-            string parentKey = lastDot > 0 ? key[..lastDot] : string.Empty;
-
-            if (pathMap.TryGetValue(key, out XElement? exact))
+            XElement at = dataEl;
+            string[] parts = key.Split('.');
+            for (int i = 0; i < parts.Length; i++)
             {
-                exact.Value = val;
-                continue;
-            }
-
-            if (key.Contains('['))
-            {
-                int br = key.LastIndexOf('[');
-                int dotBefore = br > 0 ? key.LastIndexOf('.', br) : -1;
-                string indexedSuffix = dotBefore >= 0 ? key[dotBefore..] : "." + key;
-                XElement? repMatch = pathMap.FirstOrDefault(kv => kv.Key.EndsWith(indexedSuffix, StringComparison.OrdinalIgnoreCase)).Value;
-                if (repMatch is not null)
+                Match m = Regex.Match(parts[i], @"^(.*)\[(\d+)\]$");
+                string name = SanitizeXmlName(m.Success ? m.Groups[1].Value : parts[i]);
+                int nth = m.Success ? int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) : 1;
+                if (i == 0 && parts.Length > 1 && at.Elements().Any() && !at.Elements().Any(e => e.Name.LocalName.Equals(name, StringComparison.OrdinalIgnoreCase))) { at = at.Elements().First(); continue; }
+                List<XElement> same = [.. at.Elements().Where(e => e.Name.LocalName.Equals(name, StringComparison.OrdinalIgnoreCase))];
+                while (same.Count < nth)
                 {
-                    repMatch.Value = val;
-                    continue;
+                    var fresh = new XElement(at == dataEl ? name : at.Name.Namespace + name);
+                    at.Add(fresh);
+                    same.Add(fresh);
                 }
-                XElement? repParent = !string.IsNullOrEmpty(parentKey)
-                    ? (containerMap.TryGetValue(parentKey, out XElement? pExact)
-                        ? pExact
-                        : containerMap.FirstOrDefault(kv => kv.Key.EndsWith("." + (parentKey.Contains('.') ? parentKey[(parentKey.IndexOf('.') + 1)..] : parentKey), StringComparison.OrdinalIgnoreCase)).Value)
-                    : null;
-                (repParent ?? defaultContainer).Add(new XElement(SanitizeXmlName(localName), val));
-                continue;
+                at = same[nth - 1];
             }
-
-            XElement? suffixEl = null;
-            int firstDot = key.IndexOf('.');
-            if (firstDot > 0)
-            {
-                string withoutRoot = "." + key[(firstDot + 1)..];
-                suffixEl = pathMap.FirstOrDefault(kv => kv.Key.EndsWith(withoutRoot, StringComparison.OrdinalIgnoreCase)).Value;
-            }
-            if (suffixEl is not null)
-            {
-                suffixEl.Value = val;
-            }
-            else if (nameCounts.TryGetValue(localName, out int nc) && nc == 1 && nameMap.TryGetValue(localName, out XElement? uniqueByName))
-            {
-                uniqueByName.Value = val;
-            }
-            else
-            {
-                XElement targetParent = !string.IsNullOrEmpty(parentKey) && containerMap.TryGetValue(parentKey, out XElement? pCont)
-                    ? pCont
-                    : defaultContainer;
-                targetParent.Add(new XElement(SanitizeXmlName(localName), val));
-            }
+            return at;
         }
         return doc.ToString(SaveOptions.DisableFormatting);
     }

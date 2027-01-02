@@ -88,8 +88,8 @@ public static partial class OfficeToPdfService
         if (word.Part is not null)
         {
             // A logo in a header keeps the size it is shown at; a picture in the body is drawn as before.
-            foreach (var (imgBytes, shown) in ExtractWordParagraphImages(word, para))
-                writer.DrawEmbeddedImage(imgBytes, word.Part is MainDocumentPart ? null : shown);
+            foreach (Graphic what in ExtractWordParagraphImages(word, para))
+                writer.DrawGraphic(what.Data is not null && word.Part is MainDocumentPart ? what with { Shown = null } : what);
         }
 
         string styleId = para.ParagraphProperties?.ParagraphStyleId?.Val?.Value ?? string.Empty;
@@ -324,33 +324,40 @@ public static partial class OfficeToPdfService
         return "Left";
     }
 
-    private static List<(byte[] Bytes, XSize? Shown)> ExtractWordParagraphImages(WordContext word, Wp.Paragraph para)
+    private static List<Graphic> ExtractWordParagraphImages(WordContext word, Wp.Paragraph para)
     {
         OpenXmlPart owner = word.Part!;
-        var imgs = new List<(byte[], XSize?)>();
+        var imgs = new List<Graphic>();
         try
         {
             string? style = para.ParagraphProperties?.ParagraphStyleId?.Val?.Value;
-            foreach (DW.Blip blip in para.Descendants<DW.Blip>())
+            foreach (OpenXmlElement blip in para.Descendants().Where(d => d is DW.Blip || d is DW.GraphicData { Uri.Value: { } kind } && (kind.Contains("chart") || kind.Contains("diagram"))))
             {
                 // A picture inside a text box is drawn with the box, a hidden one not at all.
                 if (InTextBox(blip, para) || blip.Ancestors<Wp.Run>().Any(r => IsHiddenRun(word, r, style))) continue;
-                string? relId = blip.Embed?.Value;
+                var extent = blip.Ancestors<Wp.Drawing>().FirstOrDefault()?.Descendants<DocumentFormat.OpenXml.Drawing.Wordprocessing.Extent>().FirstOrDefault();
+                XSize? shown = extent?.Cx?.Value is long cx && extent.Cy?.Value is long cy && cx > 0 && cy > 0 ? new XSize(cx / 12700.0, cy / 12700.0) : null;
+                if (blip is not DW.Blip picture)
+                {
+                    word.Art ??= new OfficeArt((owner as MainDocumentPart)?.ThemePart);
+                    if (Framed(owner, blip, word.Art) is { } framed) imgs.Add(framed with { Shown = shown });
+                    continue;
+                }
+                string? relId = picture.Embed?.Value;
                 if (string.IsNullOrWhiteSpace(relId)) continue;
                 if (owner.TryGetPartById(relId, out OpenXmlPart? part) && part is ImagePart imgPart)
                 {
                     using Stream s = imgPart.GetStream(FileMode.Open, FileAccess.Read);
                     using var ms = new MemoryStream();
                     s.CopyTo(ms);
-                    var extent = blip.Ancestors<Wp.Drawing>().FirstOrDefault()?.Descendants<DocumentFormat.OpenXml.Drawing.Wordprocessing.Extent>().FirstOrDefault();
-                    XSize? shown = extent?.Cx?.Value is long cx && extent.Cy?.Value is long cy && cx > 0 && cy > 0 ? new XSize(cx / 12700.0, cy / 12700.0) : null;
-                    if (ms.Length > 16) imgs.Add((ms.ToArray(), shown));
+                    if (ms.Length > 16) imgs.Add(new Graphic(ms.ToArray(), shown));
                 }
             }
         }
         catch (Exception ex)
         {
             AppLogger.Warn("OfficeToPdf", "Word embedded image extraction skipped", ex.Message);
+            LeftOut.Say(NoPicture);
         }
         return imgs;
     }
@@ -360,6 +367,8 @@ public static partial class OfficeToPdfService
     {
         /// <summary>The part being drawn: pictures are looked up in it.</summary>
         public OpenXmlPart? Part { get; set; } = main;
+        /// <summary>Draws charts and diagrams. Made when the first one comes.</summary>
+        public OfficeArt? Art { get; set; }
         public WordStyles Styles => _styles ??= new(main?.StyleDefinitionsPart?.Styles);
         public WordNumbering Numbering => _numbering ??= new(main?.NumberingDefinitionsPart?.Numbering, Styles);
         /// <summary>The value of a field by its instruction, or null to keep what the file holds.</summary>

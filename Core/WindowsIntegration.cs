@@ -65,10 +65,12 @@ public static class WindowsDateTime
 
 public sealed class SingleInstanceBus : IDisposable
 {
-    private const string MutexName = @"Local\KoraKagaz_SingleInstance_v1";
-    private const string PipeName = "KoraKagaz_OpenFilePipe_v1";
+    // A copy with a data folder of its own (KORAKAGAZ_DATA_DIR) is an app of its own: it must not take files from the installed one, or hand them to it.
+    private static readonly string s_own = Environment.GetEnvironmentVariable("KORAKAGAZ_DATA_DIR") is { Length: > 0 } dir
+        ? "_" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(dir.Trim().ToUpperInvariant())))[..12] : "";
+    private static readonly string MutexName = @"Local\KoraKagaz_SingleInstance_v1" + s_own;
+    private static readonly string PipeName = "KoraKagaz_OpenFilePipe_v1" + s_own;
     private const int AsfwAny = -1;
-    private const int SwRestore = 9;
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -77,14 +79,6 @@ public sealed class SingleInstanceBus : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool IsIconic(IntPtr hWnd);
 
     /// <summary>
     /// Grants Win32 foreground activation permission from this secondary launcher process (which holds Explorer's
@@ -133,8 +127,6 @@ public sealed class SingleInstanceBus : IDisposable
             IntPtr hwnd = new WindowInteropHelper(win).Handle;
             if (hwnd != IntPtr.Zero)
             {
-                if (IsIconic(hwnd))
-                    ShowWindow(hwnd, SwRestore);
                 SetForegroundWindow(hwnd);
             }
             win.Activate();
@@ -147,6 +139,9 @@ public sealed class SingleInstanceBus : IDisposable
     }
     private const int MaxConcurrentClients = 8;
     internal const int MaxPathsPerRequest = 64;
+    private const string EndOfList = "__END__";
+    private const byte Taken = 1;
+    private static readonly TimeSpan AnswerWithin = TimeSpan.FromSeconds(20);
     internal const int MaxLineChars = 4096;
     internal const int MaxTotalChars = 65536;
 
@@ -175,7 +170,36 @@ public sealed class SingleInstanceBus : IDisposable
         }
     }
 
+    /// <summary>The files among the arguments, with their full path.</summary>
+    internal static List<string> PathsIn(string[] args)
+    {
+        var paths = new List<string>();
+        foreach (string a in args)
+        {
+            if (string.IsNullOrWhiteSpace(a) || a.StartsWith("--", StringComparison.Ordinal)) continue;
+            try { paths.Add(Path.GetFullPath(a)); }
+            catch (Exception ex) { AppLogger.Warn("IPC", $"Skipped malformed CLI path '{a}'", ex.Message); }
+        }
+        return paths;
+    }
+
+    /// <summary>Hands the files to the running app, as many at a time as it takes.</summary>
     public static bool TryForwardArgsToRunningInstance(string[] args, int timeoutMs = 6000)
+    {
+        List<string> paths = PathsIn(args);
+        int sent = 0;
+        do
+        {
+            int n = 0, chars = 0;
+            while (sent + n < paths.Count && n < MaxPathsPerRequest && (n == 0 || chars + paths[sent + n].Length + 2 < MaxTotalChars)) chars += paths[sent + n++].Length + 2;
+            if (!Send(paths.GetRange(sent, n), timeoutMs)) return false;
+            sent += n;
+        }
+        while (sent < paths.Count);
+        return true;
+    }
+
+    private static bool Send(List<string> pdfs, int timeoutMs)
     {
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs)
@@ -184,17 +208,9 @@ public sealed class SingleInstanceBus : IDisposable
             try
             {
                 GrantForegroundToRunningInstance();
-                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
                 client.Connect(remaining);
                 using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
-                var pdfs = new List<string>();
-                foreach (string a in args)
-                {
-                    if (pdfs.Count >= MaxPathsPerRequest) break;
-                    if (string.IsNullOrWhiteSpace(a) || a.StartsWith("--", StringComparison.Ordinal)) continue;
-                    try { pdfs.Add(Path.GetFullPath(a)); }
-                    catch (Exception ex) { AppLogger.Warn("IPC", $"Skipped malformed CLI path '{a}'", ex.Message); }
-                }
                 if (pdfs.Count == 0)
                 {
                     writer.WriteLine("__ACTIVATE__");
@@ -204,7 +220,12 @@ public sealed class SingleInstanceBus : IDisposable
                     foreach (string p in pdfs)
                         writer.WriteLine(p);
                 }
-                return true;
+                writer.WriteLine(EndOfList);
+                // Only an answer shows that the files arrived: on a busy computer the running app may need a while. Without one they are sent again, or opened here.
+                var answer = new byte[1];
+                using var patience = new CancellationTokenSource(AnswerWithin);
+                int got = Task.Run(async () => await client.ReadAsync(answer, patience.Token).ConfigureAwait(false)).GetAwaiter().GetResult();
+                if (got == 1) return answer[0] == Taken;
             }
             catch
             {
@@ -231,6 +252,7 @@ public sealed class SingleInstanceBus : IDisposable
             totalChars += n;
             if (totalChars > MaxTotalChars) return null;
             sb.Append(buf, 0, n);
+            if (sb.Length > EndOfList.Length && sb.ToString(Math.Max(0, sb.Length - EndOfList.Length - 3), Math.Min(sb.Length, EndOfList.Length + 3)).TrimEnd().EndsWith("\n" + EndOfList, StringComparison.Ordinal) && sb[^1] == '\n') break;
         }
 
         if (sb.Length == 0) return null;
@@ -243,6 +265,7 @@ public sealed class SingleInstanceBus : IDisposable
             if (line.Length == 0) continue;
             if (line.Length > MaxLineChars) return null;
             if (line == "__ACTIVATE__") { sawActivate = true; continue; }
+            if (line == EndOfList) break;
             if (paths.Count >= MaxPathsPerRequest) return null;
             paths.Add(line);
         }
@@ -268,7 +291,7 @@ public sealed class SingleInstanceBus : IDisposable
                     await slots.WaitAsync(ct).ConfigureAwait(false);
                     slotAcquired = true;
                     server = new NamedPipeServerStream(
-                        PipeName, PipeDirection.In, MaxConcurrentClients,
+                        PipeName, PipeDirection.InOut, MaxConcurrentClients,
                         PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
@@ -285,13 +308,15 @@ public sealed class SingleInstanceBus : IDisposable
                             {
                                 if (ct.IsCancellationRequested) return;
                                 using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                                readCts.CancelAfter(TimeSpan.FromSeconds(3));
+                                readCts.CancelAfter(AnswerWithin);
                                 List<string>? paths = await ReadBoundedPipePayloadAsync(connected, readCts.Token).ConfigureAwait(false);
                                 if (paths is not null)
                                     onPathsReceived(paths);
+                                try { await connected.WriteAsync(new[] { paths is null ? (byte)0 : Taken }, readCts.Token).ConfigureAwait(false); }
+                                catch (IOException) { /* The other side did not wait for the answer */ }
                             }
                         }
-                        catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
+                        catch (OperationCanceledException) { if (!ct.IsCancellationRequested) AppLogger.Warn("IPC", "Files from a second start did not arrive in time"); }
                         catch (ObjectDisposedException) { /* Document or window closed while this was running */ }
                         catch (Exception ex) { AppLogger.Warn("IPC", "Pipe client read failed", ex.Message); }
                         finally { try { slots.Release(); } catch (Exception) { /* Best-effort resource teardown */ } }
@@ -356,8 +381,16 @@ public static class WindowsShellRegistrar
         return $"\"{exe}\",0";
     }
 
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int AssocQueryStringW(int flags, int what, string extension, string? verb, System.Text.StringBuilder? answer, ref uint length);
+
+    /// <summary>The program for PDFs as Windows itself answers. The two registry keys behind it can disagree, so they are only read when Windows gives no answer.</summary>
     public static string? GetCurrentDefaultPdfProgId()
     {
+        const int progId = 20;   // ASSOCSTR_PROGID
+        uint length = 260;
+        var answer = new System.Text.StringBuilder((int)length);
+        if (AssocQueryStringW(0, progId, ".pdf", null, answer, ref length) == 0 && answer.Length > 0) return answer.ToString();
         try
         {
             using RegistryKey? latest = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoiceLatest\ProgId");

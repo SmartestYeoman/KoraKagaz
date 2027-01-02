@@ -199,6 +199,18 @@ public static class ImagePdfService
         return results;
     }
 
+    /// <summary>A photo as it is meant to be seen: phones store it lying down, with a mark that says how to turn it.</summary>
+    internal static BitmapSource Upright(BitmapFrame frame) => ApplyExifOrientation(frame, ReadExifOrientation(frame));
+
+    /// <summary>The first picture of a file, standing upright.</summary>
+    internal static BitmapSource Upright(byte[] file)
+    {
+        using var ms = new MemoryStream(file, writable: false);
+        BitmapSource seen = Upright(BitmapDecoder.Create(ms, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0]);
+        if (!seen.IsFrozen && seen.CanFreeze) seen.Freeze();
+        return seen;
+    }
+
     private static ushort ReadExifOrientation(BitmapFrame frame)
     {
         try

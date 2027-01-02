@@ -15,7 +15,6 @@ using ComboBox = System.Windows.Controls.ComboBox;
 using DataGrid = System.Windows.Controls.DataGrid;
 using DataGridCellInfo = System.Windows.Controls.DataGridCellInfo;
 using Image = System.Windows.Controls.Image;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using MessageBoxResult = System.Windows.MessageBoxResult;
@@ -815,7 +814,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     private void RulerStrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (_cropImage is null || _cropImage.ActualWidth < 10) return;
-        double xPx = e.GetPosition(_cropImage).X;
+        double xPx = e.At(_cropImage).X;
         double norm = Math.Clamp(xPx / _cropImage.ActualWidth, 0.03, 0.97);
         double xVis = _visRegL + norm * Math.Max(1.0, _visRegR - _visRegL);
 
@@ -829,7 +828,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
     private void RowRulerStrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (_cropImage is null || _cropImage.ActualHeight < 10) return;
-        double yPx = e.GetPosition(_cropImage).Y;
+        double yPx = e.At(_cropImage).Y;
         double normTop = Math.Clamp(yPx / _cropImage.ActualHeight, 0.03, 0.97);
         double yVis = _visRegT - normTop * Math.Max(1.0, _visRegT - _visRegB);
 
@@ -846,14 +845,14 @@ public sealed class TableSnipPreviewDialog : FluentWindow
         if (_cropImage is null) return;
         if (_draggingColSplitIdx >= 0 && _draggingColSplitIdx < _customSplitsVisualX.Count && _cropImage.ActualWidth >= 10)
         {
-            double xPx = e.GetPosition(_cropImage).X;
+            double xPx = e.At(_cropImage).X;
             double norm = Math.Clamp(xPx / _cropImage.ActualWidth, 0.02, 0.98);
             _customSplitsVisualX[_draggingColSplitIdx] = _visRegL + norm * Math.Max(1.0, _visRegR - _visRegL);
             RedrawSplitterOverlay();
         }
         else if (_draggingRowSplitIdx >= 0 && _draggingRowSplitIdx < _customSplitsVisualY.Count && _cropImage.ActualHeight >= 10)
         {
-            double yPx = e.GetPosition(_cropImage).Y;
+            double yPx = e.At(_cropImage).Y;
             double normTop = Math.Clamp(yPx / _cropImage.ActualHeight, 0.02, 0.98);
             _customSplitsVisualY[_draggingRowSplitIdx] = _visRegT - normTop * Math.Max(1.0, _visRegT - _visRegB);
             RedrawSplitterOverlay();
@@ -1530,7 +1529,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Filter = "Word Document (*.docx)|*.docx"
         };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         DialogPathMemory.RememberSavePath(sfd.FileName);
         try
         {
@@ -1557,7 +1556,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Filter = "Excel Workbook (*.xlsx)|*.xlsx"
         };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         DialogPathMemory.RememberSavePath(sfd.FileName);
         try
         {
@@ -1584,7 +1583,7 @@ public sealed class TableSnipPreviewDialog : FluentWindow
             Filter = "CSV File (*.csv)|*.csv"
         };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         DialogPathMemory.RememberSavePath(sfd.FileName);
         try
         {

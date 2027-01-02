@@ -16,7 +16,6 @@ using ComboBox = System.Windows.Controls.ComboBox;
 using Grid = System.Windows.Controls.Grid;
 using Image = System.Windows.Controls.Image;
 using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using RadioButton = System.Windows.Controls.RadioButton;
@@ -315,7 +314,7 @@ public sealed class AnnexureCompilerDialog : FluentWindow
             Multiselect = true
         };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        if (Outside.Choose(dlg, this) == true && dlg.FileNames.Length > 0)
         {
             DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
             await LoadPathsAsync(dlg.FileNames);
@@ -326,7 +325,7 @@ public sealed class AnnexureCompilerDialog : FluentWindow
     {
         var fd = new OpenFolderDialog { Title = "Choose a Folder" };
         if (!string.IsNullOrEmpty(DialogPathMemory.LastOpenDirectory)) fd.InitialDirectory = DialogPathMemory.LastOpenDirectory;
-        if (fd.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(fd.FolderName))
+        if (Outside.Choose(fd, this) == true && !string.IsNullOrWhiteSpace(fd.FolderName))
         {
             DialogPathMemory.RememberOpenPath(fd.FolderName);
             await LoadPathsAsync([fd.FolderName]);
@@ -340,12 +339,15 @@ public sealed class AnnexureCompilerDialog : FluentWindow
         try
         {
             var prog = new Progress<string>(m => { if (!_isClosed) _footStatusText.Text = m; });
+            using LeftOut.Listener missing = LeftOut.Listen();
             List<AnnexureSourceEntry> loaded = await AnnexureCompilerService.LoadAndScanSourcesAsync(paths, detectDuplicates: true, prog, _dlgCts.Token);
             if (_isClosed) return;
             foreach (AnnexureSourceEntry e in loaded) _entries.Add(e);
             AnnexureCompilerService.RecomputeDuplicates(_entries);
             _listBox.Items.Refresh();
             RefreshPlan();
+            if (missing.Said is { Length: > 0 } left)
+                MessageBox.Show(this, $"{Words.N(left.Length, "file")} {(left.Length == 1 ? "was" : "were")} not added. {(left.Length == 1 ? "It" : "They")} will be missing in the result:\n\n{string.Join("\n", left.Take(15))}{(left.Length > 15 ? $"\nand {left.Length - 15} more" : "")}", "Files Not Added", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
         catch (Exception ex)
@@ -405,7 +407,7 @@ public sealed class AnnexureCompilerDialog : FluentWindow
 
     private void RefreshPlan()
     {
-        int flagged = _entries.Sum(e => e.FlaggedDuplicateCount);
+        int flagged = _entries.Sum(e => e.FlaggedDuplicateCount), alike = flagged - _entries.Sum(e => e.DuplicatePageCount);
         _reviewDupsBtn.Content = $"Review Duplicates ({flagged})";
         _reviewDupsBtn.Visibility = flagged > 0 ? Visibility.Visible : Visibility.Collapsed;
         _compileBtn.IsEnabled = _entries.Count > 0;
@@ -432,7 +434,7 @@ public sealed class AnnexureCompilerDialog : FluentWindow
         _planBarFill.SetResourceReference(Border.BackgroundProperty, fits ? "KoraKagazSuccessBrush" : "KoraKagazWarnBrush");
         double pct = Math.Clamp(estMb / Math.Max(0.5, opts.MaxPartSizeMb), 0.06, 1.0);
         MotionEffects.AnimateWidth(_planBarFill, Math.Round(305.0 * pct), 180);
-        _planSubText.Text = $"{plan.OutputPages} pages · {(opts.PackMode == AnnexurePackMode.LosslessOnly ? "unchanged pages" : $"pictures at about {plan.BalancedTargetDpi} dpi")}";
+        _planSubText.Text = $"{plan.OutputPages} pages · {(opts.PackMode == AnnexurePackMode.LosslessOnly ? "unchanged pages" : $"pictures at about {plan.BalancedTargetDpi} dpi")}{(opts.RemoveDuplicates && alike > 0 ? $" · {Words.N(alike, "page")} only alike, kept" : "")}";
     }
 
     private async Task RunCompileAsync()
@@ -445,7 +447,7 @@ public sealed class AnnexureCompilerDialog : FluentWindow
         {
             var sfd = new SaveFileDialog { Title = "Save the Pack", Filter = "PDF Document (*.pdf)|*.pdf", FileName = "Pack.pdf" };
             DialogPathMemory.ApplySaveDirectory(sfd);
-            if (sfd.ShowDialog(this) != true) return;
+            if (Outside.Choose(sfd, this) != true) return;
             DialogPathMemory.RememberSavePath(sfd.FileName);
             outFolder = Path.GetDirectoryName(sfd.FileName) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             baseName = Path.GetFileNameWithoutExtension(sfd.FileName);
@@ -454,7 +456,7 @@ public sealed class AnnexureCompilerDialog : FluentWindow
         {
             var fd = new OpenFolderDialog { Title = "Choose a Folder for the Pack" };
             DialogPathMemory.ApplyOutputFolder(fd);
-            if (fd.ShowDialog(this) != true) return;
+            if (Outside.Choose(fd, this) != true) return;
             DialogPathMemory.RememberOutputFolder(fd.FolderName);
             outFolder = fd.FolderName;
         }

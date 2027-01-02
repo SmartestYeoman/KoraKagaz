@@ -196,6 +196,7 @@ public sealed partial class PdfEngine
                     else PdfiumNative.FPDF_RenderPageBitmap(bitmap, page, -cx, -cy, fullW, fullH, rot, flags);
                     if (_formHandle != IntPtr.Zero && renderAnnotations)
                         PdfiumNative.FPDF_FFLDraw(_formHandle, bitmap, page, -cx, -cy, fullW, fullH, rot, flags);
+                    else if (renderAnnotations) DrawLooseFieldsLocked(bitmap, page, pageIndex, -cx, -cy, fullW, fullH, rot, flags);
                 }
                 finally
                 {
@@ -996,7 +997,7 @@ public sealed partial class PdfEngine
     {
         var chars = new char[count];
         for (int i = 0; i < count; i++)
-            chars[i] = (char)buf[i];
+            chars[i] = buf[i] == 0x00AD ? '-' : (char)buf[i];
         return new string(chars);
     }
 }

@@ -137,7 +137,7 @@ public sealed class KoraKagazMcpServer : IDisposable
             string? responseJson = await HandleJsonRpcAsync(body, ct).ConfigureAwait(false);
 
             ctx.Response.ContentType = "application/json; charset=utf-8";
-            ctx.Response.StatusCode = responseJson is null ? 204 : 200;
+            ctx.Response.StatusCode = responseJson is null ? 202 : 200; // 202: what the MCP standard asks for after a notice without an answer
             if (responseJson is not null)
             {
                 byte[] bytes = Encoding.UTF8.GetBytes(responseJson);
@@ -235,7 +235,7 @@ public sealed class KoraKagazMcpServer : IDisposable
             return MakeError(null, -32600, "Invalid Request: expected JSON object");
 
         JsonNode? id = req["id"]?.DeepClone();
-        string method = req["method"]?.GetValue<string>() ?? string.Empty;
+        string method = req["method"] is JsonValue m && m.TryGetValue(out string? said) ? said : string.Empty;
         JsonObject? @params = req["params"] as JsonObject;
 
         if (string.IsNullOrWhiteSpace(method))
@@ -402,7 +402,7 @@ public sealed class KoraKagazMcpServer : IDisposable
 
     private async Task<string> HandleToolCallAsync(JsonNode? id, JsonObject? @params, CancellationToken ct)
     {
-        string toolName = @params?["name"]?.GetValue<string>() ?? string.Empty;
+        string toolName = @params?["name"] is JsonValue n && n.TryGetValue(out string? asked) ? asked : string.Empty;
         JsonObject args = @params?["arguments"] as JsonObject ?? new JsonObject();
         AiAccessPolicy policy = _getPolicy();
         PdfEngine? engine = _getActiveEngine();
@@ -435,11 +435,12 @@ public sealed class KoraKagazMcpServer : IDisposable
                 var allowedSet = new HashSet<int>(allowed);
 
                 var bmArr = new JsonArray();
+                bool bookmarksLeftOut = false;
                 void AppendBm(IEnumerable<BookmarkItem> items, int depth)
                 {
                     foreach (BookmarkItem b in items)
                     {
-                        if (bmArr.Count >= 80) return;
+                        if (bmArr.Count >= 80) { bookmarksLeftOut = true; return; }
                         if (allowedSet.Contains(b.PageIndex))
                         {
                             string safeTitle = AiPrivacyFirewall.RedactTextWithTokenMap(b.Title, policy, new(), new(), new()).SanitizedText;
@@ -482,6 +483,8 @@ public sealed class KoraKagazMcpServer : IDisposable
                     ["bookmarks"] = bmArr,
                     ["pages"] = pagesArr
                 };
+                if (bookmarksLeftOut) outline["bookmarksNote"] = $"Only the first {bmArr.Count} bookmarks are listed.";
+                if (allowed.Count > 120) outline["note"] = $"Only the first 120 of {allowed.Count} permitted pages are listed, and only they are in estimatedTotalTokens. The others can be read with read_pages.";
                 return MakeToolTextResult(id, outline.ToJsonString());
             }
 
@@ -579,10 +582,11 @@ public sealed class KoraKagazMcpServer : IDisposable
                 var tokToOrig = new Dictionary<string, string>(StringComparer.Ordinal);
                 var counters = new Dictionary<string, int>(StringComparer.Ordinal);
                 int tableCount = 0;
+                using PdfEngine? filled = await Task.Run(() => PdfConverterService.WithTypedValues(engine), ct).ConfigureAwait(false);
 
                 foreach (int p in allowed)
                 {
-                    List<PageBlock> blocks = await PdfConverterService.AnalyzePageStructureAsync(engine, p, policy.AutoOcrScannedPages, ct).ConfigureAwait(false);
+                    List<PageBlock> blocks = await PdfConverterService.AnalyzePageStructureAsync(filled ?? engine, p, policy.AutoOcrScannedPages, ct).ConfigureAwait(false);
                     foreach (TablePageBlock tb in blocks.OfType<TablePageBlock>())
                     {
                         tableCount++;

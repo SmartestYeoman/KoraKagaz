@@ -204,6 +204,7 @@ public static partial class ReconciliationService
     {
         var records = new List<ReconcileRecord>();
         int nextIdx = 1;
+        using PdfEngine? filled = await Task.Run(() => PdfConverterService.WithTypedValues(engine), ct).ConfigureAwait(false);
 
         for (int p = 0; p < engine.PageCount; p++)
         {
@@ -211,7 +212,7 @@ public static partial class ReconciliationService
             if (engine.PageCount > 3)
                 progress?.Report($"Extracting records from {engine.FileName} (page {p + 1}/{engine.PageCount})...");
 
-            List<PageBlock> blocks = await PdfConverterService.AnalyzePageStructureAsync(engine, p, useOcrForScanned, ct).ConfigureAwait(false);
+            List<PageBlock> blocks = await PdfConverterService.AnalyzePageStructureAsync(filled ?? engine, p, useOcrForScanned, ct).ConfigureAwait(false);
             int beforePage = records.Count;
 
             foreach (TablePageBlock tb in blocks.OfType<TablePageBlock>())
@@ -268,7 +269,8 @@ public static partial class ReconciliationService
         if (wbPart?.Workbook?.Sheets is null) return records;
 
         S.SharedStringTable? sst = wbPart.SharedStringTablePart?.SharedStringTable;
-        HashSet<uint> dateStyleIndices = BuildExcelDateStyleIndexSet(wbPart.WorkbookStylesPart?.Stylesheet);
+        (HashSet<uint> dateStyleIndices, Dictionary<uint, string> sideOfStyle) = ReadExcelStyles(wbPart.WorkbookStylesPart?.Stylesheet);
+        bool date1904 = wbPart.Workbook.WorkbookProperties?.Date1904?.Value == true;
 
         foreach (S.Sheet sheet in wbPart.Workbook.Sheets.Elements<S.Sheet>())
         {
@@ -291,7 +293,7 @@ public static partial class ReconciliationService
                     int colIdx = ParseExcelColumnIndex(cell.CellReference?.Value);
                     if (colIdx < 0) colIdx = curCol;
                     while (rowVals.Count < colIdx) rowVals.Add(string.Empty);
-                    rowVals.Add(TextQualitySanitizer.SanitizeForConsumption(ReadExcelCellDisplay(cell, sst, dateStyleIndices), healLineHyphens: false));
+                    rowVals.Add(TextQualitySanitizer.SanitizeForConsumption(ReadExcelCellDisplay(cell, sst, dateStyleIndices, sideOfStyle, date1904), healLineHyphens: false));
                     curCol = colIdx + 1;
                 }
                 if (rowVals.Any(v => !string.IsNullOrWhiteSpace(v)))
@@ -1195,18 +1197,22 @@ public static partial class ReconciliationService
         return any ? col - 1 : -1;
     }
 
-    private static HashSet<uint> BuildExcelDateStyleIndexSet(S.Stylesheet? styles)
+    /// <summary>The styles that show a date, and those that write Dr or Cr behind the number (Tally does): that word is part of the amount.</summary>
+    private static (HashSet<uint> Dates, Dictionary<uint, string> Sides) ReadExcelStyles(S.Stylesheet? styles)
     {
-        var set = new HashSet<uint>();
-        if (styles?.CellFormats is null) return set;
-        var customDateIds = new HashSet<uint>();
+        var set = new HashSet<uint>(); var sides = new Dictionary<uint, string>();
+        if (styles?.CellFormats is null) return (set, sides);
+        var customDateIds = new HashSet<uint>(); var customSides = new Dictionary<uint, string>();
         if (styles.NumberingFormats is not null)
         {
             foreach (S.NumberingFormat nf in styles.NumberingFormats.Elements<S.NumberingFormat>())
             {
                 string code = nf.FormatCode?.Value ?? string.Empty;
-                if (nf.NumberFormatId?.Value is uint nid && Regex.IsMatch(code, @"(?i)[dmy]", RegexOptions.CultureInvariant))
-                    customDateIds.Add(nid);
+                if (nf.NumberFormatId?.Value is not uint nid) continue;
+                // Words and colours are no dates: 0.00" Dr", [Red]0.00
+                string bare = Regex.Replace(code, @"""[^""]*""|\\.|_.|\*.|\[[^\]]*\]|(?<=s)\.0+", "", RegexOptions.IgnoreCase);
+                if (Regex.IsMatch(bare, "(?i)[dmy]", RegexOptions.CultureInvariant) && !Regex.IsMatch(bare, "[0#]")) customDateIds.Add(nid);
+                else if (Regex.IsMatch(code, @"(?i)\b(Dr|Cr)\b")) customSides[nid] = code;
             }
         }
         uint idx = 0;
@@ -1215,12 +1221,13 @@ public static partial class ReconciliationService
             uint nid = cf.NumberFormatId?.Value ?? 0U;
             if ((nid >= 14 && nid <= 22) || (nid >= 45 && nid <= 47) || customDateIds.Contains(nid))
                 set.Add(idx);
+            if (customSides.TryGetValue(nid, out string? side)) sides[idx] = side;
             idx++;
         }
-        return set;
+        return (set, sides);
     }
 
-    private static string ReadExcelCellDisplay(S.Cell cell, S.SharedStringTable? sst, HashSet<uint> dateStyles)
+    private static string ReadExcelCellDisplay(S.Cell cell, S.SharedStringTable? sst, HashSet<uint> dateStyles, Dictionary<uint, string> sides, bool date1904)
     {
         if (cell.DataType?.Value == S.CellValues.InlineString)
             return cell.InlineString?.InnerText?.Trim() ?? string.Empty;
@@ -1231,8 +1238,15 @@ public static partial class ReconciliationService
             return raw == "1" ? "TRUE" : "FALSE";
         if (cell.StyleIndex?.Value is uint si && dateStyles.Contains(si) && double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double oa) && oa is >= 1000 and <= 90000)
         {
-            try { return DateTime.FromOADate(oa).ToString("dd-MMM-yyyy", CultureInfo.InvariantCulture); }
+            try { return DateTime.FromOADate(oa + (date1904 ? 1462 : 0)).ToString("dd-MMM-yyyy", CultureInfo.InvariantCulture); }
             catch (ArgumentException) { /* Non-OADate numeric value; fall through to raw text */ }
+        }
+        if (cell.StyleIndex?.Value is uint styled && sides.TryGetValue(styled, out string? format) && decimal.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal amount) && amount != 0)
+        {
+            string[] parts = format.Split(';');
+            bool ownPart = amount < 0 && parts.Length > 1; // the second part is for negative numbers and shows them without a sign
+            Match word = Regex.Match(parts[ownPart ? 1 : 0], @"(?i)\b(Dr|Cr)\b");
+            if (word.Success && (amount > 0 || ownPart)) return $"{Math.Abs(amount).ToString(CultureInfo.InvariantCulture)} {(word.Value.Equals("Cr", StringComparison.OrdinalIgnoreCase) ? "Cr" : "Dr")}";
         }
         return raw.Trim();
     }

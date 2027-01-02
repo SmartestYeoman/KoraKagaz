@@ -398,7 +398,7 @@ public partial class PdfViewControl
             bool isPendingSig = _toolMode == PdfToolMode.PlaceSignature && _pendingSigOpts is not null;
             bool isPendingRed = _toolMode == PdfToolMode.Redact && _selectedPendingRedactIndex >= 0 && _selectedPendingRedactIndex < _pendingRedactions.Count;
             bool hasAnnot = _selectedAnnot is not null;
-            bool canEditAnnot = _selectedAnnot is { Kind: PdfAnnotKind.StickyNote or PdfAnnotKind.Typewriter or PdfAnnotKind.Image or PdfAnnotKind.Stamp };
+            bool canEditAnnot = _selectedAnnot is { CanBeEdited: true };
             bool hasSelText = HasSelectedText;
 
             editActiveItem.Visibility = (isPendingImg || canEditAnnot || hasSelText) ? Visibility.Visible : Visibility.Collapsed;
@@ -536,13 +536,13 @@ public partial class PdfViewControl
     }
 
     private (PageSlot? Slot, Point LocalPos) FindPageAtCurrentMouse()
-        => FindPageAtPanelPoint(Mouse.GetPosition(PagesPanel), strict: false);
+        => FindPageAtPanelPoint(Hands.Mouse?.Invoke(PagesPanel) ?? Mouse.GetPosition(PagesPanel), strict: false);
 
     private (PageSlot? Slot, Point LocalPos) FindStrictPageAt(MouseEventArgs e)
-        => FindPageAtPanelPoint(e.GetPosition(PagesPanel), strict: true);
+        => FindPageAtPanelPoint(e.At(PagesPanel), strict: true);
 
     private (PageSlot? Slot, Point LocalPos) FindPageAt(MouseEventArgs e)
-        => FindPageAtPanelPoint(e.GetPosition(PagesPanel), strict: false);
+        => FindPageAtPanelPoint(e.At(PagesPanel), strict: false);
 
     private void PagesPanel_MouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -552,7 +552,7 @@ public partial class PdfViewControl
             StopScrollChase();
             _isPanning = true;
             _middleButtonPanning = true;
-            _panStartPt = e.GetPosition(PageScroller);
+            _panStartPt = e.At(PageScroller);
             _panStartH = PageScroller.HorizontalOffset;
             _panStartV = PageScroller.VerticalOffset;
             PagesPanel.Cursor = Cursors.ScrollAll;
@@ -585,7 +585,7 @@ public partial class PdfViewControl
             _spaceMovedPage = true;
             e.Handled = true;
             _isPanning = true;
-            _panStartPt = e.GetPosition(PageScroller);
+            _panStartPt = e.At(PageScroller);
             _panStartH = PageScroller.HorizontalOffset;
             _panStartV = PageScroller.VerticalOffset;
             PagesPanel.Cursor = Cursors.ScrollAll;
@@ -596,9 +596,9 @@ public partial class PdfViewControl
         (PageSlot? slot, Point pos) = FindPageAt(e);
         if (slot is null) { ClearSelection(); return; }
 
-        bool altDown = (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt;
-        bool shiftDown = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
-        bool ctrlDown = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+        bool altDown = (Hands.Held & ModifierKeys.Alt) == ModifierKeys.Alt;
+        bool shiftDown = (Hands.Held & ModifierKeys.Shift) == ModifierKeys.Shift;
+        bool ctrlDown = (Hands.Held & ModifierKeys.Control) == ModifierKeys.Control;
 
         PageCoordMap map = GetOrBuildCoordMap(slot);
         if (!map.IsValid) return;
@@ -793,7 +793,7 @@ public partial class PdfViewControl
                     return;
                 }
                 _pendingClickLink = hitLink;
-                _pendingClickLinkPt = e.GetPosition(PageScroller);
+                _pendingClickLinkPt = e.At(PageScroller);
             }
         }
 
@@ -858,7 +858,7 @@ public partial class PdfViewControl
                 e.Handled = true;
                 ClearSelection();
                 SelectAnnotation(hitAnnot);
-                if (e.ClickCount >= 2 && hitAnnot.Kind is PdfAnnotKind.StickyNote or PdfAnnotKind.Typewriter or PdfAnnotKind.Image or PdfAnnotKind.Stamp)
+                if (e.ClickCount >= 2 && hitAnnot.CanBeEdited)
                 {
                     EditAnnotation(hitAnnot);
                     return;
@@ -1018,7 +1018,9 @@ public partial class PdfViewControl
 
         PageTextLayout layout = _engine.GetTextLayout(slot.PageIndex);
 
-        // Shift+Click extends existing selection from anchor.
+        // Shift+Click chooses up to here: from where the choice began, or from the letter that was clicked last
+        if (shiftDown && _anchorPage < 0 && _clicked is var (clickedIn, clickedPage, clickedChar) && ReferenceEquals(clickedIn, _engine))
+            (_anchorPage, _anchorChar) = (clickedPage, clickedChar);
         if (shiftDown && _anchorPage >= 0 && _anchorChar >= 0)
         {
             int hit = layout.HitTestChar(pdfPt, snapToNearest: true);
@@ -1036,6 +1038,7 @@ public partial class PdfViewControl
 
         int charIdx = layout.HitTestChar(pdfPt, snapToNearest: false);
         ClearSelection();
+        _clicked = charIdx < 0 ? null : (_engine, slot.PageIndex, charIdx);
 
         if (charIdx < 0) return;
 
@@ -1061,7 +1064,7 @@ public partial class PdfViewControl
         _isDraggingSelection = true;
         _dragMoved = false;
         _boxSelectMode = false;
-        _dragStartViewportPt = e.GetPosition(PageScroller);
+        _dragStartViewportPt = e.At(PageScroller);
         _lastDragViewportPt = _dragStartViewportPt;
         _anchorPage = slot.PageIndex;
         _anchorChar = charIdx;
@@ -1077,7 +1080,7 @@ public partial class PdfViewControl
 
         if (_isPanning)
         {
-            Point cur = e.GetPosition(PageScroller);
+            Point cur = e.At(PageScroller);
             PageScroller.ScrollToHorizontalOffset(Math.Max(0, _panStartH - (cur.X - _panStartPt.X)));
             PageScroller.ScrollToVerticalOffset(Math.Max(0, _panStartV - (cur.Y - _panStartPt.Y)));
             return;
@@ -1087,7 +1090,7 @@ public partial class PdfViewControl
         {
             if (_drawPageIndex < 0 || _drawPageIndex >= _slots.Count) return;
             PageSlot ds = _slots[_drawPageIndex];
-            Point cur = e.GetPosition(ds.Surface);
+            Point cur = e.At(ds.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, ds.Surface.Width), Math.Clamp(cur.Y, 0, ds.Surface.Height));
             _drawEndDip = cur;
             if (_toolMode == PdfToolMode.DrawInk && (_inkDipPoints.Count == 0 || (cur - _inkDipPoints[^1]).Length >= 2.0))
@@ -1100,7 +1103,7 @@ public partial class PdfViewControl
         {
             if (_annotDragPageIndex < 0 || _annotDragPageIndex >= _slots.Count) return;
             PageSlot ds = _slots[_annotDragPageIndex];
-            Point cur = e.GetPosition(ds.Surface);
+            Point cur = e.At(ds.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, ds.Surface.Width), Math.Clamp(cur.Y, 0, ds.Surface.Height));
             if (!_annotDragMoved && (cur - _annotDragStartDip).Length < 3.0) return;
             _annotDragMoved = true;
@@ -1114,11 +1117,11 @@ public partial class PdfViewControl
         {
             if (_pendingImagePageIndex < 0 || _pendingImagePageIndex >= _slots.Count) return;
             PageSlot ds = _slots[_pendingImagePageIndex];
-            Point cur = e.GetPosition(ds.Surface);
+            Point cur = e.At(ds.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, ds.Surface.Width), Math.Clamp(cur.Y, 0, ds.Surface.Height));
             if (!_imgDragMoved && (cur - _imgDragStartDip).Length < 2.0) return;
             _imgDragMoved = true;
-            bool freeStretch = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+            bool freeStretch = (Hands.Held & ModifierKeys.Shift) == ModifierKeys.Shift;
             _imgLiveDipRect = ComputeDraggedImageRect(_imgOrigDipRect, _imgDragMode, cur - _imgDragStartDip, ds.Surface.Width, ds.Surface.Height, lockAspect: !freeStretch);
             RedrawAnnotOverlayForPage(_pendingImagePageIndex);
             return;
@@ -1128,7 +1131,7 @@ public partial class PdfViewControl
         {
             if (_pendingSigPageIndex < 0 || _pendingSigPageIndex >= _slots.Count) return;
             PageSlot ds = _slots[_pendingSigPageIndex];
-            Point cur = e.GetPosition(ds.Surface);
+            Point cur = e.At(ds.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, ds.Surface.Width), Math.Clamp(cur.Y, 0, ds.Surface.Height));
             if (!_sigDragMoved && (cur - _sigDragStartDip).Length < 2.0) return;
             _sigDragMoved = true;
@@ -1141,7 +1144,7 @@ public partial class PdfViewControl
         {
             if (_erasePageIndex < 0 || _erasePageIndex >= _slots.Count) return;
             PageSlot ds = _slots[_erasePageIndex];
-            Point cur = e.GetPosition(ds.Surface);
+            Point cur = e.At(ds.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, ds.Surface.Width), Math.Clamp(cur.Y, 0, ds.Surface.Height));
             if (!_eraseDragMoved && (cur - _eraseDragStartDip).Length < 2.0) return;
             _eraseDragMoved = true;
@@ -1154,7 +1157,7 @@ public partial class PdfViewControl
         {
             if (_redactDragPageIndex < 0 || _redactDragPageIndex >= _slots.Count) return;
             PageSlot ds = _slots[_redactDragPageIndex];
-            Point cur = e.GetPosition(ds.Surface);
+            Point cur = e.At(ds.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, ds.Surface.Width), Math.Clamp(cur.Y, 0, ds.Surface.Height));
             if (!_redactDragMoved && (cur - _redactDragStartDip).Length < 2.0) return;
             _redactDragMoved = true;
@@ -1171,13 +1174,13 @@ public partial class PdfViewControl
             return;
         }
 
-        _lastDragViewportPt = e.GetPosition(PageScroller);
+        _lastDragViewportPt = e.At(PageScroller);
 
         if (_boxSelectMode)
         {
             if (_boxPageIndex < 0 || _boxPageIndex >= _slots.Count) return;
             PageSlot bs = _slots[_boxPageIndex];
-            Point cur = e.GetPosition(bs.Surface);
+            Point cur = e.At(bs.Surface);
             cur = new Point(Math.Clamp(cur.X, 0, bs.Surface.Width), Math.Clamp(cur.Y, 0, bs.Surface.Height));
             Canvas.SetLeft(bs.SelectionBox, Math.Min(_boxStartPt.X, cur.X));
             Canvas.SetTop(bs.SelectionBox, Math.Min(_boxStartPt.Y, cur.Y));
@@ -1242,8 +1245,9 @@ public partial class PdfViewControl
                         Math.Max(p1.X, p2.X),
                         Math.Min(p1.Y, p2.Y));
                     string lbl = finishedMode == AnnotDragMode.Move ? "Markup moved" : "Markup resized";
-                    _ = EnqueuePdfEditAsync(
-                        (latestBytes, latestPwd) => PdfOperations.MoveOrResizeAnnotation(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex, newPdfRect),
+                    _markGoal = new MarkGoal(target, newPdfRect, _documentSessionId);
+                    _ = EnqueueMarkEditAsync(target,
+                        (latestBytes, latestPwd, at) => PdfOperations.MoveOrResizeAnnotation(latestBytes, latestPwd, target.PageIndex, at, newPdfRect),
                         target.PageIndex,
                         lbl,
                         "Edit Markup",
@@ -1385,7 +1389,7 @@ public partial class PdfViewControl
             // Activate single-click hyperlinks even when clicked on non-text padding / PushButton widgets where charIdx < 0
             PdfPageLinkInfo? nonTextLink = _pendingClickLink;
             _pendingClickLink = null;
-            if (nonTextLink is not null && (e.GetPosition(PageScroller) - _pendingClickLinkPt).Length < 4.5)
+            if (nonTextLink is not null && (e.At(PageScroller) - _pendingClickLinkPt).Length < 4.5)
             {
                 ClearSelection();
                 ClearHoveredLink();
@@ -1408,7 +1412,8 @@ public partial class PdfViewControl
         {
             if (_boxPageIndex < 0 || _boxPageIndex >= _slots.Count) { ClearSelection(); return; }
             PageSlot bs = _slots[_boxPageIndex];
-            Point endPt = e.GetPosition(bs.Surface);
+            Point endPt = e.At(bs.Surface);
+            endPt = new Point(Math.Clamp(endPt.X, 0, bs.Surface.Width), Math.Clamp(endPt.Y, 0, bs.Surface.Height)); // as it was drawn
             var rect = new Rect(_boxStartPt, endPt);
             if (rect.Width < 4 || rect.Height < 4) { ClearSelection(); return; }
 
@@ -1536,7 +1541,7 @@ public partial class PdfViewControl
         {
             PdfPageLinkInfo? clickLink = _pendingClickLink;
             _pendingClickLink = null;
-            if (clickLink is not null && (e.GetPosition(PageScroller) - _pendingClickLinkPt).Length < 4.5)
+            if (clickLink is not null && (e.At(PageScroller) - _pendingClickLinkPt).Length < 4.5)
             {
                 ClearSelection();
                 ClearHoveredLink();
@@ -1564,8 +1569,9 @@ public partial class PdfViewControl
             PagesPanel.Cursor = Cursors.Hand;
             return;
         }
-        if ((_toolMode != PdfToolMode.Select && _toolMode != PdfToolMode.Redact && _toolMode != PdfToolMode.PlaceSignature && _toolMode != PdfToolMode.PlaceImage) ||
-            (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
+        if ((_toolMode != PdfToolMode.Select && _toolMode != PdfToolMode.Redact && _toolMode != PdfToolMode.PlaceSignature && _toolMode != PdfToolMode.PlaceImage
+             && _toolMode != PdfToolMode.EraseRegion && _toolMode != PdfToolMode.TableReflow) ||
+            (Hands.Held & ModifierKeys.Alt) == ModifierKeys.Alt)
         {
             HideDscHoverTip();
             PagesPanel.Cursor = Cursors.Cross;
@@ -2187,36 +2193,21 @@ public partial class PdfViewControl
         try
         {
             (int sp, int sc, int ep, int ec) = GetNormalizedSelection();
+            if (sp != ep) { ShowToast("Text can be changed on one page at a time. Select it on one page only"); return; }
             PageTextLayout layout = _engine.GetTextLayout(sp);
             if (layout.CharCount <= 0) return;
-            int to = (sp == ep) ? ec : layout.CharCount - 1;
-            List<PdfRect> bands = BuildTightSelectionCharRects(layout, sc, to);
-            if (bands.Count == 0) return;
+            List<PdfRect> bands = BuildTightSelectionCharRects(layout, sc, ec);
+            if (bands.Count == 0) { ShowToast("This text cannot be changed here"); return; }
 
             EditableTextBlock? target = PdfOperations.FindTextBlockForSelection(_engine.RawBytes, _engine.OpenedPassword, sp, bands, _selectedText);
-            if (target is null) return;
+            if (target is null) { ShowToast("This text cannot be changed here"); return; }
 
             var dlg = new InlineTextEditDialog(target, _engine) { Owner = Window.GetWindow(this) };
             if (dlg.ShowDialog() != true) return;
 
             bool isDel = dlg.DeleteRequested || string.IsNullOrWhiteSpace(dlg.EditedText);
             Func<byte[], string?, byte[]> transform;
-            if (isDel && sp != ep)
-            {
-                var perPage = new List<(int Page, List<PdfRect> Bands)>();
-                for (int p = sp; p <= ep; p++)
-                {
-                    PageTextLayout pl = _engine.GetTextLayout(p);
-                    if (pl.CharCount <= 0) continue;
-                    int pFrom = (p == sp) ? sc : 0;
-                    int pTo = (p == ep) ? ec : pl.CharCount - 1;
-                    if (pTo < pFrom) continue;
-                    var pBands = BuildTightSelectionCharRects(pl, pFrom, pTo);
-                    if (pBands.Count > 0) perPage.Add((p, pBands));
-                }
-                transform = (bytes, pwd) => perPage.Aggregate(bytes, (b, x) => PdfOperations.DeleteTextSelectionOnPage(b, pwd, x.Page, x.Bands));
-            }
-            else if (isDel)
+            if (isDel)
             {
                 transform = (bytes, pwd) => PdfOperations.DeleteTextSelectionOnPage(bytes, pwd, sp, bands);
             }
@@ -2231,7 +2222,7 @@ public partial class PdfViewControl
                 transform = (bytes, pwd) => PdfOperations.ApplyInPlaceTextEdit(
                     bytes, pwd, target, newText, font, size, color, deleteOnly: false, camouflageBgColor: background);
             }
-            _ = EnqueuePdfEditAsync(transform, sp == ep ? sp : -1, isDel ? "PDF text deleted" : "PDF text edited", "Edit Text",
+            _ = EnqueuePdfEditAsync(transform, sp, isDel ? "PDF text deleted" : "PDF text edited", "Edit Text",
                 onSuccessUi: () =>
                 {
                     ClearSelection();
@@ -2361,7 +2352,7 @@ public partial class PdfViewControl
             _dragThumbFrom = idx;
             _dragThumbTarget = idx;
             _thumbDragging = false;
-            _thumbMouseDownPt = e.GetPosition(ThumbPanel);
+            _thumbMouseDownPt = e.At(ThumbPanel);
             ThumbPanel.CaptureMouse();
         };
         var thumbCtx = new ContextMenu();
@@ -2533,7 +2524,7 @@ public partial class PdfViewControl
     private void ThumbPanel_MouseMove(object sender, MouseEventArgs e)
     {
         if (_dragThumbFrom < 0 || _thumbs.Count < 2 || _forReview) return;
-        Point cur = e.GetPosition(ThumbPanel);
+        Point cur = e.At(ThumbPanel);
         if (!_thumbDragging && (cur - _thumbMouseDownPt).Length < 7.0) return;
         _thumbDragging = true;
 

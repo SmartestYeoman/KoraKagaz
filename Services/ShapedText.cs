@@ -71,7 +71,7 @@ internal static class ShapedText
         PdfOperations.ContainsIndic(text) ? Shape(text, font).WidthIncludingTrailingWhitespace : gfx.MeasureString(text, font).Width;
 
     /// <summary>The width of <see cref="Placed"/> text.</summary>
-    public static double Width(string text, double size, bool bold) => Shape(text, "Nirmala UI, Segoe UI", size, bold, italic: false).WidthIncludingTrailingWhitespace;
+    public static double Width(string text, double size, bool bold, string family = "Nirmala UI, Segoe UI") => Shape(text, family, size, bold, italic: false).WidthIncludingTrailingWhitespace;
 
     private static FormattedText Shape(string text, XFont font) => Shape(text, "Nirmala UI, Segoe UI", font.Size, font.Bold, font.Italic);
 

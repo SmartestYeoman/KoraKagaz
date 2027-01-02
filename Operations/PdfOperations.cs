@@ -38,9 +38,15 @@ public sealed record EditableTextBlock(
     double TextAngleDeg = 0.0,
     bool IsInFormXObject = false,
     IReadOnlyList<PdfRect>? SelectionLineRects = null,
-    double LineStepPt = double.NaN);
+    double LineStepPt = double.NaN,
+    IReadOnlyList<PdfRect>? RecognisedRects = null,
+    IReadOnlyList<System.Windows.Point>? RecognisedStarts = null,
+    PdfRect? Window = null); // on a scan: where the unseen recognised text lies, while the other boxes are around the printed letters. Window: the cell that cuts this text off
 
-public sealed record EditableBookmark(string Title, int PageIndex);
+/// <param name="PageIndex">-1: it does not lead to a page, but to a web address for example.</param>
+/// <param name="From">Its place among the bookmarks of the document, in reading order; -1 for a new one.</param>
+/// <param name="NewTarget">It is to lead to the top of <paramref name="PageIndex"/>, not to where it led before.</param>
+public sealed record EditableBookmark(string Title, int PageIndex, int Level = 0, int From = -1, bool NewTarget = false);
 
 public sealed record PdfPageLinkInfo(
     int Index,
@@ -77,7 +83,12 @@ public sealed record PdfAnnotInfo(
     string Author,
     string Contents,
     double StrokeWidth = 2.0,
-    string? Meta = null);
+    string? Meta = null)
+{
+    /// <summary>The line or stamp of another program is a drawing: it can be moved, but a new colour would make a different one of it.</summary>
+    public bool CanTakeColour => Kind != PdfAnnotKind.Image && (Meta is not null || Kind is not (PdfAnnotKind.Stamp or PdfAnnotKind.Line or PdfAnnotKind.Arrow));
+    public bool CanBeEdited => Kind is PdfAnnotKind.StickyNote or PdfAnnotKind.Typewriter or PdfAnnotKind.Image || (Kind == PdfAnnotKind.Stamp && Meta is not null);
+}
 
 public sealed record StickyNoteInfo(int PageIndex, int AnnotIndex, PdfRect Rect, string Author, string Contents);
 
@@ -320,7 +331,8 @@ public static partial class PdfOperations
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            AppLogger.Warn("Organize", "Pages were copied without bookmarks, links and form data because the document structure is unusual", ex.Message);
+            AppLogger.Warn("Organize", "The document structure is unusual", ex.Message);
+            LeftOut.Say(OnlyPages);
             lock (PdfiumNative.SyncRoot)
             {
                 using var src = new PdfiumDocHandle(pdfBytes, password);
@@ -328,6 +340,8 @@ public static partial class PdfOperations
             }
         }
     }
+
+    internal const string OnlyPages = "The structure of a PDF is damaged or unusual, so only its pages were taken over. Bookmarks, links and form fields are not in the result.";
 
     private static byte[]? TryPrepare(byte[] pdfBytes, string? password)
     {
@@ -683,7 +697,8 @@ public static partial class PdfOperations
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            AppLogger.Warn("Merge", "Pages were copied without bookmarks, links and form data because a document structure is unusual", ex.Message);
+            AppLogger.Warn("Merge", "A document structure is unusual", ex.Message);
+            LeftOut.Say(OnlyPages);
         }
 
         lock (PdfiumNative.SyncRoot)
@@ -873,8 +888,10 @@ public static partial class PdfOperations
         }
         catch (Exception ex)
         {
-            AppLogger.Warn("Security", "Could not read encryption state; treating the PDF as unprotected", ex.Message);
-            return (false, 0xFFFFFFFFu);
+            // Not readable here, but perhaps with another reader: then what is protected must not come out without protection
+            bool marked = pdfBytes.AsSpan().IndexOf("/Encrypt"u8) >= 0;
+            AppLogger.Warn("Security", $"The protection could not be read, taken as {(marked ? "protected" : "not protected")}", ex.Message);
+            return (marked, marked ? 0u : 0xFFFFFFFFu);
         }
     }
 
@@ -1264,7 +1281,8 @@ public static partial class PdfOperations
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                AppLogger.Warn("CompressTarget", "Could not probe interactive form status before raster fallback", ex.Message);
+                AppLogger.Warn("CompressTarget", "Could not see whether the document has text or fields, so its pages stay as they are", ex.Message);
+                hasForms = true;
             }
 
             if (!hasForms)
@@ -1474,12 +1492,12 @@ public static partial class PdfOperations
             double ratio = (double)targetBytes / Math.Max(1, origTotal);
             int estDpi = ratio >= 0.55 ? 180 : ratio >= 0.30 ? 150 : ratio >= 0.16 ? 125 : 100;
             int estQ = ratio >= 0.55 ? 80 : ratio >= 0.30 ? 72 : ratio >= 0.16 ? 60 : 48;
-            (int tPxW, int tPxH) = ComputeUniformPixelSize(sz.WidthPt, sz.HeightPt, estDpi, minPx: 64, maxPx: 3400);
-            BitmapSource tSample = engine.RenderPage(pIdx, tPxW, tPxH, rotationSteps: 0, dpi: estDpi, forPrint: true, lcdText: false);
-            byte[] tJpeg = EncodeJpeg(tSample, estQ);
-            BitmapSource tDecoded = DecodeFrozenBitmap(tJpeg);
-            string sum = $"From {FormatSizeShort(origTotal)} to at most {FormatSizeShort(targetBytes)}, pictures at about {estDpi} DPI";
-            return new CompressionPreview(origFull, tDecoded, origLoupe, CropLoupeDetail(tDecoded), targetBytes, sum, origCap, $"After, about {estDpi} DPI", CompressedPdfBytes: null, IsExactResult: false);
+            CompressedSample tried = CompressSample(engine, pIdx, estDpi, estQ, origW, origH, ct);
+            CompressedSample least = tried.Ratio * origTotal <= targetBytes ? tried : CompressSample(engine, pIdx, 96, 38, origW, origH, ct);
+            long smallest = (long)(least.Ratio * origTotal);
+            return smallest <= targetBytes
+                ? new CompressionPreview(origFull, least.Page, origLoupe, CropLoupeDetail(least.Page), targetBytes, $"Should fit below {FormatSizeShort(targetBytes)}. Exact once it is saved", origCap, "After, about like this", CompressedPdfBytes: null, IsExactResult: false)
+                : new CompressionPreview(origFull, least.Page, origLoupe, CropLoupeDetail(least.Page), smallest, $"{FormatSizeShort(targetBytes)} is probably not possible with readable pages. The smallest is about {FormatSizeShort(smallest)}", origCap, "After, about like this", CompressedPdfBytes: null, IsExactResult: false);
         }
 
         int dpi = preset == CompressPreset.Smallest110Dpi ? 110 : 150;
@@ -1516,59 +1534,27 @@ public static partial class PdfOperations
             return new CompressionPreview(origFull, compFull, origLoupe, compLoupe, estTotal, summary, origCap, compCap, smartPreview.Bytes, IsExactResult: true);
         }
 
-        var sampleIndices = new List<int> { pIdx };
-        if (engine.PageCount >= 3)
-        {
-            int mid = engine.PageCount / 2;
-            int last = engine.PageCount - 1;
-            if (!sampleIndices.Contains(mid)) sampleIndices.Add(mid);
-            if (!sampleIndices.Contains(last)) sampleIndices.Add(last);
-        }
-        else if (engine.PageCount == 2)
-        {
-            sampleIndices.Add(pIdx == 0 ? 1 : 0);
-        }
-
-        BitmapSource? compFullLarge = null;
-        BitmapSource? compLoupeLarge = null;
-        long pageCompBytes = 0;
-        long totalSampleJpegBytes = 0;
-        foreach (int sIdx in sampleIndices)
-        {
-            ct.ThrowIfCancellationRequested();
-            PdfPageSize ssz = engine.PageSizes[sIdx];
-            (int pxW, int pxH) = ComputeUniformPixelSize(ssz.WidthPt, ssz.HeightPt, dpi, minPx: 64, maxPx: 3400);
-            BitmapSource targetFull = engine.RenderPage(sIdx, pxW, pxH, rotationSteps: 0, dpi: dpi, forPrint: true, lcdText: false);
-            byte[] jpegBytes = EncodeJpeg(targetFull, quality);
-            totalSampleJpegBytes += jpegBytes.LongLength;
-
-            if (sIdx == pIdx)
-            {
-                pageCompBytes = jpegBytes.LongLength;
-                BitmapSource decoded = DecodeFrozenBitmap(jpegBytes);
-                compFullLarge = decoded;
-                compLoupeLarge = CropLoupeDetail(decoded);
-            }
-        }
-
-        double avgPageBytes = (double)totalSampleJpegBytes / sampleIndices.Count;
-        long estLarge = Math.Min(origTotal, (long)Math.Round(avgPageBytes * Math.Max(1, engine.PageCount)) + 1200L * Math.Max(1, engine.PageCount) + 4096L);
+        CompressedSample sample = CompressSample(engine, pIdx, dpi, quality, origW, origH, ct);
+        long estLarge = Math.Min(origTotal, (long)(sample.Ratio * origTotal));
         double savedLargePct = origTotal > 0 ? Math.Max(0, (1.0 - (double)estLarge / origTotal) * 100.0) : 0;
-        string summaryLarge = $"About {FormatSizeShort(estLarge)}, {savedLargePct:0.#}% smaller. Exact once it is saved";
-        string compCapLarge = $"After, {dpi} DPI, this page about {FormatSizeShort(pageCompBytes)}";
-        return new CompressionPreview(origFull, compFullLarge ?? origFull, origLoupe, compLoupeLarge ?? origLoupe, estLarge, summaryLarge, origCap, compCapLarge, CompressedPdfBytes: null, IsExactResult: false);
+        string summaryLarge = savedLargePct < 1
+            ? "Already small: hardly anything can be saved. Exact once it is saved"
+            : $"About {FormatSizeShort(estLarge)}, {savedLargePct:0}% smaller. Exact once it is saved";
+        return new CompressionPreview(origFull, sample.Page, origLoupe, CropLoupeDetail(sample.Page), estLarge, summaryLarge, origCap, $"After, {dpi} DPI, about {FormatSizeShort(estLarge / Math.Max(1, engine.PageCount))} per page", CompressedPdfBytes: null, IsExactResult: false);
     }
 
-    private static BitmapSource DecodeFrozenBitmap(byte[] imageBytes)
+    private sealed record CompressedSample(BitmapSource Page, double Ratio);
+
+    /// <summary>A large document is not compressed as a whole for the preview, but a few of its pages really are. The shown page is the first of them.</summary>
+    private static CompressedSample CompressSample(PdfEngine engine, int shown, int dpi, int quality, int width, int height, CancellationToken ct)
     {
-        using var ms = new MemoryStream(imageBytes);
-        var decoded = new BitmapImage();
-        decoded.BeginInit();
-        decoded.CacheOption = BitmapCacheOption.OnLoad;
-        decoded.StreamSource = ms;
-        decoded.EndInit();
-        decoded.Freeze();
-        return decoded;
+        int n = engine.PageCount;
+        int[] pages = [.. new[] { shown, 0, n / 4, n / 2, n * 3 / 4, n - 1 }.Distinct()];
+        byte[] before = ExtractPages(engine.RawBytes, engine.OpenedPassword, pages);
+        ct.ThrowIfCancellationRequested();
+        byte[] after = CompressSmart(before, null, dpi, quality, ct).Bytes;
+        using var e = PdfEngine.OpenBytes(after, "sample.pdf", "sample.pdf");
+        return new(e.RenderPage(0, width, height, rotationSteps: 0, dpi: 240, forPrint: true, lcdText: false), Math.Min(1.0, (double)after.Length / before.Length));
     }
 
     public static List<SplitChunkPreview> BuildSplitPreview(int totalPages, long totalFileBytes, SplitMode mode, string rangeExpr, int everyN, double maxSizeMb, PdfEngine? engine = null)
@@ -1752,6 +1738,7 @@ public static partial class PdfOperations
 
         PdfDocument input = TryOpenSharpImport(cleanBytes, null)
             ?? throw new InvalidOperationException("Could not prepare PDF for AES-256 encryption.");
+        LeftOut.Say(OnlyPages);
         using (input)
         using (var output = CreateCompactSharpDocument())
         {

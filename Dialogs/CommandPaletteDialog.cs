@@ -9,13 +9,14 @@ using TextBox = System.Windows.Controls.TextBox;
 
 namespace KoraKagaz;
 
-public sealed record PaletteEntry(string Category, string Title, string Keywords, string? Shortcut, Action Execute, string? Icon = null, string? What = null);
+public sealed record PaletteEntry(string Category, string Title, string Keywords, string? Shortcut, Action Execute, string? Icon = null, string? What = null, string? Does = null);
 
 // ===========================================================================
 // Global Ctrl+K Command Palette (520px — Exact Warm Swiss Atelier Blueprint)
 // ===========================================================================
 public sealed class CommandPaletteDialog : FluentWindow
 {
+    private const double RowHeight = 35, RowGap = 3;
     private readonly IReadOnlyList<PaletteEntry> _allEntries;
     private readonly int _maxPageCount;
     private readonly Action<int>? _jumpToPage;
@@ -90,10 +91,10 @@ public sealed class CommandPaletteDialog : FluentWindow
         };
         stack.Children.Add(topBd);
 
-        // Results List (.cmd-list) — exact 8-row height multiple (8 * 37 + 12 padding = 308) so bottom row never slices
+        // Eight whole rows: the last one is never cut
         _listBox = new ListBox
         {
-            MaxHeight = 308,
+            MaxHeight = 8 * (RowHeight + RowGap) + 12,
             BorderThickness = new Thickness(0),
             Background = Brushes.Transparent,
             Padding = new Thickness(6)
@@ -180,7 +181,7 @@ public sealed class CommandPaletteDialog : FluentWindow
             titleTb.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInkBrush");
             dock.Children.Add(titleTb);
 
-            var lbi = new ListBoxItem { Content = dock, Tag = entry, ToolTip = entry.What, Padding = new Thickness(10, 7, 10, 7), Margin = new Thickness(0, 0, 0, 3) };
+            var lbi = new ListBoxItem { Content = dock, Tag = entry, ToolTip = entry.What, Height = RowHeight, Padding = new Thickness(10, 0, 10, 0), Margin = new Thickness(0, 0, 0, RowGap) };
             lbi.PreviewMouseLeftButtonUp += (_, _) => { SelectedEntry = entry; DialogResult = true; };
             _listBox.Items.Add(lbi);
         }

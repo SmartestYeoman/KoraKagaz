@@ -546,7 +546,29 @@ public static partial class PdfOcrService
 
         int stride = pxW * 4;
         int minX = x1, maxX = x0 - 1, minY = y1, maxY = y0 - 1;
-        for (int y = y0; y < y1; y++)
+        int Dark(int y)
+        {
+            int n = 0;
+            for (int x = x0, o = y * stride + x0 * 4; x < x1; x++, o += 4) if (bgra[o] < 210 || bgra[o + 1] < 210 || bgra[o + 2] < 210) n++;
+            return n;
+        }
+        // The line of a table above or below the word is not part of it: it crosses the whole box, and there is white between it and the letters
+        int from = y0, to = y1;
+        for (int y = y0, rule = -1; y < y0 + bh * 0.35; y++)
+        {
+            int n = Dark(y);
+            if (n >= bw * 0.92) rule = y;
+            else if (n == 0 && rule >= 0) { from = y; break; }
+            else if (n > 0 && rule >= 0 && n < bw * 0.5) break;
+        }
+        for (int y = y1 - 1, rule = -1; y > y1 - 1 - bh * 0.35; y--)
+        {
+            int n = Dark(y);
+            if (n >= bw * 0.92) rule = y;
+            else if (n == 0 && rule >= 0) { to = y + 1; break; }
+            else if (n > 0 && rule >= 0 && n < bw * 0.5) break;
+        }
+        for (int y = from; y < to; y++)
         {
             int rOff = y * stride;
             for (int x = x0; x < x1; x++)

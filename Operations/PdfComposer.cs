@@ -113,6 +113,16 @@ internal sealed partial class PdfComposer
                 if (c.Get((Dict)c._objects[p], "/Annots") is List<object> annots)
                     annots.RemoveAll(a => c.Resolve(a) is Dict d && c.Get(d, "/Subtype") is Name { Raw: "/FileAttachment" });
         }
+        // The result is a changed file, so its signatures cannot be valid, and they hold the certificate of the signer. What they show on the page stays.
+        if (c.Get(doc.Catalog, "/AcroForm") is Dict form && c.Get(form, "/Fields") is List<object>)
+        {
+            c.PruneForm(doc);
+            form["/Fields"] = doc.Fields;
+            form.Remove("/SigFlags");
+            if (doc.Fields.Count == 0 && !form.ContainsKey("/XFA")) doc.Catalog.Remove("/AcroForm");
+        }
+        doc.Catalog.Remove("/Perms");
+        doc.Catalog.Remove("/DSS");
         if (hiddenData || scripts || files) foreach (object o in c._objects.Values.ToList()) c.Scrub(o, 0, hiddenData, scripts, files);
         return QpdfNativeOptimizer.Rewrite(c.Write(version, c.Add(doc.Catalog), hiddenData ? null : doc.Info, CancellationToken.None), null, objectStreams: true)
             ?? throw new InvalidDataException("The cleaned document failed its structure check.");
@@ -156,6 +166,54 @@ internal sealed partial class PdfComposer
         return !any ? null : QpdfNativeOptimizer.Rewrite(c.Write(version, c.Add(doc.Catalog), doc.Info, CancellationToken.None), null, objectStreams: true);
     }
 
+    /// <summary>The same document with form fields, but without comments, links and signatures on its pages.</summary>
+    public static byte[] OnlyFields(byte[] prepared)
+    {
+        var c = new PdfComposer();
+        string version = "1.4";
+        Source doc = c.Load(prepared, ref version);
+        foreach (int p in doc.Pages)
+            if (c.Get((Dict)c._objects[p], "/Annots") is List<object> annots)
+                annots.RemoveAll(a => c.Resolve(a) is not Dict d || c.Get(d, "/Subtype") is not Name { Raw: "/Widget" } || c.IsSignature(d, null, 0));
+        return QpdfNativeOptimizer.Rewrite(c.Write(version, c.Add(doc.Catalog), doc.Info, CancellationToken.None), null, objectStreams: true)
+            ?? throw new InvalidDataException("The form could not be read.");
+    }
+
+    /// <summary>
+    /// Flattening draws notes and fields into the page and drops everything else that lies on it, links too, which have nothing to draw. So the links wait
+    /// under another name meanwhile. Null when there are none.
+    /// </summary>
+    public static byte[]? Links(byte[] prepared, bool setAside)
+    {
+        const string aside = "/KKLinks";
+        var c = new PdfComposer();
+        string version = "1.4";
+        Source doc = c.Load(prepared, ref version);
+        bool any = false;
+        foreach (int number in doc.Pages)
+        {
+            var page = (Dict)c._objects[number];
+            if (setAside)
+            {
+                if (c.Get(page, "/Annots") is not List<object> annots) continue;
+                List<object> links = [.. annots.Where(a => c.Resolve(a) is Dict note && c.Get(note, "/Subtype") is Name { Raw: "/Link" }
+                    && (note.ContainsKey("/Dest") || c.Get(note, "/A") is Dict act && c.Get(act, "/S") is Name { Raw: "/URI" or "/GoTo" or "/GoToR" }))];
+                if (links.Count == 0) continue;
+                page[aside] = links;
+                List<object> rest = [.. annots.Where(a => c.Resolve(a) is not Dict note || c.Get(note, "/Subtype") is not Name { Raw: "/Link" })];
+                if (rest.Count > 0) page["/Annots"] = rest; else page.Remove("/Annots");
+            }
+            else
+            {
+                if (c.Get(page, aside) is not List<object> links) continue;
+                page["/Annots"] = (List<object>)[.. c.Get(page, "/Annots") as List<object> ?? [], .. links];
+                page.Remove(aside);
+            }
+            any = true;
+        }
+        return !any ? null : QpdfNativeOptimizer.Rewrite(c.Write(version, c.Add(doc.Catalog), doc.Info, CancellationToken.None), null, objectStreams: true);
+    }
+
     /// <summary>The parts of a document that may outlive a redaction. Everything else (properties, scripts, attachments, the reading structure) goes.</summary>
     private static readonly string[] s_keptByBurn = ["/Type", "/Version", "/Pages", "/Outlines", "/AcroForm", "/PageLabels", "/PageMode", "/PageLayout", "/ViewerPreferences", "/Lang", "/OCProperties", "/OutputIntents", "/OpenAction"];
 
@@ -164,22 +222,27 @@ internal sealed partial class PdfComposer
     /// their text, links, notes and form fields.
     /// </summary>
     /// <param name="reveals">Whether a text would give away what was blacked out. The second value asks for the strict reading, for headings and names that nobody misses.</param>
+    /// <param name="without">A text with what was blacked out taken out of it; the same text when there is nothing of it inside. The second value: the text can be seen on a page, where a single common word is left alone.</param>
+    /// <param name="files">How many attached files were taken out. Nobody can tell what stands in them.</param>
     /// <param name="burned">The boxes of each page that has some.</param>
     /// <param name="picture">Makes the picture of a page. Asked only for pages in <paramref name="asPicture"/> and pages that cannot be cut.</param>
     /// <param name="why">Gets the reason for each page that could not be cut.</param>
     /// <param name="cut">What was taken out of each page that kept its text.</param>
-    public static byte[] Burn(byte[] prepared, IReadOnlyDictionary<int, List<PdfRect>> burned, Func<int, BurnedPage> picture, IReadOnlySet<int> asPicture, Func<string, bool, bool> reveals, Dictionary<int, string> why, out Dictionary<int, CutReport> cut)
+    public static byte[] Burn(byte[] prepared, IReadOnlyDictionary<int, List<PdfRect>> burned, Func<int, BurnedPage> picture, IReadOnlySet<int> asPicture, Func<string, bool, bool> reveals, Func<string, bool, string> without, Dictionary<int, string> why, out Dictionary<int, CutReport> cut, out int files)
     {
         var c = new PdfComposer();
         string version = "1.5";
         Source doc = c.Load(prepared, ref version);
         c._livePages.UnionWith(doc.Pages);
+        files = c.Get(doc.Catalog, "/Names") is Dict names && names.TryGetValue("/EmbeddedFiles", out object? attached) ? c.CountFiles(attached, 0) : 0;
         c.ReadAnnotations(doc);
         c.RepairLinks(doc);
         foreach (int num in doc.Pages)
         {
             var page = (Dict)c._objects[num];
             foreach (string k in new[] { "/AF", "/B" }) page.Remove(k);
+            if (page.GetValueOrDefault("/Annots") is List<object> carriers)
+                files += carriers.RemoveAll(a => c.Resolve(a) is Dict d && c.Get(d, "/Subtype") is Name { Raw: "/FileAttachment" or "/Sound" or "/Movie" or "/Screen" or "/RichMedia" or "/3D" });
             if (page.GetValueOrDefault("/Annots") is List<object> annots)
                 annots.RemoveAll(a => c.Resolve(a) is Dict d && c.Get(d, "/Subtype") is Name { Raw: "/Link" } && c.LinkText(d).Any(t => reveals(t, false)));
         }
@@ -218,6 +281,7 @@ internal sealed partial class PdfComposer
         if (c.Get(catalog, "/OCProperties") is Dict layers) c.MaskTexts(layers, t => reveals(t, true) ? $"Layer {++layer}" : null, [], 0);
         foreach (object f in doc.Fields) c.NeutralFieldNames(f, reveals, ref field, 0);
         foreach (object o in c._objects.Values.ToList()) c.Scrub(o, 0, hidden: true, scripts: true, files: true);
+        c.SweepTexts(doc, without);
         return QpdfNativeOptimizer.Rewrite(c.Write(version, c.Add(catalog), null, CancellationToken.None), null, objectStreams: true)
             ?? throw new InvalidDataException("The redacted document failed its structure check.");
     }
@@ -326,6 +390,128 @@ internal sealed partial class PdfComposer
         if (o is Dict d) foreach (string k in d.Keys.ToList()) d[k] = Next(d[k]) ?? d[k];
     }
 
+    /// <summary>The document with every note, stamp and field blacked out that shows what is to go; null when none does.</summary>
+    public static byte[]? BlackNotes(byte[] prepared, Func<string, bool, string> without)
+    {
+        var c = new PdfComposer();
+        string version = "1.5";
+        Source doc = c.Load(prepared, ref version);
+        List<Dict> notes = [.. c.NotesThatShow(doc, without, true).Where(d => d.ContainsKey("/AP"))];
+        if (notes.Count == 0) return null;
+        foreach (Dict d in notes)
+        {
+            double[] r = [.. ((List<object>)c.Get(d, "/Rect")!).Select(c.Number)];
+            string w = Real(Math.Abs(r[2] - r[0])).Text, h = Real(Math.Abs(r[3] - r[1])).Text;
+            d["/AP"] = new Dict { ["/N"] = c.Packed(new Dict { ["/Type"] = new Name("/XObject"), ["/Subtype"] = new Name("/Form"), ["/BBox"] = new List<object> { Num(0), Num(0), new Raw(w), new Raw(h) } }, Encoding.ASCII.GetBytes($"0 g 0 0 {w} {h} re f")) };
+            foreach (string k in new[] { "/MK", "/AS", "/Contents", "/RC" }) d.Remove(k);
+            // A field is drawn again from its value
+            d.Remove("/V");
+            if (c.Get(d, "/Parent") is Dict field) field.Remove("/V");
+        }
+        return WholeFile(c, doc, version) ?? throw new InvalidDataException("The document failed its structure check.");
+    }
+
+    /// <summary>The document with a form that lists nothing, for pages whose fields lost theirs. Null when there is a form.</summary>
+    public static byte[]? WithEmptyForm(byte[] prepared)
+    {
+        var c = new PdfComposer();
+        string version = "1.5";
+        Source doc = c.Load(prepared, ref version);
+        if (c.Get(doc.Catalog, "/AcroForm") is Dict) return null;
+        doc.Catalog["/AcroForm"] = new Dict { ["/Fields"] = new List<object>() };
+        return WholeFile(c, doc, version);
+    }
+
+    /// <summary>The pages (from 0) with a note that says how to draw it but holds no drawing.</summary>
+    public static List<int> PagesWithBareNotes(byte[] prepared, IEnumerable<int> pages)
+    {
+        var c = new PdfComposer();
+        string version = "1.5";
+        Source doc = c.Load(prepared, ref version);
+        return [.. pages.Where(p => p >= 0 && p < doc.Pages.Count && (c.Get((Dict)c._objects[doc.Pages[p]], "/Annots") as List<object> ?? [])
+            .Any(a => c.Resolve(a) is Dict d && !d.ContainsKey("/AP") && c.Get(d, "/Subtype") is Name { Raw: not ("/Link" or "/Popup" or "/Widget") }))];
+    }
+
+    /// <summary>Notes, stamps and fields (with the field they belong to) on whose face the text can be read.</summary>
+    /// <param name="seen">For the blacked out ones. Otherwise those that only show a single common word.</param>
+    private HashSet<Dict> NotesThatShow(Source doc, Func<string, bool, string> without, bool seen)
+    {
+        var found = new HashSet<Dict>(ReferenceEqualityComparer.Instance);
+        foreach (int num in doc.Pages)
+            foreach (object a in Get((Dict)_objects[num], "/Annots") as List<object> ?? [])
+            {
+                if (Resolve(a) is not Dict d || !d.ContainsKey("/AP") || Get(d, "/Rect") is not List<object> { Count: 4 }) continue;
+                bool Says(object? o) => TextOf(o ?? Null) is { Length: > 0 } t && !ReferenceEquals(without(t, seen), t);
+                Dict? parent = null;
+                bool shown = Get(d, "/Subtype") is Name { Raw: "/Widget" }
+                    ? Says(Get(d, "/V")) || (parent = Get(d, "/Parent") as Dict) is not null && Says(Get(parent, "/V")) || Get(d, "/MK") is Dict mk && Says(Get(mk, "/CA"))
+                    : Get(d, "/Subtype") is Name { Raw: "/FreeText" or "/Stamp" or "/Line" or "/PolyLine" or "/Polygon" or "/Redact" } && (Says(Get(d, "/Contents")) || Says(Get(d, "/RC")));
+                if (!shown) continue;
+                found.Add(d);
+                if (parent is not null) found.Add(parent);
+            }
+        return found;
+    }
+
+    private int CountFiles(object? tree, int depth) => depth > 60 || Resolve(tree ?? Null) is not Dict d ? 0
+        : (Get(d, "/Names") as List<object> ?? []).Count / 2 + (Get(d, "/Kids") as List<object> ?? []).Sum(k => CountFiles(k, depth + 1));
+
+    /// <summary>
+    /// What was blacked out can stand anywhere else in the file: in a comment, the choices of a field, the words for a screen reader, a remark between drawing
+    /// commands. It is taken out of every text that is left, on the pages without a black box too.
+    /// </summary>
+    private void SweepTexts(Source doc, Func<string, bool, string> without)
+    {
+        bool Says(object? o) => TextOf(o ?? Null) is { Length: > 0 } t && !ReferenceEquals(without(t, false), t);
+        // They show a word that also stands under a box, like "Total": what is seen and what is stored stay the same
+        HashSet<Dict> stays = NotesThatShow(doc, without, false);
+        stays.ExceptWith(NotesThatShow(doc, without, true));
+
+        object? Clean(object? v) => v is Raw raw && Says(raw) ? Text(without(TextOf(raw), false)) : null;
+        void Walk(object o, int depth)
+        {
+            if (depth > 100) return;
+            // Bytes that are no text: the colours of a palette
+            if (o is List<object> list && !(list.Count > 0 && list[0] is Name { Raw: "/Indexed" or "/I" }))
+                for (int i = 0; i < list.Count; i++) { if (Clean(list[i]) is { } other) list[i] = other; else Walk(list[i], depth + 1); }
+            if (o is Dict d && !d.ContainsKey("/ByteRange") && !stays.Contains(d))
+                foreach (string k in d.Keys.ToList())
+                {
+                    if (k is "/M" or "/CreationDate" or "/ModDate" or "/DA" or "/ID" && d.ContainsKey("/Size")) continue;
+                    if (Clean(d[k]) is { } other) d[k] = other; else Walk(d[k], depth + 1);
+                }
+        }
+        foreach (int num in _objects.Keys.ToList())
+        {
+            if (Clean(_objects[num]) is { } other) _objects[num] = other;
+            else Walk(_objects[num] is StreamObj s ? s.Head : _objects[num], 0);
+        }
+
+        // Between the drawing commands: words for a screen reader, and remarks
+        var drawn = new HashSet<int>();
+        foreach (int num in doc.Pages)
+            foreach (object part in ((Dict)_objects[num]).GetValueOrDefault("/Contents") is { } all ? all is List<object> l ? l : Resolve(all) as List<object> ?? [all] : [])
+                if (part is Ref r) drawn.Add(r.Num);
+        drawn.UnionWith(_objects.Where(o => o.Value is StreamObj s && Get(s.Head, "/Subtype") is Name { Raw: "/Form" }).Select(o => o.Key));
+        foreach (int num in drawn)
+        {
+            if (_objects.GetValueOrDefault(num) is not StreamObj s) continue;
+            string body;
+            try { body = Encoding.Latin1.GetString(Decoded(s)); }
+            catch (CannotCutException) { continue; }
+            if (!body.Contains('%') && !body.Contains("/Alt") && !body.Contains("/ActualText") && !body.Contains("/E")) continue;
+            string clean = SpokenText().Replace(body, m => Says(new Raw(m.Groups[2].Value)) ? m.Groups[1].Value + "()" : m.Value);
+            clean = Remark().Replace(clean, m => ReferenceEquals(without(m.Value, false), m.Value) ? m.Value : "%");
+            if (clean != body) _objects[num] = Pack(new Dict(s.Head), Encoding.Latin1.GetBytes(clean));
+        }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(/(?:Alt|ActualText|E)\s*)(\((?:\\[\s\S]|[^\\()]|\((?:\\[\s\S]|[^\\()])*\))*\)|<[0-9A-Fa-f\s]*>)")]
+    private static partial System.Text.RegularExpressions.Regex SpokenText();
+    // Only a whole line, so that a percent sign inside a printed text is no remark
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<=^|[\r\n]|(?:ET|EMC|Q|BT|q|[fSsnWB]) )%[^\r\n]*")]
+    private static partial System.Text.RegularExpressions.Regex Remark();
+
     private void Scrub(object o, int depth, bool hidden, bool scripts, bool files)
     {
         if (depth > 500) return;
@@ -413,8 +599,16 @@ internal sealed partial class PdfComposer
 
     // ---- reading ----
 
+#if INCLUDE_QA_TOOLS
+    /// <summary>For tests: as if no document could be read here. Every tool must then still give a right result, or say why not.</summary>
+    internal static bool ReadsNothing { get; set; } = Environment.GetEnvironmentVariable("KK_ODD") == "1";
+#endif
+
     private Source Load(byte[] pdf, ref string version)
     {
+#if INCLUDE_QA_TOOLS
+        if (ReadsNothing) throw new InvalidDataException("made up: the document structure could not be read.");
+#endif
         string head = Encoding.ASCII.GetString(pdf, 0, Math.Min(8, pdf.Length));
         if (head.StartsWith("%PDF-", StringComparison.Ordinal) && string.CompareOrdinal(head[5..], version) > 0) version = head[5..];
         int offset = _next - 1, at = pdf.AsSpan().LastIndexOf("startxref"u8);
@@ -926,13 +1120,37 @@ internal sealed partial class PdfComposer
         /// <summary>After "BI": past the head, the data and the closing "EI". Returns where the data begins.</summary>
         public int PastInlineImage(int end)
         {
+            var head = new Dictionary<string, string>();
             for (string key = ""; key != "ID";)
             {
                 Skip();
                 if (_at >= end) throw new InvalidDataException("A picture without an end.");
-                if (data[_at] == '/') { Value(); Skip(); if (char.IsAsciiLetter((char)data[_at])) Token(); else Value(); } else key = Token();
+                if (data[_at] != '/') { key = Token(); continue; }
+                string name = ((Name)Value()).Raw;
+                Skip();
+                head[name] = char.IsAsciiLetter((char)data[_at]) ? Token() : Value() switch { Raw r => r.Text, Name n => n.Raw, _ => "" };
             }
             int body = _at + 1;
+            // Without packing the length follows from the size, and nothing has to be guessed
+            string Of(string a, string b) => head.GetValueOrDefault(a) ?? head.GetValueOrDefault(b) ?? "";
+            if (Of("/F", "/Filter").Length == 0 && int.TryParse(Of("/W", "/Width"), out int w) && int.TryParse(Of("/H", "/Height"), out int h))
+            {
+                bool mask = Of("/IM", "/ImageMask") == "true";
+                int parts = mask ? 1 : Of("/CS", "/ColorSpace") switch { "/G" or "/DeviceGray" => 1, "/RGB" or "/DeviceRGB" => 3, "/CMYK" or "/DeviceCMYK" => 4, _ => 0 };
+                if (parts > 0 && (mask ? 1 : int.TryParse(Of("/BPC", "/BitsPerComponent"), out int bits) ? bits : 0) is > 0 and var depth)
+                {
+                    long stop = body + ((long)w * parts * depth + 7) / 8 * h;
+                    if (stop + 2 <= end)
+                    {
+                        int at = _at;
+                        _at = (int)stop;
+                        Skip();
+                        if (_at + 2 <= end && data[_at] == 'E' && data[_at + 1] == 'I' && (_at + 2 >= end || IsEnd(data[_at + 2]))) { _at += 2; return body; }
+                        _at = at;
+                    }
+                }
+            }
+            int begin = _at;
             for (_at++; _at + 2 < end; _at++)
                 if (IsSpace(data[_at]) && data[_at + 1] == 'E' && data[_at + 2] == 'I' && (_at + 3 >= end || IsSpace(data[_at + 3])))
                 {
@@ -941,6 +1159,9 @@ internal sealed partial class PdfComposer
                     _at += 3;
                     return body;
                 }
+            // Some programs write the end right after the data
+            for (_at = begin; _at + 2 < end; _at++)
+                if (data[_at] == 'E' && data[_at + 1] == 'I' && IsSpace(data[_at + 2]) && !data.AsSpan(_at + 2, Math.Min(24, end - _at - 2)).ContainsAnyExcept(s_text)) { _at += 2; return body; }
             throw new InvalidDataException("A picture without an end.");
         }
 

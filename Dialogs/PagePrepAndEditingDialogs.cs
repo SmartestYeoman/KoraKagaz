@@ -13,7 +13,6 @@ using ComboBox = System.Windows.Controls.ComboBox;
 using Grid = System.Windows.Controls.Grid;
 using Image = System.Windows.Controls.Image;
 using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using RadioButton = System.Windows.Controls.RadioButton;
@@ -616,9 +615,9 @@ public sealed class InlineTextEditDialog : FluentWindow
 // ===========================================================================
 public sealed class ManageBookmarksDialog : FluentWindow
 {
-    private sealed record BookmarkRowItem(string Title, int PageIndex)
+    private sealed record BookmarkRowItem(string Title, int PageIndex, int Level = 0, int From = -1, bool NewTarget = false)
     {
-        public override string ToString() => $"p. {PageIndex + 1}  —  {Title}";
+        public override string ToString() => $"{new string(' ', Level * 6)}{(PageIndex >= 0 ? $"p. {PageIndex + 1}" : "link")}  —  {Title}";
     }
 
     private readonly int _totalPages;
@@ -631,21 +630,15 @@ public sealed class ManageBookmarksDialog : FluentWindow
     private readonly Button _downBtn;
     private readonly Button _remBtn;
 
-    public List<EditableBookmark> ResultBookmarks => _items.Select(x => new EditableBookmark(x.Title, x.PageIndex)).ToList();
+    private readonly Button _inBtn, _outBtn;
+    private string _shownPage = "";
+
+    public List<EditableBookmark> ResultBookmarks { get { Tidy(); return [.. _items.Select(x => new EditableBookmark(x.Title, x.PageIndex, x.Level, x.From, x.NewTarget))]; } }
 
     public ManageBookmarksDialog(string fileName, int totalPages, int currentPage1Based, IReadOnlyList<BookmarkItem> existing)
     {
         _totalPages = Math.Max(1, totalPages);
-        void AddRecursive(IEnumerable<BookmarkItem> nodes, int depth)
-        {
-            foreach (BookmarkItem b in nodes)
-            {
-                string prefix = depth > 0 ? new string(' ', depth * 2) : string.Empty;
-                _items.Add(new BookmarkRowItem(prefix + b.Title, Math.Clamp(b.PageIndex, 0, _totalPages - 1)));
-                if (b.Children.Count > 0) AddRecursive(b.Children, depth + 1);
-            }
-        }
-        AddRecursive(existing, 0);
+        foreach (EditableBookmark b in PdfOperations.ListBookmarks(existing)) _items.Add(new BookmarkRowItem(b.Title, Math.Min(b.PageIndex, _totalPages - 1), b.Level, b.From));
 
         var shell = DialogChrome.CreateStudioShell(this, $"Bookmarks — {fileName}", 700, 520, resizable: true, minWidth: 560, minHeight: 420, iconKey: "bookmark");
 
@@ -673,7 +666,8 @@ public sealed class ManageBookmarksDialog : FluentWindow
             if (_listBox.SelectedItem is BookmarkRowItem bm)
             {
                 _titleBox.Text = bm.Title;
-                _pageBox.Text = (bm.PageIndex + 1).ToString(CultureInfo.InvariantCulture);
+                if (bm.PageIndex >= 0) _pageBox.Text = (bm.PageIndex + 1).ToString(CultureInfo.InvariantCulture);
+                _shownPage = _pageBox.Text;
             }
             SyncSelectionButtons();
         };
@@ -684,12 +678,17 @@ public sealed class ManageBookmarksDialog : FluentWindow
         shell.Workspace.Children.Add(DialogChrome.CreateFocusedSheetBody(grid));
 
         _updateBtn = DialogChrome.SmallButton("Change", (_, _) => UpdateSelected());
-        _upBtn = DialogChrome.SmallButton("Move Up", (_, _) => { int i = _listBox.SelectedIndex; if (i > 0) { _items.Move(i, i - 1); _listBox.SelectedIndex = i - 1; SyncSelectionButtons(); } });
-        _downBtn = DialogChrome.SmallButton("Move Down", (_, _) => { int i = _listBox.SelectedIndex; if (i >= 0 && i < _items.Count - 1) { _items.Move(i, i + 1); _listBox.SelectedIndex = i + 1; SyncSelectionButtons(); } });
+        _upBtn = DialogChrome.SmallButton("Move Up", (_, _) => MoveBlock(up: true));
+        _downBtn = DialogChrome.SmallButton("Move Down", (_, _) => MoveBlock(up: false));
+        _inBtn = DialogChrome.SmallButton("Indent", (_, _) => Shift(1));
+        _inBtn.ToolTip = "Puts it below the bookmark above it";
+        _outBtn = DialogChrome.SmallButton("Outdent", (_, _) => Shift(-1));
+        _outBtn.ToolTip = "Takes it out of the bookmark it stands below";
         _remBtn = DialogChrome.SmallButton("Remove", (_, _) => RemoveSelected());
         var cancelBtn = DialogChrome.SecondaryButton("Cancel", (_, _) => DialogResult = false, isCancel: true);
         var saveBtn = DialogChrome.PrimaryButton("Save Bookmarks", (_, _) => DialogResult = true);
-        shell.SetFooter([_updateBtn, _upBtn, _downBtn, _remBtn], [cancelBtn, saveBtn]);
+        shell.SetFooter([_updateBtn, _upBtn, _downBtn, _inBtn, _outBtn, _remBtn], [cancelBtn, saveBtn]);
+        _items.CollectionChanged += (_, e) => { if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Move) Dispatcher.BeginInvoke(Tidy); };
         SyncSelectionButtons();
     }
 
@@ -698,9 +697,62 @@ public sealed class ManageBookmarksDialog : FluentWindow
         int i = _listBox.SelectedIndex;
         bool hasSel = i >= 0 && i < _items.Count;
         _updateBtn.IsEnabled = hasSel;
-        _upBtn.IsEnabled = hasSel && i > 0;
-        _downBtn.IsEnabled = hasSel && i < _items.Count - 1;
+        _upBtn.IsEnabled = hasSel && Before(i) >= 0;
+        _downBtn.IsEnabled = hasSel && End(i) is var end && end < _items.Count && _items[end].Level == _items[i].Level;
+        _inBtn.IsEnabled = hasSel && i > 0 && _items[i].Level <= _items[i - 1].Level;
+        _outBtn.IsEnabled = hasSel && _items[i].Level > 0;
         _remBtn.IsEnabled = hasSel;
+    }
+
+    /// <summary>The first line after a bookmark and all below it.</summary>
+    private int End(int i)
+    {
+        int end = i + 1;
+        while (end < _items.Count && _items[end].Level > _items[i].Level) end++;
+        return end;
+    }
+
+    /// <summary>The bookmark before it on the same level, or -1.</summary>
+    private int Before(int i)
+    {
+        int b = i - 1;
+        while (b >= 0 && _items[b].Level > _items[i].Level) b--;
+        return b >= 0 && _items[b].Level == _items[i].Level ? b : -1;
+    }
+
+    private void MoveBlock(bool up)
+    {
+        int i = _listBox.SelectedIndex;
+        if (i < 0) return;
+        // Moving down is the next one moving up
+        int first = up ? Before(i) : i, second = up ? i : End(i);
+        if (first < 0 || second >= _items.Count || _items[second].Level != _items[first].Level) return;
+        int count = End(second) - second, above = second - first;
+        for (int k = 0; k < count; k++) _items.Move(second + k, first + k);
+        _listBox.SelectedIndex = up ? first : i + (count > 0 ? count : above);
+        SyncSelectionButtons();
+    }
+
+    private void Shift(int by)
+    {
+        int i = _listBox.SelectedIndex;
+        if (i < 0) return;
+        for (int k = i, end = End(i); k < end; k++) _items[k] = _items[k] with { Level = _items[k].Level + by };
+        Tidy();
+        _listBox.SelectedIndex = i;
+        SyncSelectionButtons();
+    }
+
+    /// <summary>After dragging one may stand deeper than one step below the line above it.</summary>
+    private void Tidy()
+    {
+        int chosen = _listBox.SelectedIndex;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            int most = i == 0 ? 0 : _items[i - 1].Level + 1;
+            if (_items[i].Level > most) _items[i] = _items[i] with { Level = most };
+        }
+        if (_listBox.SelectedIndex != chosen) _listBox.SelectedIndex = chosen;
     }
 
     private void AddItem()
@@ -709,8 +761,10 @@ public sealed class ManageBookmarksDialog : FluentWindow
         if (string.IsNullOrEmpty(title)) return;
         if (Entries.StopAtWrong(_pageBox)) return;
         int pg = Entries.TryWhole(_pageBox.Text, out int n) ? Math.Clamp(n, 1, _totalPages) : 1;
-        _items.Add(new BookmarkRowItem(title, pg - 1));
-        _listBox.SelectedIndex = _items.Count - 1;
+        // Below the chosen one, on its level; without a choice at the end
+        int after = _listBox.SelectedIndex, at = after < 0 ? _items.Count : End(after);
+        _items.Insert(at, new BookmarkRowItem(title, pg - 1, after < 0 ? 0 : _items[after].Level));
+        _listBox.SelectedIndex = at;
         _titleBox.Text = $"Section {_items.Count + 1}";
         SyncSelectionButtons();
     }
@@ -723,7 +777,7 @@ public sealed class ManageBookmarksDialog : FluentWindow
         if (string.IsNullOrEmpty(title)) return;
         if (Entries.StopAtWrong(_pageBox)) return;
         int pg = Entries.TryWhole(_pageBox.Text, out int n) ? Math.Clamp(n, 1, _totalPages) : 1;
-        _items[i] = new BookmarkRowItem(title, pg - 1);
+        _items[i] = _pageBox.Text == _shownPage ? _items[i] with { Title = title } : _items[i] with { Title = title, PageIndex = pg - 1, NewTarget = true };
         _listBox.SelectedIndex = i;
         SyncSelectionButtons();
     }
@@ -732,6 +786,8 @@ public sealed class ManageBookmarksDialog : FluentWindow
     {
         int i = _listBox.SelectedIndex;
         if (i < 0) return;
+        // Those below it stay, one step further out
+        for (int k = i + 1, end = End(i); k < end; k++) _items[k] = _items[k] with { Level = _items[k].Level - 1 };
         _items.RemoveAt(i);
         if (_items.Count > 0) _listBox.SelectedIndex = Math.Min(i, _items.Count - 1);
         SyncSelectionButtons();

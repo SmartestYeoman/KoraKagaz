@@ -27,6 +27,8 @@ internal static partial class OcrNumberCheck
     [GeneratedRegex(@"^(\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{2})$")] private static partial Regex DateShape();
     [GeneratedRegex(@"^\d+(?:,\d+)+(?:\.\d+)?$")] private static partial Regex CommaNumber();
     [GeneratedRegex(@"^(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$")] private static partial Regex GoodCommas();
+    // "3.88,644.14", "1,25.000": a comma that became a dot, or the other way round
+    [GeneratedRegex(@"^(?=.*,)(?=.*\.)\d+(?:[.,]\d+)+$")] private static partial Regex MixedMarks();
     [GeneratedRegex(@"^\d{2}[A-Z0-9]{13}$")] private static partial Regex GstinShape();
     [GeneratedRegex(@"^[A-Z]{4}O[A-Z0-9]{6}$")] private static partial Regex IfscWithLetterO();
     [GeneratedRegex(@"^[\dOolIS]*[OolIS][\dOolIS]*(?:,[\dOolIS]{2,3})*\.[\dOolIS]{2}$|^[\dOolIS]{1,3}(?:,[\dOolIS]{2,3})+(?:\.[\dOolIS]{2})?$")] private static partial Regex AmountWithLetters();
@@ -82,6 +84,7 @@ internal static partial class OcrNumberCheck
             string whole = t.Split('.')[0];
             if ((t.Contains('.') || whole.Split(',').Any(g => g.Length >= 3)) && !GoodCommas().IsMatch(t)) return "The commas are in an unusual place";
         }
+        else if (MixedMarks().IsMatch(t) && !GoodCommas().IsMatch(t) && Regex.Split(t, "[.,]").Any(g => g.Length >= 3)) return "A dot and a comma seem to be mixed up";
         else if (GstinShape().IsMatch(t) && t.Count(char.IsAsciiLetterUpper) >= 5 && !PdfRedaction.IsValidGstin(t)) return "The GSTIN check character does not match";
         else if (IfscWithLetterO().IsMatch(t) && digits >= 3) return "The fifth character of an IFSC is a zero, not the letter O";
         else if (digits >= 2 && t.Any(char.IsAsciiLetter) && AmountWithLetters().IsMatch(t)) return "A letter was read inside an amount";

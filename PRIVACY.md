@@ -1,6 +1,6 @@
 # Privacy
 
-*For KoraKagaz 2.3.0. Last changed on 31 December 2026.*
+*For KoraKagaz 2.3.2. Last changed on 2 January 2027.*
 
 KoraKagaz works on your computer. It has no account, no advertising and no usage statistics. The people behind the project get no data about you or your documents.
 
@@ -8,7 +8,7 @@ KoraKagaz works on your computer. It has no account, no advertising and no usage
 
 | What | Where to | When | What is sent |
 | :-- | :-- | :-- | :-- |
-| Check for a new version | api.github.com | Only if you say yes on the first start or in Settings, or when you press the button | The app's name and version. Nothing about you or your documents |
+| Check for a new version | api.github.com | After the first-start window is closed, unless you switch it off there or in Settings; or when you press the button. Never in strict offline mode | The app's name and version. Nothing about you or your documents |
 | Download of a new version | github.com | When you ask for it | Nothing about your documents |
 | Check of the Visual C++ package | Microsoft's package list (winget) | Only if you say yes | The name of the package |
 | Certificate check of a signed PDF | The issuer of the certificate | When you press Check now or Check Signatures. On opening only if you chose Always check | The certificate's serial number |

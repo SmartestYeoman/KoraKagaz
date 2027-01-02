@@ -78,8 +78,17 @@ public sealed record StyledTextSpan(
     double BaselineX = double.NaN,
     bool Slanted = false,
     double Turn = 0,
-    bool WholeWord = false)
+    bool WholeWord = false,
+    bool SpaceAfter = false,
+    bool IsStruck = false,
+    TextMarker? Behind = null,
+    string? Url = null,
+    PdfRect? Window = null,
+    string? FullText = null,
+    double? Lean = null)
 {
+    // Lean: this was read from a picture, invisible on the page, and the picture leans by so much. Null for text that is printed.
+    // Window: the cell that cuts the text off. Text and box are what can be seen; FullText is what is really there.
     public double EffectiveBaselineY => double.IsNaN(BaselineY) ? Bottom : BaselineY;
 }
 
@@ -87,7 +96,18 @@ public readonly record struct VectorHLine(double X1, double X2, double Y, double
 public readonly record struct VectorVLine(double X, double Y1, double Y2, double Thickness, string ColorHex);
 public readonly record struct VectorFillRect(double Left, double Bottom, double Right, double Top, string FillHex);
 public sealed record PageVectorGraphics(List<VectorHLine> HLines, List<VectorVLine> VLines, List<VectorFillRect> FillRects);
-public sealed record PageEmbeddedImage(double Left, double Right, double Bottom, double Top, int PixelWidth, int PixelHeight, byte[] PngBytes);
+public sealed record PageEmbeddedImage(double Left, double Right, double Bottom, double Top, int PixelWidth, int PixelHeight, byte[] FileBytes)
+{
+    /// <summary>It lies over everything else, as a signature does.</summary>
+    public bool OnTop { get; init; }
+    /// <summary>A piece cut out of a scan, with the white of the paper round it. In front of the text it would cover letters.</summary>
+    public bool IsScrap { get; init; }
+    /// <summary>Lines and shapes that were drawn on the page, not a picture in it.</summary>
+    public bool IsDrawing { get; init; }
+    /// <summary>png or jpg: FileBytes is a whole picture file of this kind.</summary>
+    public string Extension => PdfiumPicture.IsJpeg(FileBytes) ? "jpg" : "png";
+    public string MediaType => Extension == "jpg" ? "image/jpeg" : "image/png";
+}
 
 public sealed record SearchMatch(
     int PageIndex,
@@ -457,6 +477,9 @@ public static class PdfiumLifetime
 
 public sealed partial class PdfEngine : IDisposable
 {
+    /// <summary>The visible stamps of digital signatures, when this copy was made without them: how they look, where they stand, and what they say.</summary>
+    internal IReadOnlyList<(int Page, PageEmbeddedImage Look, string Text)> Seals { get; set; } = [];
+
     private const uint FpdfErrPassword = 4;
     private const int FpdfAnnot = 0x01;
     private const int FpdfLcdText = 0x02;
@@ -882,7 +905,7 @@ public sealed partial class PdfEngine : IDisposable
             {
                 IsEncrypted = PdfiumNative.FPDF_GetSecurityHandlerRevision(_doc) >= 0;
                 DocumentPermissions = PdfiumNative.FPDF_GetDocPermissions(_doc);
-                SignatureCount = Math.Max(0, PdfiumNative.FPDF_GetSignatureCount(_doc));
+                SignatureCount = PdfSignatureService.SignedLocked(_doc).Count;
                 FormType = PdfiumNative.FPDF_GetFormType(_doc);
                 if (FormType > 0)
                 {
@@ -946,6 +969,7 @@ public sealed partial class PdfEngine : IDisposable
 
     public static PdfEngine OpenFile(string filePath, string? password = null, long streamThresholdBytes = -1)
     {
+        WaitUntilWritten(filePath);
         var fi = new FileInfo(filePath);
         if (!fi.Exists)
             throw new FileNotFoundException("PDF file not found.", filePath);
@@ -960,10 +984,42 @@ public sealed partial class PdfEngine : IDisposable
         if (fi.Length >= effectiveThreshold && fi.Length <= uint.MaxValue)
             return OpenStreamingFile(filePath, fi.Length, password);
 
-        byte[] bytes = File.ReadAllBytes(filePath);
+        byte[] bytes = ReadShared(filePath);
         PdfEngine eng = OpenBytes(bytes, filePath, Path.GetFileName(filePath), password);
         eng.ReacquireOpenFileLock();
         return eng;
+    }
+
+    /// <summary>A browser may still hold a file that it has just downloaded, a scanner may still write it. Waited for, two seconds at most, so that it is not refused and not read half.</summary>
+    private static void WaitUntilWritten(string path)
+    {
+        for (int again = 0; again < 10; again++)
+        {
+            try
+            {
+                var before = new FileInfo(path);
+                (long size, DateTime time) = (before.Length, before.LastWriteTimeUtc);
+                if (!before.Exists) return;
+                using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (DateTime.UtcNow - time > TimeSpan.FromSeconds(2)) return;
+                // The end of a PDF says that it is the end. Without it, and with the last change a moment ago, more may come.
+                byte[] end = new byte[Math.Min(2048, f.Length)];
+                f.Seek(-end.Length, SeekOrigin.End);
+                f.ReadExactly(end);
+                if (f.Length == size && end.AsSpan().IndexOf("%%EOF"u8) >= 0) return;
+            }
+            catch (IOException ex) when (ex is EndOfStreamException || (ex.HResult & 0xFFFF) is 32 or 33) { /* Held by another program: asked again below */ }
+            catch (IOException) { return; /* Reading it says why */ }
+            Thread.Sleep(200);
+        }
+    }
+
+    private static byte[] ReadShared(string path)
+    {
+        using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] all = new byte[f.Length];
+        f.ReadExactly(all);
+        return all;
     }
 
     private static PdfEngine OpenStreamingFile(string filePath, long fileLen, string? password)
@@ -1342,6 +1398,8 @@ public sealed partial class PdfEngine : IDisposable
     [System.Text.RegularExpressions.GeneratedRegex(@"3 ?of ?9|code ?-?(39|93|128)|bar ?code|\bEAN|IDAutomation|\bQR", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
     internal static partial System.Text.RegularExpressions.Regex BarCodeFont();
 
+    private static readonly string[] s_ownWeight = ["Arial Black", "Arial Narrow", "Calibri Light", "Franklin Gothic Medium", "Segoe UI Black", "Segoe UI Light", "Segoe UI Semibold", "Segoe UI Semilight"];
+
     internal static string NormalizeFontFamily(string rawPdfFont)
     {
         if (string.IsNullOrWhiteSpace(rawPdfFont)) return "Calibri";
@@ -1351,6 +1409,11 @@ public sealed partial class PdfEngine : IDisposable
         int plus = s.IndexOf('+');
         if (plus >= 1 && plus <= 8 && plus + 1 < s.Length)
             s = s[(plus + 1)..];
+
+        // Families whose weight or width is part of their name: Arial Narrow is not Arial
+        string whole = s.Replace(" ", "").Replace("-", "").Replace("_", "").Replace(",", "").Replace("LiberationSans", "Arial", StringComparison.OrdinalIgnoreCase);
+        foreach (string own in s_ownWeight)
+            if (whole.StartsWith(own.Replace(" ", ""), StringComparison.OrdinalIgnoreCase)) return own;
 
         // Strip comma or hyphen style suffixes
         int comma = s.IndexOf(',');
@@ -1405,7 +1468,11 @@ public sealed partial class PdfEngine : IDisposable
         if (compact.StartsWith("verdana", StringComparison.Ordinal)) return "Verdana";
         if (compact.StartsWith("trebuchet", StringComparison.Ordinal)) return "Trebuchet MS";
         if (compact.StartsWith("centurygothic", StringComparison.Ordinal)) return "Century Gothic";
-        if (compact.StartsWith("centuryschoolbook", StringComparison.Ordinal) || compact == "century") return "Century";
+        if (compact.StartsWith("centuryschoolbook", StringComparison.Ordinal)) return "Century Schoolbook";
+        if (compact == "century") return "Century";
+        // "MT" was taken off above as a mark of the maker, but in these it is part of the name Windows knows
+        if (compact is "gillsans" or "bell" or "calisto" or "twcen" or "brushscript" or "palacescript")
+            return compact switch { "gillsans" => "Gill Sans MT", "bell" => "Bell MT", "calisto" => "Calisto MT", "twcen" => "Tw Cen MT", "brushscript" => "Brush Script MT", _ => "Palace Script MT" };
         if (compact.StartsWith("aptos", StringComparison.Ordinal)) return "Aptos";
         if (compact.StartsWith("mangal", StringComparison.Ordinal)) return "Mangal";
         if (compact.StartsWith("nirmala", StringComparison.Ordinal)) return "Nirmala UI";
@@ -1422,6 +1489,45 @@ public sealed partial class PdfEngine : IDisposable
         }
         string cleaned = sb.ToString().Trim();
         return cleaned.Length > 0 ? cleaned : "Calibri";
+    }
+
+    /// <summary>The letters of a page, cut where the line or the font changes, each piece with a name for its font.</summary>
+    internal List<(string Font, List<(char Letter, TextCharBox Box)> Letters)> FontPieces(int pageIndex)
+    {
+        List<TextCharBox> chars = [.. GetTextLayout(pageIndex).Chars.Where(c => c.HasBox)];
+        var pieces = new List<(string, List<(char, TextCharBox)>)>();
+        lock (PdfiumNative.SyncRoot)
+        {
+            if (_disposed) return pieces;
+            IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, pageIndex);
+            if (page == IntPtr.Zero) return pieces;
+            IntPtr textPage = PdfiumNative.FPDFText_LoadPage(page);
+            try
+            {
+                if (textPage == IntPtr.Zero) return pieces;
+                var names = new Dictionary<IntPtr, string>();
+                (IntPtr Font, int Line) open = (IntPtr.Zero, -1);
+                foreach (TextCharBox c in chars)
+                {
+                    IntPtr of = PdfiumNative.FPDFText_GetTextObject(textPage, c.Index), font = of == IntPtr.Zero ? IntPtr.Zero : PdfiumNative.FPDFTextObj_GetFont(of);
+                    if (font == IntPtr.Zero) continue;
+                    if (!names.ContainsKey(font))
+                    {
+                        byte[] name = new byte[256];
+                        int n = (int)PdfiumNative.FPDFFont_GetBaseFontName(font, name, (UIntPtr)name.Length).ToUInt32();
+                        names[font] = $"{Encoding.UTF8.GetString(name, 0, Math.Clamp(n - 1, 0, name.Length))}|{PdfiumNative.FPDFFont_GetFlags(font)}";
+                    }
+                    if (open != (font, c.LineId)) { pieces.Add((names[font], [])); open = (font, c.LineId); }
+                    pieces[^1].Item2.Add(((char)Math.Min(c.Unicode, 0xFFFF), c));
+                }
+            }
+            finally
+            {
+                if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
+                PdfiumNative.FPDF_ClosePage(page);
+            }
+        }
+        return pieces;
     }
 
     /// <summary>
@@ -1454,6 +1560,7 @@ public sealed partial class PdfEngine : IDisposable
                 PageCoordMap visMap = default;
                 List<VectorHLine>? visHLines = vectors?.HLines;
                 List<VectorVLine>? visVLines = vectors?.VLines;
+                List<VectorFillRect>? visFills = vectors?.FillRects;
 
                 if (useVisualMap)
                 {
@@ -1486,15 +1593,66 @@ public sealed partial class PdfEngine : IDisposable
                         }
                         visHLines = vh;
                         visVLines = vv;
+                        visFills = [.. vectors.FillRects.Select(f =>
+                        {
+                            (double fl, double fr, double fb, double ft) = Seen(f.Left, f.Right, f.Bottom, f.Top);
+                            return new VectorFillRect(fl, fb, fr, ft, f.FillHex);
+                        })];
+                    }
+                }
+
+                // The box as it is seen when the page is turned
+                (double L, double R, double B, double T) Seen(double l, double r, double b, double t)
+                {
+                    if (!useVisualMap) return (l, r, b, t);
+                    Point p1 = visMap.PdfToDip(l, b), p2 = visMap.PdfToDip(r, t), p3 = visMap.PdfToDip(l, t), p4 = visMap.PdfToDip(r, b);
+                    return (Math.Min(Math.Min(p1.X, p2.X), Math.Min(p3.X, p4.X)), Math.Max(Math.Max(p1.X, p2.X), Math.Max(p3.X, p4.X)),
+                        visH - Math.Max(Math.Max(p1.Y, p2.Y), Math.Max(p3.Y, p4.Y)), visH - Math.Min(Math.Min(p1.Y, p2.Y), Math.Min(p3.Y, p4.Y)));
+                }
+
+                // The same rule for every letter of a line: picking by the height of the letter gave a comma another
+                // size than the digits beside it, and "69,85,382.17" came apart into four pieces.
+                double LetterSize(int index, double height)
+                {
+                    double size = PdfiumNative.FPDFText_GetFontSize(textPage, index);
+                    if (PdfiumNative.FPDFText_GetMatrix(textPage, index, out var cm) && size * Math.Sqrt((double)cm.C * cm.C + (double)cm.D * cm.D) is >= 3.0 and <= 144.0 and double real) size = real;
+                    return size is < 3.0 or > 144.0 ? Math.Max(6.0, Math.Max(1.0, height) * 1.25) : size;
+                }
+
+                Dictionary<int, LetterMarks> marks = [];
+                if (vectors is not null)
+                {
+                    List<TextLink> links = [.. ReadWebLinksLocked(page).Select(k => { (double kl, double kr, double kb, double kt) = Seen(k.Area.Left, k.Area.Right, k.Area.Bottom, k.Area.Top); return k with { Area = new PdfRect(kl, kt, kr, kb) }; })];
+                    if (links.Count + visHLines!.Count + visFills!.Count > 0)
+                    {
+                        var letters = new List<SeenLetter>(count);
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (PdfiumNative.FPDFText_GetUnicode(textPage, i) is <= ' ' or 0x00A0 || !PdfiumNative.FPDFText_GetCharBox(textPage, i, out double l, out double r, out double b, out double t)) continue;
+                            double line = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double ox, out double oy) ? useVisualMap ? visH - visMap.PdfToDip(ox, oy).Y : oy : b;
+                            (l, r, b, t) = Seen(l, r, b, t);
+                            letters.Add(new SeenLetter(i, l, r, b, t, line, LetterSize(i, t - b)));
+                        }
+                        marks = FindLetterMarks(letters, visHLines, visFills, links);
                     }
                 }
 
                 var sb = new StringBuilder();
+                LetterMarks curMarks = default;
+                Dictionary<IntPtr, PdfRect> cut = FindCutTextsLocked(page);
+                PdfRect? curWindow = null;
+                int curFirst = 0;
+                IntPtr curObject = IntPtr.Zero;
+                var full = new StringBuilder();   // also what the cell hides
+                bool hides = false;
                 double curL = 0, curR = 0, curB = 0, curT = 0, curBaseX = 0, curBaseY = 0;
                 double curVL = 0, curVR = 0, curVB = 0, curVT = 0, curVBaseY = 0;
                 string curFont = "Calibri";
                 double curFontSize = 10.0;
-                bool curBold = false, curItalic = false;
+                bool curBold = false, curItalic = false, curMedium = false;
+                var mediums = new List<int>();
+                var fontsInside = new Dictionary<IntPtr, FontInside>();
+                var plain = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // families the page also has in their normal weight
                 string curColor = "1F1F1F";
                 double prevVR = double.MinValue;
                 bool pendingSpace = false;
@@ -1511,10 +1669,16 @@ public sealed partial class PdfEngine : IDisposable
                     string txt = sb.ToString().Trim();
                     if (txt.Length > 0 && curR > curL)
                     {
+                        if (curMedium) mediums.Add(spans.Count); else if (!curBold) plain.Add(curFont);
                         bool isUnderline = visHLines is not null && HasUnderlineSegment(visHLines, curVL, curVR, curVB, curVBaseY);
-                        spans.Add(new StyledTextSpan(curL, curR, curB, curT, txt, curFont, curFontSize, curBold, curItalic, isUnderline, curColor, curBaseY, curBaseX));
+                        spans.Add(new StyledTextSpan(curL, curR, curB, curT, txt, curFont, curFontSize, curBold, curItalic, isUnderline || curMarks.Under, curColor, curBaseY, curBaseX, SpaceAfter: pendingSpace, IsStruck: curMarks.Struck, Behind: curMarks.Behind, Url: curMarks.Url,
+                            Window: curWindow, FullText: hides && full.ToString().Trim() is var all && all != txt ? all : null,
+                            Lean: PdfiumNative.FPDFText_GetTextObject(textPage, curFirst) is var of && of != IntPtr.Zero && PdfiumNative.FPDFTextObj_GetTextRenderMode(of) == PdfiumNative.FPDF_TEXTRENDERMODE_INVISIBLE ? 0 : null));
                     }
                     sb.Clear();
+                    full.Clear();
+                    hides = false;
+                    curWindow = null;
                     pendingSpace = false;
                 }
 
@@ -1551,7 +1715,7 @@ public sealed partial class PdfEngine : IDisposable
                         double size = PdfiumNative.FPDFText_GetFontSize(textPage, i);
                         if (PdfiumNative.FPDFText_GetMatrix(textPage, i, out var sm) && size * Math.Sqrt((double)sm.C * sm.C + (double)sm.D * sm.D) is > 2 and < 800 and double real) size = real;
                         double across = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double sox, out double soy) ? sox * Math.Sin(angle) + soy * Math.Cos(angle) : sAcross;
-                        string ink = PdfiumNative.FPDFText_GetFillColor(textPage, i, out uint sr, out uint sg, out uint sbl, out _) ? $"{sr:X2}{sg:X2}{sbl:X2}" : "1F1F1F";
+                        string ink = InkOf(textPage, i);
                         double reach = Math.Max(size, Math.Max(r - l, t - b)) * 2.5;
                         if (slanted.Length > 0 && (ink != sColor || Math.Abs(size - sSize) > 1 || Math.Abs(across - sAcross) > size * 0.6 || l > sR + reach || r < sL - reach || b > sT + reach || t < sB - reach)) FlushSlanted();
                         if (slanted.Length == 0)
@@ -1567,6 +1731,22 @@ public sealed partial class PdfEngine : IDisposable
                         continue;
                     }
                     if (!ok || r <= l + 0.02 || t <= b + 0.02) continue;
+                    PdfRect? window = null;
+                    if (cut.Count > 0)
+                    {
+                        IntPtr of = PdfiumNative.FPDFText_GetTextObject(textPage, i);
+                        if (cut.TryGetValue(of, out PdfRect seen)) window = seen;
+                        if (of != curObject && (window is not null || curWindow is not null)) { Flush(); prevVR = double.MinValue; }
+                        curObject = of;
+                        if (window is { } w && ((l + r) / 2 < w.Left || (l + r) / 2 > w.Right || (b + t) / 2 < w.Bottom || (b + t) / 2 > w.Top))
+                        {
+                            if (pendingSpace && full.Length > 0) full.Append(' ');
+                            pendingSpace = false;
+                            if (sb.Length > 0) full.Append(cp <= char.MaxValue ? ((char)cp).ToString() : cp <= 0x10FFFF ? char.ConvertFromUtf32((int)cp) : "");
+                            hides = true;
+                            continue;
+                        }
+                    }
                     bool hasOrig = PdfiumNative.FPDFText_GetCharOrigin(textPage, i, out double ox, out double oy);
                     double baseX = hasOrig ? ox : l;
                     double baseY = hasOrig ? oy : b;
@@ -1574,64 +1754,47 @@ public sealed partial class PdfEngine : IDisposable
                     double vl = l, vr = r, vb = b, vt = t, vBaseY = baseY;
                     if (useVisualMap)
                     {
-                        Point p1 = visMap.PdfToDip(l, b);
-                        Point p2 = visMap.PdfToDip(r, t);
-                        Point p3 = visMap.PdfToDip(l, t);
-                        Point p4 = visMap.PdfToDip(r, b);
-                        vl = Math.Min(Math.Min(p1.X, p2.X), Math.Min(p3.X, p4.X));
-                        vr = Math.Max(Math.Max(p1.X, p2.X), Math.Max(p3.X, p4.X));
-                        double topDip = Math.Min(Math.Min(p1.Y, p2.Y), Math.Min(p3.Y, p4.Y));
-                        double botDip = Math.Max(Math.Max(p1.Y, p2.Y), Math.Max(p3.Y, p4.Y));
-                        vt = visH - topDip;
-                        vb = visH - botDip;
+                        (vl, vr, vb, vt) = Seen(l, r, b, t);
                         vBaseY = hasOrig ? (visH - visMap.PdfToDip(baseX, baseY).Y) : vb;
                     }
 
-                    double fontSize = PdfiumNative.FPDFText_GetFontSize(textPage, i);
-                    double visualGlyphH = Math.Max(1.0, vt - vb);
-                    try
-                    {
-                        if (PdfiumNative.FPDFText_GetMatrix(textPage, i, out var cm))
-                        {
-                            double sy = Math.Sqrt((double)cm.C * cm.C + (double)cm.D * cm.D);
-                            if (sy > 0.05 && sy < 200.0 && Math.Abs(sy - 1.0) > 0.03)
-                            {
-                                double cand = fontSize * sy;
-                                if (Math.Abs(cand - visualGlyphH * 1.15) < Math.Abs(fontSize - visualGlyphH * 1.15))
-                                    fontSize = cand;
-                            }
-                        }
-                    }
-                    catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
-                    if (fontSize < 3.0 || fontSize > 144.0) fontSize = Math.Max(6.0, visualGlyphH * 1.25);
+                    double fontSize = LetterSize(i, vt - vb);
+                    LetterMarks mark = marks.GetValueOrDefault(i);
 
                     int charWeight = -1;
                     try { charWeight = PdfiumNative.FPDFText_GetFontWeight(textPage, i); }
                     catch (EntryPointNotFoundException) { /* Optional PDFium export: keep the default */ }
 
                     string fontFamily = "Calibri";
-                    bool isBold = charWeight >= 600;
-                    bool isItalic = false;
+                    bool isBold = false;
+                    bool isItalic = false, isMedium = false, typewriter = false;
                     uint fLen = PdfiumNative.FPDFText_GetFontInfo(textPage, i, fontBuf, (uint)fontBuf.Length, out int fFlags);
                     if (fLen > 1)
                     {
                         string fname = Encoding.UTF8.GetString(fontBuf, 0, (int)Math.Min(fLen, (uint)fontBuf.Length)).TrimEnd('\0');
+                        (fname, charWeight) = NameAndWeight(FontOf(textPage, i), fname, charWeight, fontsInside);
                         fontFamily = NormalizeFontFamily(fname);
-                        isBold = isBold
+                        isBold = charWeight >= 600
                               || fname.Contains("Bold", StringComparison.OrdinalIgnoreCase)
                               || fname.Contains("Black", StringComparison.OrdinalIgnoreCase)
                               || fname.Contains("Heavy", StringComparison.OrdinalIgnoreCase)
                               || fname.Contains("Demi", StringComparison.OrdinalIgnoreCase)
                               || fname.Contains("Semibold", StringComparison.OrdinalIgnoreCase)
                               || (fFlags & 0x00040000) != 0;
+                        // The weight is guessed from how thick the stems are said to be; a name that states another style knows better
+                        if (isBold && !SaysBold().IsMatch(fname) && SaysNotBold().IsMatch(fname) && (fFlags & 0x00040000) == 0) isBold = false;
+                        // Arial Black is heavy already; made bold on top it would be another font
+                        if (fontFamily.EndsWith(" Black", StringComparison.Ordinal) || fontFamily.EndsWith(" Semibold", StringComparison.Ordinal)) isBold = false;
                         isItalic = fname.Contains("Italic", StringComparison.OrdinalIgnoreCase)
                                 || fname.Contains("Oblique", StringComparison.OrdinalIgnoreCase)
                                 || (fFlags & 0x00000040) != 0;
+                        isMedium = !isBold && fname.Contains("Medium", StringComparison.OrdinalIgnoreCase) && !fontFamily.Contains("Medium", StringComparison.Ordinal);
+                        // A typewriter font Windows does not have: another typewriter font keeps the letters in their columns
+                        typewriter = (fFlags & 1) != 0 && IsTypewriter(textPage, i);
+                        if (typewriter && fontFamily != "Courier New" && !PdfOperations.IsInstalled(fontFamily)) fontFamily = "Courier New";
                     }
 
-                    string colorHex = "1F1F1F";
-                    if (PdfiumNative.FPDFText_GetFillColor(textPage, i, out uint cr, out uint cg, out uint cb, out _))
-                        colorHex = $"{cr:X2}{cg:X2}{cb:X2}";
+                    string colorHex = InkOf(textPage, i);
 
                     string glyphText = cp <= char.MaxValue
                         ? ((char)cp).ToString()
@@ -1641,8 +1804,9 @@ public sealed partial class PdfEngine : IDisposable
                     {
                         curL = l; curR = r; curB = b; curT = t; curBaseX = baseX; curBaseY = baseY;
                         curVL = vl; curVR = vr; curVB = vb; curVT = vt; curVBaseY = vBaseY;
-                        curFont = fontFamily; curFontSize = fontSize; curBold = isBold; curItalic = isItalic; curColor = colorHex;
+                        curFont = fontFamily; curFontSize = fontSize; curBold = isBold; curItalic = isItalic; curMedium = isMedium; curColor = colorHex; curMarks = mark; curWindow = window; curFirst = i;
                         sb.Append(glyphText);
+                        full.Append(glyphText);
                         prevVR = vr;
                         pendingSpace = false;
                         continue;
@@ -1655,10 +1819,11 @@ public sealed partial class PdfEngine : IDisposable
                     bool sameLine = Math.Abs(vBaseY - curVBaseY) <= Math.Max(curFontSize * 0.30, 2.8)
                                  || (yOverlap / minH >= 0.48 && Math.Abs(vBaseY - curVBaseY) <= Math.Max(curFontSize * 0.55, 4.5));
                     double colGap = Math.Max(curFontSize * 1.45, 7.0);
-                    bool styleChanged = isBold != curBold || isItalic != curItalic
+                    bool styleChanged = isBold != curBold || isItalic != curItalic || isMedium != curMedium
                                      || !string.Equals(fontFamily, curFont, StringComparison.OrdinalIgnoreCase)
                                      || Math.Abs(fontSize - curFontSize) > 1.0
-                                     || !string.Equals(colorHex, curColor, StringComparison.OrdinalIgnoreCase);
+                                     || !string.Equals(colorHex, curColor, StringComparison.OrdinalIgnoreCase)
+                                     || mark != curMarks;
 
                     bool crossesVBorder = visVLines is not null && CrossesVerticalDivider(visVLines, prevVR, vl, Math.Min(curVB, vb), Math.Max(curVT, vt));
 
@@ -1667,20 +1832,26 @@ public sealed partial class PdfEngine : IDisposable
                         Flush();
                         curL = l; curR = r; curB = b; curT = t; curBaseX = baseX; curBaseY = baseY;
                         curVL = vl; curVR = vr; curVB = vb; curVT = vt; curVBaseY = vBaseY;
-                        curFont = fontFamily; curFontSize = fontSize; curBold = isBold; curItalic = isItalic; curColor = colorHex;
+                        curFont = fontFamily; curFontSize = fontSize; curBold = isBold; curItalic = isItalic; curMedium = isMedium; curColor = colorHex; curMarks = mark; curWindow = window; curFirst = i;
                         sb.Append(glyphText);
+                        full.Append(glyphText);
                         prevVR = vr;
                         pendingSpace = false;
                         continue;
                     }
 
-                    if (pendingSpace || gap > Math.Max(curFontSize * 0.42, 3.0))
+                    // Signs before, above and after an Indian letter have boxes of their own or none, which leaves holes inside a word; in a typewriter font thin letters do
+                    if (pendingSpace || gap > Math.Max(curFontSize * (cp is >= 0x0900 and < 0x0E00 ? 0.8 : typewriter ? 0.62 : 0.42), 3.0))
                     {
                         if (sb.Length > 0 && sb[^1] != ' ')
+                        {
                             sb.Append(' ');
+                            full.Append(' ');
+                        }
                     }
 
                     sb.Append(glyphText);
+                    full.Append(glyphText);
                     if (l < curL) curL = l;
                     if (r > curR) curR = r;
                     if (b < curB) curB = b;
@@ -1694,6 +1865,8 @@ public sealed partial class PdfEngine : IDisposable
                 }
 
                 Flush();
+                // Headings in "Medium" beside text in "Regular": Office knows only normal and bold, and as normal they would no longer stand out
+                foreach (int m in mediums) if (plain.Contains(spans[m].FontName)) spans[m] = spans[m] with { IsBold = true };
                 FlushSlanted();
                 return spans;
             }
@@ -1703,6 +1876,27 @@ public sealed partial class PdfEngine : IDisposable
                 PdfiumNative.FPDF_ClosePage(page);
             }
         }
+    }
+
+    /// <summary>The colour a letter is seen in. What shines through, such as a pale watermark, is mixed with white paper: Office would print it in full black.</summary>
+    private static string InkOf(IntPtr textPage, int index)
+    {
+        if (!PdfiumNative.FPDFText_GetFillColor(textPage, index, out uint r, out uint g, out uint b, out uint a)) return "1F1F1F";
+        if (a > 3) (r, g, b) = OnPaper(r, g, b, a);
+        return $"{r:X2}{g:X2}{b:X2}";
+    }
+
+    private static (uint R, uint G, uint B) OnPaper(uint r, uint g, uint b, uint a)
+    {
+        return (Mix(r), Mix(g), Mix(b));
+        uint Mix(uint v) => (uint)Math.Round(255 - (255 - v) * (Math.Min(a, 255) / 255.0));
+    }
+
+    /// <summary>Is a thin letter as wide as a broad one? Some programs call every font a typewriter font.</summary>
+    private static bool IsTypewriter(IntPtr textPage, int index)
+    {
+        IntPtr font = FontOf(textPage, index);
+        return font != IntPtr.Zero && PdfiumNative.FPDFFont_GetGlyphWidth(font, 'i', 10, out float thin) && PdfiumNative.FPDFFont_GetGlyphWidth(font, 'M', 10, out float broad) && (thin <= 0 || broad <= 0 || Math.Abs(thin - broad) < 0.5);
     }
 
     /// <summary>More than 12 degrees off any upright direction. Recognised text on a crooked scan stays below that.</summary>
@@ -1715,6 +1909,50 @@ public sealed partial class PdfEngine : IDisposable
 
     /// <summary>0 when a letter stands upright on the page as it is seen, else the number of quarter turns.</summary>
     private static int Quarter(float angle, int pageRotation) => angle < 0 ? 0 : ((int)Math.Round(angle / (Math.PI / 2)) + pageRotation) % 4;
+
+    /// <summary>The quarter turns most of the text in this part of a page is away from standing upright as the page is seen. 0 when there is no text.</summary>
+    internal int QuartersOff(int pageIndex, PdfRect area)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            if (_disposed || pageIndex < 0 || pageIndex >= PageCount) return 0;
+            IntPtr page = PdfiumNative.FPDF_LoadPage(_doc, pageIndex);
+            if (page == IntPtr.Zero) return 0;
+            IntPtr textPage = PdfiumNative.FPDFText_LoadPage(page);
+            try
+            {
+                if (textPage == IntPtr.Zero) return 0;
+                int rotation = PdfiumNative.FPDFPage_GetRotation(page), count = PdfiumNative.FPDFText_CountChars(textPage);
+                var turns = new int[4];
+                for (int i = 0; i < count; i++)
+                {
+                    if (PdfiumNative.FPDFText_GetUnicode(textPage, i) <= ' ' || !PdfiumNative.FPDFText_GetCharBox(textPage, i, out double l, out double r, out double b, out double t)) continue;
+                    double x = (l + r) / 2, y = (b + t) / 2;
+                    if (x < area.Left || x > area.Right || y < area.Bottom || y > area.Top) continue;
+                    float angle = PdfiumNative.FPDFText_GetCharAngle(textPage, i);
+                    if (!IsSlanted(angle)) turns[(Quarter(angle, rotation) + 4) % 4]++;
+                }
+                return Array.IndexOf(turns, turns.Max());
+            }
+            finally
+            {
+                if (textPage != IntPtr.Zero) PdfiumNative.FPDFText_ClosePage(textPage);
+                PdfiumNative.FPDF_ClosePage(page);
+            }
+        }
+    }
+
+    /// <summary>
+    /// This page alone, turned so that the text in the area stands upright; null when it already does. Tables are read row by row as they are seen, so one that
+    /// stands on its side would come out letter by letter. Places on the page keep their coordinates.
+    /// </summary>
+    internal PdfEngine? Upright(int pageIndex, PdfRect area)
+    {
+        int off = QuartersOff(pageIndex, area);
+        if (off == 0) return null;
+        byte[] alone = PdfOperations.ExtractPages(RawBytes, OpenedPassword, [pageIndex]);
+        return OpenBytes(PdfOperations.RotatePages(alone, null, [0], (4 - off) * 90), FilePath, FileName);
+    }
 
     /// <summary>Some text on an otherwise upright page stands on its side, for instance in the margin.</summary>
     private static bool HasSideNotes(IntPtr textPage, int count, int pageRotation)
@@ -1785,7 +2023,8 @@ public sealed partial class PdfEngine : IDisposable
                     if (obj == IntPtr.Zero) continue;
                     InspectVectorObjectLocked(obj, PdfiumNative.FS_MATRIX.Identity, hLines, vLines, fillRects, depth: 0, area);
                 }
-                if (fillRects.Any(IsNearlyBlack)) UseSeenColoursLocked(page, fillRects);
+                if (fillRects.Any(MayBePattern)) UseSeenColoursLocked(page, fillRects);
+                TakeStripsIntoAreas(hLines, vLines, fillRects);
             }
             finally
             {
@@ -1798,7 +2037,10 @@ public sealed partial class PdfEngine : IDisposable
 
     private static bool IsNearlyBlack(VectorFillRect f) => f.FillHex.Length == 6 && f.FillHex[0] <= '2' && f.FillHex[2] <= '2' && f.FillHex[4] <= '2';
 
-    /// <summary>PDFium reports an area filled with a pattern as black. Black areas get the colour that is really seen; white ones are none.</summary>
+    /// <summary>PDFium reports an area filled with a pattern as black or, when the pattern has colours of its own, as this one grey.</summary>
+    private static bool MayBePattern(VectorFillRect f) => IsNearlyBlack(f) || f.FillHex == "BFBFBF";
+
+    /// <summary>Areas that may be patterns get the colour that is really seen; white ones and those of many colours are none.</summary>
     private static void UseSeenColoursLocked(IntPtr page, List<VectorFillRect> fills)
     {
         int w = Math.Clamp((int)PdfiumNative.FPDF_GetPageWidth(page), 1, 2000), h = Math.Clamp((int)PdfiumNative.FPDF_GetPageHeight(page), 1, 2000);
@@ -1812,7 +2054,7 @@ public sealed partial class PdfEngine : IDisposable
             int stride = PdfiumNative.FPDFBitmap_GetStride(bmp);
             for (int i = fills.Count - 1; i >= 0; i--)
             {
-                if (!IsNearlyBlack(fills[i])) continue;
+                if (!MayBePattern(fills[i])) continue;
                 var seen = new Dictionary<int, int>();
                 for (int s = 0; s < 225; s++)
                 {
@@ -1823,7 +2065,10 @@ public sealed partial class PdfEngine : IDisposable
                 }
                 if (seen.Count == 0) continue;
                 int most = seen.MaxBy(p => p.Value).Key;
-                if ((most >> 16) > 248 && (most >> 8 & 255) > 248 && (most & 255) > 248) fills.RemoveAt(i);
+                bool light = (most >> 16) > 248 && (most >> 8 & 255) > 248 && (most & 255) > 248;
+                // No colour of its own: a real pattern, which stays a drawing
+                bool pattern = !MayBePattern(fills[i] with { FillHex = most.ToString("X6", CultureInfo.InvariantCulture) }) && seen[most] < 0.8 * seen.Values.Sum();
+                if (light || pattern) fills.RemoveAt(i);
                 else fills[i] = fills[i] with { FillHex = most.ToString("X6", CultureInfo.InvariantCulture) };
             }
         }
@@ -1831,7 +2076,7 @@ public sealed partial class PdfEngine : IDisposable
     }
 
     /// <summary>The part of <paramref name="area"/> in which the object can be seen. Web browsers draw a long page whole on every PDF page and cut it.</summary>
-    private static PdfRect VisibleAreaLocked(IntPtr obj, PdfiumNative.FS_MATRIX parentMat, PdfRect area)
+    internal static PdfRect VisibleAreaLocked(IntPtr obj, PdfiumNative.FS_MATRIX parentMat, PdfRect area)
     {
         IntPtr clip = PdfiumNative.FPDFPageObj_GetClipPath(obj);
         int paths = clip == IntPtr.Zero ? 0 : PdfiumNative.FPDFClipPath_CountPaths(clip);
@@ -1902,16 +2147,18 @@ public sealed partial class PdfEngine : IDisposable
 
         string strokeHex = "000000";
         bool strokeVisible = false;
-        if (stroke && PdfiumNative.FPDFPageObj_GetStrokeColor(obj, out uint sr, out uint sg, out uint sb, out uint sa) && sa > 20)
+        if (stroke && PdfiumNative.FPDFPageObj_GetStrokeColor(obj, out uint sr, out uint sg, out uint sb, out uint sa) && sa > 3)
         {
+            (sr, sg, sb) = OnPaper(sr, sg, sb, sa);
             strokeHex = $"{sr:X2}{sg:X2}{sb:X2}";
             strokeVisible = !(sr > 248 && sg > 248 && sb > 248);
         }
 
         string fillHex = "FFFFFF";
         bool fillVisible = false;
-        if (fillMode != 0 && PdfiumNative.FPDFPageObj_GetFillColor(obj, out uint fr, out uint fg, out uint fb, out uint fa) && fa > 20)
+        if (fillMode != 0 && PdfiumNative.FPDFPageObj_GetFillColor(obj, out uint fr, out uint fg, out uint fb, out uint fa) && fa > 3)
         {
+            (fr, fg, fb) = OnPaper(fr, fg, fb, fa);
             fillHex = $"{fr:X2}{fg:X2}{fb:X2}";
             fillVisible = !(fr > 248 && fg > 248 && fb > 248);
         }
@@ -1919,6 +2166,9 @@ public sealed partial class PdfEngine : IDisposable
         PdfiumNative.FS_MATRIX mat = PdfiumNative.FPDFPageObj_GetMatrix(obj, out var localM)
             ? PdfiumNative.FS_MATRIX.Multiply(localM, parentMat)
             : parentMat;
+
+        // A width of 0 means as thin as can be drawn
+        double strokeWidth = strokeVisible && PdfiumNative.FPDFPageObj_GetStrokeWidth(obj, out float sw) ? Math.Max(0.25, sw * Math.Sqrt(Math.Abs((double)mat.A * mat.D - (double)mat.B * mat.C))) : 0.75;
 
         int segCount = PdfiumNative.FPDFPath_CountSegments(obj);
         if (segCount >= 2 && segCount <= 65536)
@@ -1933,9 +2183,9 @@ public sealed partial class PdfEngine : IDisposable
                 double dx = Math.Abs(x2 - x1);
                 double dy = Math.Abs(y2 - y1);
                 if (dy <= 1.2 && dx >= 3.5)
-                    AddH(new VectorHLine(Math.Min(x1, x2), Math.Max(x1, x2), (y1 + y2) * 0.5, 0.75, strokeHex));
+                    AddH(new VectorHLine(Math.Min(x1, x2), Math.Max(x1, x2), (y1 + y2) * 0.5, strokeWidth, strokeHex));
                 else if (dx <= 1.2 && dy >= 3.5)
-                    AddV(new VectorVLine((x1 + x2) * 0.5, Math.Min(y1, y2), Math.Max(y1, y2), 0.75, strokeHex));
+                    AddV(new VectorVLine((x1 + x2) * 0.5, Math.Min(y1, y2), Math.Max(y1, y2), strokeWidth, strokeHex));
             }
 
             void FinalizeSubPath()
@@ -2018,6 +2268,33 @@ public sealed partial class PdfEngine : IDisposable
 
     /// <summary>True when one picture covers the page, as on a scan.</summary>
     public bool IsScan(int pageIndex) => ReadPictures(pageIndex).Covered >= 0.8;
+
+    /// <summary>
+    /// True when the text was put on top of the picture that fills the page, such as a page number typed onto a scan. Text below the picture is what a scanner read:
+    /// nobody sees it, even when it is not marked as invisible.
+    /// </summary>
+    public bool TextLiesOverPicture(int pageIndex)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            IntPtr page = _disposed ? IntPtr.Zero : PdfiumNative.FPDF_LoadPage(_doc, pageIndex);
+            if (page == IntPtr.Zero) return false;
+            try
+            {
+                double area = PdfiumNative.FPDF_GetPageWidth(page) * PdfiumNative.FPDF_GetPageHeight(page);
+                int picture = -1;
+                for (int i = 0, n = PdfiumNative.FPDFPage_CountObjects(page); i < n; i++)
+                {
+                    IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
+                    int type = PdfiumNative.FPDFPageObj_GetType(obj);
+                    if (type == PdfiumNative.FPDF_PAGEOBJ_TEXT && picture < 0) return false;
+                    if (type == PdfiumNative.FPDF_PAGEOBJ_IMAGE && PdfiumNative.FPDFPageObj_GetBounds(obj, out float l, out float b, out float r, out float t) && (double)(r - l) * (t - b) > area / 2) picture = i;
+                }
+                return picture >= 0;
+            }
+            finally { PdfiumNative.FPDF_ClosePage(page); }
+        }
+    }
 
     /// <summary>What share of the page is pictures, how sharp the largest is, and whether they are all pure black and white.</summary>
     public (double Covered, double Dpi, bool BlackAndWhite) ReadPictures(int pageIndex)
@@ -2112,9 +2389,7 @@ public sealed partial class PdfEngine : IDisposable
                     if (skipFullPageBackdrop && (wPt * hPt) / pageArea >= 0.85)
                         return;
 
-                    IntPtr bmp = PdfiumNative.FPDFImageObj_GetRenderedBitmap(_doc, page, obj);
-                    if (bmp == IntPtr.Zero)
-                        bmp = PdfiumNative.FPDFImageObj_GetBitmap(obj);
+                    IntPtr bmp = PdfiumPicture.DrawLocked(_doc, page, obj, mostDpi: 300);
                     if (bmp == IntPtr.Zero) return;
                     try
                     {
@@ -2135,21 +2410,19 @@ public sealed partial class PdfEngine : IDisposable
                         };
 
                         long rawByteCount = (long)stride * bh;
-                        if (rawByteCount <= 0 || rawByteCount > 128L * 1024L * 1024L) return;
+                        if (rawByteCount <= 0) return;
+                        if (rawByteCount > 128L * 1024L * 1024L) throw new InvalidDataException("The picture is too large.");
                         byte[] raw = new byte[(int)rawByteCount];
                         Marshal.Copy(ptr, raw, 0, raw.Length);
                         var src = BitmapSource.Create(bw, bh, 96, 96, pf, null, raw, stride);
                         src.Freeze();
 
-                        using var ms = new MemoryStream();
-                        var enc = new PngBitmapEncoder();
-                        enc.Frames.Add(BitmapFrame.Create(src));
-                        enc.Save(ms);
-                        images.Add(new PageEmbeddedImage(bl, br, bb, bt, bw, bh, ms.ToArray()));
+                        images.Add(new PageEmbeddedImage(bl, br, bb, bt, bw, bh, PdfiumPicture.Encode(src, depth == 0 ? PdfiumPicture.StoredJpegLocked(obj) : null)));
                     }
                     catch (Exception ex)
                     {
                         AppLogger.Warn("PDFium", $"Skipped unreadable embedded image on p.{pageIndex + 1}", ex.Message);
+                        LeftOut.Say($"A picture on page {pageIndex + 1} could not be read. It is not in the result.");
                     }
                     finally
                     {
@@ -2363,6 +2636,51 @@ public sealed partial class PdfEngine : IDisposable
         bool useRegex = false,
         CancellationToken ct = default)
     {
+        List<SearchMatch> onPages = SearchPages(query, matchCase, wholeWord, useRegex, ct);
+        if (string.IsNullOrWhiteSpace(query) || onPages.Count >= 2000) return onPages;
+        List<SearchMatch> beside = SearchFieldsAndNotes(query, matchCase, wholeWord, useRegex, onPages, ct);
+        return beside.Count == 0 ? onPages : [.. onPages.Concat(beside).OrderBy(m => m.PageIndex)];
+    }
+
+    /// <summary>What is typed into fields and comments is no part of the page text. The whole field or note is the place of the match.</summary>
+    private List<SearchMatch> SearchFieldsAndNotes(string query, bool matchCase, bool wholeWord, bool useRegex, List<SearchMatch> onPages, CancellationToken ct)
+    {
+        var found = new List<SearchMatch>();
+        string pattern = useRegex ? query : System.Text.RegularExpressions.Regex.Escape(query);
+        if (wholeWord) pattern = $@"(?<!\w)(?:{pattern})(?!\w)";
+        var rx = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.CultureInvariant
+            | (matchCase ? 0 : System.Text.RegularExpressions.RegexOptions.IgnoreCase), TimeSpan.FromMilliseconds(1500));
+        void Look(int page, PdfRect rect, string label, string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text) || found.Count + onPages.Count >= 2000) return;
+            text = text.Replace('\r', ' ').Replace('\n', ' ');
+            System.Text.RegularExpressions.Match m;
+            try { m = rx.Match(text); }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { AppLogger.Warn("Search", $"Regex search timed out in a field on page {page + 1}"); return; }
+            if (m is { Success: true, Length: > 0 })
+                found.Add(new SearchMatch(page, useRegex || wholeWord ? m.Value : query, [rect], $"{label}: {BuildCleanSnippet(text, m.Index, m.Length)}", FileName, FilePath));
+        }
+        if (HasInteractiveForm)
+            foreach (PdfFormFieldInfo f in ReadFormFields())
+                if (f.Kind is PdfFormFieldKind.Text or PdfFormFieldKind.ComboBox or PdfFormFieldKind.ListBox) Look(f.PageIndex, f.Rect, "Form field", f.Value);
+        ct.ThrowIfCancellationRequested();
+        foreach (PdfAnnotInfo a in ReadAllAnnotations())
+        {
+            // A highlight holds the words it marks; they were found on the page already
+            if (a.Kind is PdfAnnotKind.Highlight or PdfAnnotKind.Underline or PdfAnnotKind.Strikeout
+                && onPages.Exists(m => m.PageIndex == a.PageIndex && m.Rects.Exists(r => r.Left < a.Rect.Right && r.Right > a.Rect.Left && r.Bottom < a.Rect.Top && r.Top > a.Rect.Bottom))) continue;
+            Look(a.PageIndex, a.Rect, "Comment", a.Contents);
+        }
+        return found;
+    }
+
+    private List<SearchMatch> SearchPages(
+        string query,
+        bool matchCase,
+        bool wholeWord,
+        bool useRegex,
+        CancellationToken ct)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var results = new List<SearchMatch>();
         if (string.IsNullOrWhiteSpace(query)) return results;
@@ -2386,7 +2704,24 @@ public sealed partial class PdfEngine : IDisposable
                         textPage = PdfiumNative.FPDFText_LoadPage(page);
                         if (textPage == IntPtr.Zero) continue;
 
+                        if (query.Any(c => IndicOrder.IsIndic(c)) && IndicOrder.Of(textPage).Fonts.Count > 0)
+                        {
+                            // PDFium searches what the file holds, and there the letters stand in another order
+                            FindInOrderLocked(textPage, i, query, matchCase, results);
+                            continue;
+                        }
                         find = PdfiumNative.FPDFText_FindStart(textPage, query, flags, 0);
+                        if (query.Contains('-') && (find == IntPtr.Zero || !PdfiumNative.FPDFText_FindNext(find)))
+                        {
+                            // The page may hold its hyphens as soft ones
+                            if (find != IntPtr.Zero) PdfiumNative.FPDFText_FindClose(find);
+                            find = PdfiumNative.FPDFText_FindStart(textPage, query.Replace('-', '\u00AD'), flags, 0);
+                        }
+                        else if (query.Contains('-'))
+                        {
+                            PdfiumNative.FPDFText_FindClose(find);
+                            find = PdfiumNative.FPDFText_FindStart(textPage, query, flags, 0);
+                        }
                         if (find == IntPtr.Zero) continue;
 
                         int totalChars = -1;
@@ -2475,6 +2810,20 @@ public sealed partial class PdfEngine : IDisposable
         return results;
     }
 
+    private void FindInOrderLocked(IntPtr textPage, int page, string query, bool matchCase, List<SearchMatch> results)
+    {
+        int count = PdfiumNative.FPDFText_CountChars(textPage);
+        string text = string.Create(count, textPage, static (to, p) => { for (int i = 0; i < to.Length; i++) to[i] = PdfiumNative.FPDFText_GetUnicode(p, i) is var c && c is > 0 and <= 0xFFFF and not 0x00A0 and not '\r' and not '\n' ? (char)c : ' '; });
+        StringComparison way = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        for (int at = text.IndexOf(query, way); at >= 0; at = at + query.Length < text.Length ? text.IndexOf(query, at + query.Length, way) : -1)
+        {
+            var rects = new List<PdfRect>();
+            int n = PdfiumNative.FPDFText_CountRects(textPage, at, query.Length);
+            for (int r = 0; r < n; r++) if (PdfiumNative.FPDFText_GetRect(textPage, r, out double l, out double t, out double ri, out double b)) rects.Add(new PdfRect(l, t, ri, b));
+            if (rects.Count > 0) results.Add(new SearchMatch(page, query, rects, ExtractSnippetFromTextPageLocked(textPage, count, at, query.Length), FileName, FilePath));
+        }
+    }
+
     private static string ExtractSnippetFromTextPageLocked(IntPtr textPage, int totalChars, int matchIndex, int matchLen)
     {
         if (totalChars <= 0) return string.Empty;
@@ -2486,9 +2835,7 @@ public sealed partial class PdfEngine : IDisposable
         var buf = new ushort[count + 1];
         int written = PdfiumNative.FPDFText_GetText(textPage, start, count, buf);
         if (written <= 1) return string.Empty;
-        var chars = new char[written - 1];
-        for (int k = 0; k < chars.Length; k++) chars[k] = (char)buf[k];
-        string raw = new string(chars);
+        string raw = Utf16BufferToString(buf, written - 1);
         string compact = CollapseSnippetWhitespace(raw);
         if (start > 0) compact = "…" + compact;
         if (end < totalChars) compact += "…";
@@ -2912,6 +3259,7 @@ public sealed partial class PdfEngine : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            if (disposing) _withForm?.Dispose();
             _layoutCache.Clear();
             _layoutLru.Clear();
             if (_formHandle != IntPtr.Zero && (disposing || PdfiumLifetime.IsInitialized))
@@ -2971,7 +3319,7 @@ public sealed partial class PdfEngine : IDisposable
             _pageSize = pageSize;
             int total = ComputeTotalPrintSides(options);
             _sideSequence = explicitSides is not null
-                ? explicitSides.Where(s => s >= 0 && s < total).ToArray()
+                ? explicitSides.Where(s => s >= 0 && s < total + total % 2).ToArray() // the back of the last sheet may be empty
                 : Enumerable.Range(0, total).ToArray();
             _sheetCount = _sideSequence.Length;
         }
@@ -2993,6 +3341,12 @@ public sealed partial class PdfEngine : IDisposable
             if (pageNumber < 0 || pageNumber >= _sheetCount) return DocumentPage.Missing;
             int targetSide = _sideSequence[pageNumber];
             var visual = new DrawingVisual();
+            if (targetSide >= ComputeTotalPrintSides(_options))
+            {
+                Size empty = _perSheet && IsPaperLandscape(pageNumber) ? new Size(_pageSize.Height, _pageSize.Width) : _pageSize;
+                _onSide?.Invoke(pageNumber + 1);
+                return new DocumentPage(visual, empty, new Rect(empty), new Rect(empty));
+            }
             if (!_perSheet)
             {
                 using DrawingContext plain = visual.RenderOpen();

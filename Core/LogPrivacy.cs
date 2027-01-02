@@ -16,13 +16,22 @@ internal static partial class LogPrivacy
     private static readonly byte[] s_key = RandomNumberGenerator.GetBytes(16);
     private static readonly ConcurrentDictionary<string, string> s_names = new(StringComparer.OrdinalIgnoreCase);
     private static readonly string s_home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    private static readonly HashSet<string> s_ownWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "action", "annexure", "attachment", "batch", "bookmark", "bookmarks", "certificate", "comment", "compare", "compress", "compressed", "convert", "converted", "copy", "crop", "delete", "deleted",
+        "document", "documents", "download", "edit", "edited", "encrypted", "error", "export", "exported", "file", "files", "font", "form", "forms", "image", "images", "index", "info", "input", "invoice", "korakagaz",
+        "layout", "merge", "merged", "notes", "open", "opened", "output", "page", "pages", "password", "pdfium", "picture", "preview", "print", "protect", "protected", "reconcile", "redact", "redacted", "redaction",
+        "repair", "repaired", "report", "result", "rotate", "save", "saved", "scan", "scanned", "scans", "search", "sheet", "sign", "signature", "signatures", "signed", "split", "stamp", "start", "started",
+        "statement", "summary", "table", "tables", "test", "text", "timestamp", "update", "updater", "verify", "viewer", "warn", "watermark", "window", "word"
+    };
     private const string Kinds = @"(?:pdf|docx?|docm|rtf|xls[xmb]?|csv|tsv|txt|pptx?|html?|md|zip|png|jpe?g|tiff?|bmp|webp|pfx|p12)";
 
     /// <summary>Names of opened documents, so that they are recognised in any sentence, also with spaces and without quotes.</summary>
     public static void Hide(string? fileName)
     {
         string stem = System.IO.Path.GetFileNameWithoutExtension(fileName ?? "");
-        if (stem.Length < 4 || s_names.Count >= MostNames) return; // a very short name would also hit ordinary words
+        // A very short name would also hit ordinary words. A word that the log itself uses tells nothing about a document; with its ending it is hidden all the same.
+        if (stem.Length < 4 || s_names.Count >= MostNames || s_ownWords.Contains(stem)) return;
         s_names.TryAdd(stem, Label(stem));
     }
 

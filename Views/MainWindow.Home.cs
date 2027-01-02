@@ -100,7 +100,16 @@ public partial class MainWindow
         RebuildHomeTools();
     }
 
-    /// <summary>Starts a tool. One that works on an open PDF first asks for the file.</summary>
+    /// <summary>Starts a tool on the open PDF. Without one, a tool that needs a PDF asks for the file first.</summary>
+    private void RunTool(AppTool tool) => RunTool(tool.Name, tool.NeedsPdf, tool.Open);
+
+    private void RunTool(string name, bool needsPdf, RoutedEventHandler open)
+    {
+        if (!needsPdf || _activeView.Engine is not null) open(this, new RoutedEventArgs());
+        else if (PickPdfFile($"Choose the PDF for: {name}") is { } path) RunUiAction("Tools", name, () => OpenThenAsync(path, open));
+    }
+
+    /// <summary>Starts a tool from the home screen, where the file is always chosen, whatever else is open.</summary>
     private void RunFromHome(AppTool tool)
     {
         if (!tool.NeedsPdf) { tool.Open(this, new RoutedEventArgs()); return; }

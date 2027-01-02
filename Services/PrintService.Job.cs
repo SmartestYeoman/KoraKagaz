@@ -18,6 +18,15 @@ public static partial class PrintService
     /// <summary>Tests write into a file instead of printing.</summary>
     internal static Func<XpsDocumentWriter>? Instead { get; set; }
 
+    /// <summary>The back sides for a stack that lies in the tray with its first or its last sheet on top. An odd number of sides leaves one back empty:
+    /// it is sent too, otherwise every sheet after it gets the back of its neighbour.</summary>
+    internal static List<int> BackSides(int sides, bool lastOnTop)
+    {
+        List<int> back = [.. Enumerable.Range(0, (sides + 1) / 2).Select(sheet => 2 * sheet + 1)];
+        if (lastOnTop) back.Reverse();
+        return back;
+    }
+
     /// <summary>Keeps the bytes of a document as it is now. A large file that is read from the disk page by page is read when the printing begins.</summary>
     internal static Func<PdfEngine> CopyOf(PdfEngine e)
     {

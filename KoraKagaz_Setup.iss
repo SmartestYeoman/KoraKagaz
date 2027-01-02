@@ -1,8 +1,8 @@
 ; ============================================================================
-; KoraKagaz v2.3.0 — Production Windows Installer Script (Inno Setup 6)
+; KoraKagaz v2.3.2 — Production Windows Installer Script (Inno Setup 6)
 ; ============================================================================
 #define MyAppName      "KoraKagaz"
-#define MyAppVersion   "2.3.0"
+#define MyAppVersion   "2.3.2"
 #define MyAppPublisher "SmartestYeoman"
 #define MyAppExeName   "KoraKagaz.exe"
 #define MyProgId       "KoraKagaz.Document"

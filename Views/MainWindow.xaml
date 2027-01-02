@@ -987,7 +987,7 @@
                         <!-- Right: page size, and a new version when there is one -->
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock x:Name="StatusPageDimsText" Text="A4 · 210×297 mm" FontFamily="{StaticResource AtelierMonoFont}" FontSize="10.8" Foreground="{DynamicResource KoraKagazInk2Brush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                            <Button x:Name="StatusUpdateBadgeBtn" Style="{StaticResource AtelierPrimaryBtn}" Height="19" Padding="7,0" Margin="0,0,8,0" Visibility="Collapsed" Click="CheckForAppUpdates_Click">
+                            <Button x:Name="StatusUpdateBadgeBtn" Style="{StaticResource AtelierPrimaryBtn}" Height="19" Padding="7,0" Margin="0,0,8,0" Visibility="Collapsed" Click="HomeNote_Click">
                                 <TextBlock x:Name="StatusUpdateBadgeText" Text="Update" FontSize="10" FontWeight="SemiBold" />
                             </Button>
                         </StackPanel>
@@ -1024,10 +1024,13 @@
                 </Border>
                 <ScrollViewer x:Name="HomeRecentScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" ScrollChanged="HomeRecentScroller_ScrollChanged">
                     <StackPanel x:Name="HomeColumn" MaxWidth="1160" Margin="36,22,36,28">
-                        <Grid Margin="2,0,0,16">
-                            <TextBlock x:Name="HomeGreetingText" FontSize="21" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazInkBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,190,0" />
-                            <StackPanel x:Name="HomeAppRows" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                        </Grid>
+                        <DockPanel Margin="2,0,0,16">
+                            <StackPanel x:Name="HomeAppRows" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <!-- A new version, or a part that needs attention: said here instead of in a window at the start -->
+                                <Button x:Name="HomeNoteBtn" Style="{StaticResource AtelierSmallBtn}" Visibility="Collapsed" Margin="0,0,6,0" Click="HomeNote_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="HomeGreetingText" FontSize="21" FontWeight="SemiBold" Foreground="{DynamicResource KoraKagazInkBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,12,0" />
+                        </DockPanel>
 
                         <!-- One place for a file: open it, or see what can be done with it -->
                         <Grid x:Name="HomeFileCard" MinHeight="168" Background="Transparent" SnapsToDevicePixels="True">

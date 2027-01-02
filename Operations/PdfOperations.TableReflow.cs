@@ -88,7 +88,7 @@ public static partial class PdfOperations
                 textBoxes.Add(new PdfRect(ch.Left, ch.Top, ch.Right, ch.Bottom));
         }
 
-        bool isRaster = rowEdges.Count < 2 && colEdges.Count < 2 && textBoxes.Count < 4;
+        bool isRaster = rowEdges.Count < 2 && colEdges.Count < 2 && (textBoxes.Count < 4 || IsPicture(engine, pageIndex, norm));
         if (isRaster)
         {
             return DetectRasterTableGrid(engine, pageIndex, norm);
@@ -168,10 +168,13 @@ public static partial class PdfOperations
         // Dark-pixel projection profiles to locate ruled lines or whitespace gutters
         double[] rowDark = new double[cropH];
         double[] colDark = new double[cropW];
+        // The longest stretch without a gap: a line has one, words above each other do not
+        int[] rowRun = new int[cropH], colRun = new int[cropW], colFrom = new int[cropW], colLast = new int[cropW];
+        Array.Fill(colLast, int.MinValue / 2);
         for (int y = 0; y < cropH; y++)
         {
             int rowOff = y * stride;
-            int dark = 0;
+            int dark = 0, from = 0, last = int.MinValue / 2;
             for (int x = 0; x < cropW; x++)
             {
                 int i = rowOff + x * 4;
@@ -180,6 +183,10 @@ public static partial class PdfOperations
                 {
                     dark++;
                     colDark[x]++;
+                    if (x - last > 5) from = x;
+                    rowRun[y] = Math.Max(rowRun[y], (last = x) - from + 1);
+                    if (y - colLast[x] > 5) colFrom[x] = y;
+                    colRun[x] = Math.Max(colRun[x], (colLast[x] = y) - colFrom[x] + 1);
                 }
             }
             rowDark[y] = (double)dark / cropW;
@@ -187,22 +194,24 @@ public static partial class PdfOperations
         for (int x = 0; x < cropW; x++)
             colDark[x] /= cropH;
 
-        var rawY = new List<double>();
-        for (int y = 0; y < cropH; y++)
+        // A thin dark band is a line. A thick one is a filled row, such as the head of the table, and ends at both of its sides
+        static List<double> Lines(double[] dark, int[] run, int other)
         {
-            if (rowDark[y] >= 0.45)
-                rawY.Add(norm.Top - (y * 72.0 / dpi));
+            const int thick = (int)(4 * 200 / 72.0);
+            var found = new List<double>();
+            bool Line(int i) => dark[i] >= 0.45 && run[i] >= 0.4 * other;
+            for (int i = 0; i < dark.Length; i++)
+            {
+                if (!Line(i)) continue;
+                int start = i;
+                while (i + 1 < dark.Length && Line(i + 1)) i++;
+                if (i - start < thick) found.Add((start + i) / 2.0);
+                else { found.Add(start); found.Add(i); }
+            }
+            return found;
         }
-
-        var rawX = new List<double>();
-        for (int x = 0; x < cropW; x++)
-        {
-            if (colDark[x] >= 0.45)
-                rawX.Add(norm.Left + (x * 72.0 / dpi));
-        }
-
-        List<double> rowEdges = ClusterSortedValues(rawY, tol: 4.5, descending: true);
-        List<double> colEdges = ClusterSortedValues(rawX, tol: 4.5, descending: false);
+        List<double> rowEdges = ClusterSortedValues([.. Lines(rowDark, rowRun, cropW).Select(y => norm.Top - y * 72.0 / dpi)], tol: 4.5, descending: true);
+        List<double> colEdges = ClusterSortedValues([.. Lines(colDark, colRun, cropH).Select(x => norm.Left + x * 72.0 / dpi)], tol: 4.5, descending: false);
 
         // Fallback to whitespace band midpoints if scanned table has no drawn rules
         if (rowEdges.Count < 3)
@@ -216,10 +225,13 @@ public static partial class PdfOperations
             if (bandEdges.Count > colEdges.Count) colEdges = bandEdges;
         }
 
-        EnsureBoundary(rowEdges, norm.Top, descending: true);
-        EnsureBoundary(rowEdges, norm.Bottom, descending: true);
-        EnsureBoundary(colEdges, norm.Left, descending: false);
-        EnsureBoundary(colEdges, norm.Right, descending: false);
+        // A frame drawn a little outside the table does not make another row or column
+        static double Slack(List<double> edges) => edges.Count < 3 ? 4.0 : Math.Max(4.0, 0.4 * edges.Zip(edges.Skip(1), (a, b) => Math.Abs(a - b)).Min());
+        double rowSlack = Slack(rowEdges), colSlack = Slack(colEdges);
+        EnsureBoundary(rowEdges, norm.Top, descending: true, rowSlack);
+        EnsureBoundary(rowEdges, norm.Bottom, descending: true, rowSlack);
+        EnsureBoundary(colEdges, norm.Left, descending: false, colSlack);
+        EnsureBoundary(colEdges, norm.Right, descending: false, colSlack);
 
         var bounds = new PdfRect(colEdges[0], rowEdges[0], colEdges[^1], rowEdges[^1]);
         int rCount = Math.Max(0, rowEdges.Count - 1);
@@ -244,6 +256,10 @@ public static partial class PdfOperations
             }
         }
         if (inInk && darkRatio.Length - inkStart >= 5) bands.Add((inkStart, darkRatio.Length - 1));
+        // The space between two words, or a letter broken by the scanner, is no border between columns
+        double apart = (isYAxis ? 1.5 : 7.0) * dpi / 72.0;
+        for (int b = bands.Count - 1; b > 0; b--)
+            if (bands[b].Start - bands[b - 1].End < apart) { bands[b - 1] = (bands[b - 1].Start, bands[b].End); bands.RemoveAt(b); }
         if (bands.Count < 2) return result;
 
         result.Add(startCoord);
@@ -357,18 +373,18 @@ public static partial class PdfOperations
         return merged;
     }
 
-    private static void EnsureBoundary(List<double> edges, double bound, bool descending)
+    private static void EnsureBoundary(List<double> edges, double bound, bool descending, double slack = 4.0)
     {
         if (edges.Count == 0) { edges.Add(bound); return; }
         if (descending)
         {
-            if (bound > edges[0] + 4.0) edges.Insert(0, bound);
-            else if (bound < edges[^1] - 4.0) edges.Add(bound);
+            if (bound > edges[0] + slack) edges.Insert(0, bound);
+            else if (bound < edges[^1] - slack) edges.Add(bound);
         }
         else
         {
-            if (bound < edges[0] - 4.0) edges.Insert(0, bound);
-            else if (bound > edges[^1] + 4.0) edges.Add(bound);
+            if (bound < edges[0] - slack) edges.Insert(0, bound);
+            else if (bound > edges[^1] + slack) edges.Add(bound);
         }
     }
 
@@ -586,6 +602,10 @@ public static partial class PdfOperations
         }
     }
 
+    /// <summary>
+    /// In a scan the table is part of one large picture. The part with the table is drawn anew without the row and laid over the old one,
+    /// the row leaves the picture below it, and the unseen words of a recognised scan move along.
+    /// </summary>
     private static byte[] ReflowDeleteRasterTable(
         byte[] pdfBytes,
         string? password,
@@ -595,128 +615,133 @@ public static partial class PdfOperations
         int deleteColIndex,
         Stopwatch sw)
     {
-        bool delRow = deleteRowIndex >= 0 && deleteRowIndex < grid.RowCount;
-        bool delCol = !delRow && deleteColIndex >= 0 && deleteColIndex < grid.ColCount;
-        if (!delRow && !delCol) return pdfBytes;
+        bool delRow = deleteRowIndex >= 0;
+        PdfRect lines = grid.TableBounds, table = new(lines.Left - 3, lines.Top + 3, lines.Right + 3, lines.Bottom - 3); // the edges are the middle of the lines, which have a width
+        PdfRect band = delRow ? grid.GetRowRect(deleteRowIndex) : grid.GetColRect(deleteColIndex);
+        double gone = delRow ? band.Top - band.Bottom : band.Right - band.Left;
 
-        PdfRect tBounds = grid.TableBounds;
-        PdfRect delBand = delRow ? grid.GetRowRect(deleteRowIndex) : grid.GetColRect(deleteColIndex);
+        // The table as it is seen, without comments on it, upright as the file stores it
+        const double dpi = 300.0;
+        int w = Math.Max(4, (int)Math.Round((table.Right - table.Left) * dpi / 72.0)), h = Math.Max(4, (int)Math.Round((table.Top - table.Bottom) * dpi / 72.0));
+        byte[] seen = new byte[w * 4 * h];
+        Color paper;
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(pdfBytes, password);
+            paper = SampleBackgroundColorsBatchLocked(src.Doc, pageIndex, [lines], [0]) is [var first, ..] ? first : Colors.White;
+            IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
+            if (page == IntPtr.Zero) throw new InvalidOperationException($"Failed to load page {pageIndex + 1}.");
+            IntPtr bmp = IntPtr.Zero;
+            try
+            {
+                PdfiumNative.FPDFPage_SetRotation(page, 0);
+                PdfiumNative.FPDF_ClosePage(page);
+                page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
+                if (page == IntPtr.Zero || !PdfiumNative.FPDF_GetPageBoundingBox(page, out PdfiumNative.FS_RECTF box)) throw new InvalidOperationException($"Failed to load page {pageIndex + 1}.");
+                int fullW = (int)Math.Round((box.Right - box.Left) * dpi / 72.0), fullH = (int)Math.Round((box.Top - box.Bottom) * dpi / 72.0);
+                int left = (int)Math.Round((table.Left - box.Left) * dpi / 72.0), top = (int)Math.Round((box.Top - table.Top) * dpi / 72.0);
+                bmp = PdfiumNative.FPDFBitmap_Create(w, h, 0);
+                if (bmp == IntPtr.Zero) throw new InvalidOperationException("There is not enough memory to draw the table.");
+                PdfiumNative.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);
+                PdfiumNative.FPDF_RenderPageBitmap(bmp, page, -left, -top, fullW, fullH, 0, 0);
+                int stride = PdfiumNative.FPDFBitmap_GetStride(bmp);
+                IntPtr at = PdfiumNative.FPDFBitmap_GetBuffer(bmp);
+                for (int y = 0; y < h; y++) Marshal.Copy(IntPtr.Add(at, y * stride), seen, y * w * 4, w * 4);
+            }
+            finally
+            {
+                if (bmp != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(bmp);
+                if (page != IntPtr.Zero) PdfiumNative.FPDF_ClosePage(page);
+            }
+        }
 
-        // Strip any invisible OCR text inside the deleted row/col first
-        byte[] working = DeleteTextSelectionOnPage(pdfBytes, password, pageIndex, [delBand]);
+        byte[] after = new byte[seen.Length];
+        for (int p = 0; p < after.Length; p += 4) (after[p], after[p + 1], after[p + 2], after[p + 3]) = (paper.B, paper.G, paper.R, 255);
+        int from = (int)Math.Round((delRow ? table.Top - band.Top : band.Left - table.Left) * dpi / 72.0), cut = (int)Math.Round(gone * dpi / 72.0);
+        for (int y = 0; y < h; y++)
+        {
+            if (delRow)
+            {
+                int was = y < from ? y : y + cut;
+                if (was < h) Buffer.BlockCopy(seen, was * w * 4, after, y * w * 4, w * 4);
+                continue;
+            }
+            Buffer.BlockCopy(seen, y * w * 4, after, y * w * 4, Math.Min(from, w) * 4);
+            if (from + cut < w) Buffer.BlockCopy(seen, (y * w + from + cut) * 4, after, (y * w + from) * 4, (w - from - cut) * 4);
+        }
+
+        // The row goes, its words and its part of the picture
+        var inner = new PdfRect(band.Left + 0.5, band.Top - 0.5, band.Right - 0.5, band.Bottom + 0.5);
+        byte[] working = PdfComposer.CutLetters(pdfBytes, password, pageIndex, [inner], drawings: true, out string? why, points: true) ?? (why == PdfComposer.NothingThere ? pdfBytes : DeleteTextSelectionOnPage(pdfBytes, password, pageIndex, [inner]));
 
         lock (PdfiumNative.SyncRoot)
         {
             using var src = new PdfiumDocHandle(working, password);
-            if (pageIndex < 0 || pageIndex >= src.PageCount) return working;
-
-            Color[] sampled = SampleBackgroundColorsBatchLocked(src.Doc, pageIndex, [tBounds], [0]);
-            Color bg = sampled.Length > 0 ? sampled[0] : Colors.White;
-
             IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
-            if (page == IntPtr.Zero) return working;
-
-            IntPtr renderBmp = IntPtr.Zero;
-            IntPtr patchBmp = IntPtr.Zero;
+            if (page == IntPtr.Zero) throw new InvalidOperationException($"Failed to load page {pageIndex + 1}.");
+            IntPtr patch = IntPtr.Zero, picture = IntPtr.Zero;
             try
             {
-                double pageW = PdfiumNative.FPDF_GetPageWidth(page);
-                double pageH = PdfiumNative.FPDF_GetPageHeight(page);
-                const double dpi = 300.0;
-                int fullW = Math.Max(64, (int)Math.Round(pageW * dpi / 72.0));
-                int fullH = Math.Max(64, (int)Math.Round(pageH * dpi / 72.0));
-
-                int cropX = Math.Clamp((int)Math.Floor(tBounds.Left * dpi / 72.0), 0, fullW - 2);
-                int cropY = Math.Clamp((int)Math.Floor((pageH - tBounds.Top) * dpi / 72.0), 0, fullH - 2);
-                int cropW = Math.Clamp((int)Math.Ceiling((tBounds.Right - tBounds.Left) * dpi / 72.0), 4, fullW - cropX);
-                int cropH = Math.Clamp((int)Math.Ceiling((tBounds.Top - tBounds.Bottom) * dpi / 72.0), 4, fullH - cropY);
-
-                renderBmp = PdfiumNative.FPDFBitmap_Create(cropW, cropH, 0);
-                if (renderBmp == IntPtr.Zero) return working;
-                PdfiumNative.FPDFBitmap_FillRect(renderBmp, 0, 0, cropW, cropH, 0xFFFFFFFF);
-                PdfiumNative.FPDF_RenderPageBitmap(renderBmp, page, -cropX, -cropY, fullW, fullH, 0, 0x401);
-
-                int srcStride = PdfiumNative.FPDFBitmap_GetStride(renderBmp);
-                IntPtr srcBuf = PdfiumNative.FPDFBitmap_GetBuffer(renderBmp);
-                byte[] srcPx = new byte[srcStride * cropH];
-                Marshal.Copy(srcBuf, srcPx, 0, srcPx.Length);
-
-                byte[] dstPx = new byte[cropW * 4 * cropH];
-                int dstStride = cropW * 4;
-                // Pre-fill with sampled paper tone
-                for (int p = 0; p < dstPx.Length; p += 4)
+                for (int i = PdfiumNative.FPDFPage_CountObjects(page) - 1; i >= 0; i--)
                 {
-                    dstPx[p] = bg.B;
-                    dstPx[p + 1] = bg.G;
-                    dstPx[p + 2] = bg.R;
-                    dstPx[p + 3] = 255;
+                    IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
+                    if (obj == IntPtr.Zero || PdfiumNative.FPDFPageObj_GetType(obj) != PdfiumNative.FPDF_PAGEOBJ_TEXT || !PdfiumNative.FPDFPageObj_GetBounds(obj, out float ol, out float ob, out float or, out float ot)) continue;
+                    double mx = (ol + or) / 2, my = (ob + ot) / 2;
+                    if (mx < table.Left || mx > table.Right || my < table.Bottom || my > table.Top) continue;
+                    if (delRow && my < band.Bottom) PdfiumNative.FPDFPageObj_Transform(obj, 1, 0, 0, 1, 0, gone);
+                    else if (!delRow && mx > band.Right) PdfiumNative.FPDFPageObj_Transform(obj, 1, 0, 0, 1, -gone, 0);
                 }
 
-                if (delRow)
-                {
-                    int cutTopPx = Math.Clamp((int)Math.Round((tBounds.Top - delBand.Top) * dpi / 72.0), 0, cropH);
-                    int cutBotPx = Math.Clamp((int)Math.Round((tBounds.Top - delBand.Bottom) * dpi / 72.0), cutTopPx, cropH);
-                    int cutH = cutBotPx - cutTopPx;
-                    // Copy rows above cut unchanged
-                    for (int y = 0; y < cutTopPx; y++)
-                        Buffer.BlockCopy(srcPx, y * srcStride, dstPx, y * dstStride, dstStride);
-                    // Copy rows below cut shifted UP by cutH
-                    for (int y = cutBotPx; y < cropH; y++)
-                        Buffer.BlockCopy(srcPx, y * srcStride, dstPx, (y - cutH) * dstStride, dstStride);
-                }
-                else
-                {
-                    int cutLPx = Math.Clamp((int)Math.Round((delBand.Left - tBounds.Left) * dpi / 72.0), 0, cropW);
-                    int cutRPx = Math.Clamp((int)Math.Round((delBand.Right - tBounds.Left) * dpi / 72.0), cutLPx, cropW);
-                    int cutW = cutRPx - cutLPx;
-                    int leftBytes = cutLPx * 4;
-                    int rightBytes = Math.Max(0, (cropW - cutRPx) * 4);
-                    for (int y = 0; y < cropH; y++)
-                    {
-                        if (leftBytes > 0)
-                            Buffer.BlockCopy(srcPx, y * srcStride, dstPx, y * dstStride, leftBytes);
-                        if (rightBytes > 0)
-                            Buffer.BlockCopy(srcPx, y * srcStride + cutRPx * 4, dstPx, y * dstStride + (cutRPx - cutW) * 4, rightBytes);
-                    }
-                }
-
-                patchBmp = PdfiumNative.FPDFBitmap_Create(cropW, cropH, 1);
-                if (patchBmp == IntPtr.Zero) return working;
-                IntPtr dstBuf = PdfiumNative.FPDFBitmap_GetBuffer(patchBmp);
-                int patchStride = PdfiumNative.FPDFBitmap_GetStride(patchBmp);
-                for (int y = 0; y < cropH; y++)
-                    Marshal.Copy(dstPx, y * dstStride, IntPtr.Add(dstBuf, y * patchStride), dstStride);
-
-                IntPtr imgObj = PdfiumNative.FPDFPageObj_NewImageObj(src.Doc);
-                if (imgObj != IntPtr.Zero)
-                {
-                    if (PdfiumNative.FPDFImageObj_SetBitmap(IntPtr.Zero, 0, imgObj, patchBmp))
-                    {
-                        double placedL = cropX * 72.0 / dpi;
-                        double placedW = cropW * 72.0 / dpi;
-                        double placedH = cropH * 72.0 / dpi;
-                        double placedB = pageH - ((cropY + cropH) * 72.0 / dpi);
-                        PdfiumNative.FPDFImageObj_SetMatrix(imgObj, placedW, 0, 0, placedH, placedL, placedB);
-                        PdfiumNative.FPDFPage_InsertObject(page, imgObj);
-                        PdfiumNative.FPDFPage_GenerateContent(page);
-                    }
-                    else
-                    {
-                        PdfiumNative.FPDFPageObj_Destroy(imgObj);
-                    }
-                }
+                patch = PdfiumNative.FPDFBitmap_Create(w, h, 0);
+                picture = PdfiumNative.FPDFPageObj_NewImageObj(src.Doc);
+                if (patch == IntPtr.Zero || picture == IntPtr.Zero) throw new InvalidOperationException("There is not enough memory to draw the table.");
+                IntPtr at = PdfiumNative.FPDFBitmap_GetBuffer(patch);
+                int stride = PdfiumNative.FPDFBitmap_GetStride(patch);
+                for (int y = 0; y < h; y++) Marshal.Copy(after, y * w * 4, IntPtr.Add(at, y * stride), w * 4);
+                if (!PdfiumNative.FPDFImageObj_SetBitmap(IntPtr.Zero, 0, picture, patch)) throw new InvalidOperationException("The table could not be drawn.");
+                PdfiumNative.FPDFImageObj_SetMatrix(picture, table.Right - table.Left, 0, 0, table.Top - table.Bottom, table.Left, table.Bottom);
+                PdfiumNative.FPDFPage_InsertObject(page, picture);
+                picture = IntPtr.Zero; // it belongs to the page now
+                if (!PdfiumNative.FPDFPage_GenerateContent(page)) throw new InvalidOperationException("The page could not be written.");
             }
             finally
             {
-                if (patchBmp != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(patchBmp);
-                if (renderBmp != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(renderBmp);
+                if (picture != IntPtr.Zero) PdfiumNative.FPDFPageObj_Destroy(picture);
+                if (patch != IntPtr.Zero) PdfiumNative.FPDFBitmap_Destroy(patch);
                 PdfiumNative.FPDF_ClosePage(page);
             }
 
             byte[] result = QpdfGraphicsStates.Keep(working, SavePdfiumDocLocked(src.Doc), password);
-            string kind = delRow ? $"raster row #{deleteRowIndex + 1}" : $"raster col #{deleteColIndex + 1}";
-            AppLogger.Action("TableReflow", $"Seamless 300-DPI reflow-deleted {kind} on page {pageIndex + 1} in {sw.ElapsedMilliseconds}ms");
+            if (!PageCheck.Same(pdfBytes, result, password, pageIndex, [table], 8, out string changed)) throw PageCheck.Refused("TableReflow", pageIndex, changed);
+            AppLogger.Action("TableReflow", $"Deleted {(delRow ? $"row {deleteRowIndex + 1}" : $"column {deleteColIndex + 1}")} of a scanned table on page {pageIndex + 1} in {sw.ElapsedMilliseconds}ms");
             return result;
+        }
+    }
+
+    /// <summary>Whether what is seen in a part of a page comes from a picture, also when unseen recognised words lie over it.</summary>
+    private static bool IsPicture(PdfEngine engine, int pageIndex, PdfRect area)
+    {
+        lock (PdfiumNative.SyncRoot)
+        {
+            using var src = new PdfiumDocHandle(engine.RawBytes, engine.OpenedPassword);
+            IntPtr page = PdfiumNative.FPDF_LoadPage(src.Doc, pageIndex);
+            if (page == IntPtr.Zero) return false;
+            try
+            {
+                bool picture = false;
+                for (int i = PdfiumNative.FPDFPage_CountObjects(page) - 1; i >= 0; i--)
+                {
+                    IntPtr obj = PdfiumNative.FPDFPage_GetObject(page, i);
+                    if (obj == IntPtr.Zero || !PdfiumNative.FPDFPageObj_GetBounds(obj, out float l, out float b, out float r, out float t)) continue;
+                    double wide = Math.Min(r, area.Right) - Math.Max(l, area.Left), high = Math.Min(t, area.Top) - Math.Max(b, area.Bottom);
+                    if (wide <= 0 || high <= 0) continue;
+                    int type = PdfiumNative.FPDFPageObj_GetType(obj);
+                    if (type == PdfiumNative.FPDF_PAGEOBJ_TEXT && PdfiumNative.FPDFTextObj_GetTextRenderMode(obj) != PdfiumNative.FPDF_TEXTRENDERMODE_INVISIBLE) return false;
+                    if (type == PdfiumNative.FPDF_PAGEOBJ_IMAGE && wide * high >= 0.5 * (area.Right - area.Left) * (area.Top - area.Bottom)) picture = true;
+                }
+                return picture;
+            }
+            finally { PdfiumNative.FPDF_ClosePage(page); }
         }
     }
 }

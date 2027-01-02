@@ -233,7 +233,7 @@ public static class DocumentOcrIndexService
                         PdfPageSize pageSize = engine.PageSizes[p];
 
                         bool needsFullOcr = layout.CharCount < 15 ||
-                            TextQualitySanitizer.EvaluateTextQuality(engine.GetPageText(p)).NeedsOcrFallback;
+                            (await TrueText.JudgeAsync(engine, p, engine.GetPageText(p), ct).ConfigureAwait(false)).NeedsOcrFallback;
 
                         if (needsFullOcr)
                         {

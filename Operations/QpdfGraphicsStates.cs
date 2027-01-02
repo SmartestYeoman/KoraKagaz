@@ -15,6 +15,8 @@ internal static class QpdfGraphicsStates
     /// <returns><paramref name="after"/> itself when nothing is missing, or when it cannot be repaired.</returns>
     public static byte[] Keep(byte[] before, byte[] after, string? password)
     {
+        // QPDF at work in two threads reports good files as damaged or closed with a password.
+        lock (QpdfNativeOptimizer.QpdfSyncRoot)
         try
         {
             using var old = new Doc(before, password);

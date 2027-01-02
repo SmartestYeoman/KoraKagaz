@@ -33,7 +33,7 @@ if not "%RC%"=="0" (
     exit /b %RC%
 )
 
-set "SETUP=%~dp0dist\installer\KoraKagaz_Setup_2.3.0_x64.exe"
+set "SETUP=%~dp0dist\installer\KoraKagaz_Setup_2.3.2_x64.exe"
 if defined KORAKAGAZ_SIGN_THUMBPRINT (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sign_build.ps1" -TargetFiles "%SETUP%" -Thumbprint "%KORAKAGAZ_SIGN_THUMBPRINT%"
     if errorlevel 1 exit /b 1

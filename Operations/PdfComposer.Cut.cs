@@ -8,8 +8,11 @@ using System.Windows.Media.Imaging;
 
 namespace KoraKagaz;
 
-/// <summary>What was taken out of a page: places (left, bottom, right, top) in page coordinates where the page may look different now.</summary>
-internal sealed record CutReport(List<(double L, double B, double R, double T)> Changed, int Glyphs, int Pictures, int Lines);
+/// <summary>What was taken out of a page: places (left, bottom, right, top) in page coordinates where the page may look different now, and where a note became part of the page.</summary>
+internal sealed record CutReport(List<(double L, double B, double R, double T)> Changed, int Glyphs, int Pictures, int Lines)
+{
+    public List<(double L, double B, double R, double T)> Notes { get; init; } = [];
+}
 
 /// <summary>
 /// Redaction that leaves the page as it is: only the letters, picture points and lines under the boxes are taken out of the file.
@@ -50,16 +53,34 @@ internal sealed partial class PdfComposer
     {
         public Mat Ctm = Mat.One;
         public double Tc, Tw, Th = 1, Tl, Size, Rise;
+        public bool Unseen;
+        public Area? Clip;
         public CutFont? Font;
     }
 
-    private sealed class Cutter(PdfComposer owner, List<Area> boxes)
+    /// <param name="gentle">For editing: only letters are taken out, everything else on the page stays as it is, also what this code does not understand.</param>
+    /// <param name="angle">Only letters that run in this direction, in degrees: words under a slanted watermark are not part of it, and it is not part of them.</param>
+    /// <param name="unseenOn">Only unseen text that stands on the line through one of these points. Boxes of recognised words overlap on a tilted scan, their lines do not.</param>
+    /// <param name="drawings">With <paramref name="gentle"/>: lines and pictures that lie completely under the boxes go as well.</param>
+    /// <param name="window">Only text of the cell with this frame, and all of it on that line, also what the cell cuts off.</param>
+    private sealed class Cutter(PdfComposer owner, List<Area> boxes, bool gentle = false, bool drawings = false, double? angle = null, IReadOnlyList<System.Windows.Point>? unseenOn = null, Area? window = null, bool points = false, bool onlyPictures = false)
     {
+        /// <summary>Some text could not be measured, so it is not known whether it lies under a box.</summary>
+        public bool Unsure;
+        /// <summary>A picture under a box could not be changed, so what it shows there is still in the file.</summary>
+        public bool PictureKept;
         public readonly List<(double, double, double, double)> Changed = [];
         public int Glyphs, Pictures, Lines;
         private readonly Dictionary<Dict, CutFont> _fonts = new(ReferenceEqualityComparer.Instance);
 
         private bool Hit(Area a) => boxes.Exists(a.Meets);
+        private bool OnLine(Mat glyph)
+        {
+            double long1 = Math.Sqrt(glyph.A * glyph.A + glyph.B * glyph.B);
+            return long1 > 0 && unseenOn!.Any(p => Math.Abs((p.X - glyph.E) * glyph.B - (p.Y - glyph.F) * glyph.A) / long1 < 0.6);
+        }
+        private bool Under(Area a) => drawings && boxes.Exists(b => b.Holds(a, 0.4));
+        private static readonly double[] s_heights = [-0.1, 0.04, 0.12, 0.23, 0.34, 0.45, 0.58, 0.7];
         private void Note(Area a) => Changed.Add((a.L, a.B, a.R, a.T));
 
         /// <summary>The content with everything under the boxes taken out, and the resources it needs. Resources that are no longer used are dropped.</summary>
@@ -80,6 +101,7 @@ internal sealed partial class PdfComposer
             var newPatterns = new Dict();
             var usedProps = new Dict();
             int made = 0;
+            bool lost = false; // the place of the next letters is not known
 
             var marks = new Stack<(long At, int Length, string Plain, int Before)>();
             void CloseMark()
@@ -133,11 +155,12 @@ internal sealed partial class PdfComposer
                 switch (op)
                 {
                     case "q": stack.Push(g with { }); Keep(); break;
-                    case "Q": if (stack.Count == 0) throw new CannotCutException("unbalanced graphics state"); g = stack.Pop(); Keep(); break;
+                    case "Q": if (stack.Count == 0) { if (gentle) { Keep(); break; } throw new CannotCutException("unbalanced graphics state"); } g = stack.Pop(); Keep(); break;
                     case "cm": g.Ctm = new Mat(N(0), N(1), N(2), N(3), N(4), N(5)).Then(g.Ctm); Keep(); break;
                     case "w": case "J": case "j": case "M": case "d": case "ri": case "i": Keep(); break;
                     case "g": case "rg": case "k": case "cs": case "G": case "RG": case "K": case "CS": Keep(); break;
                     case "sc": case "scn": case "SC": case "SCN":
+                        if (gentle) { Keep(); break; }
                         if (args.Count > 0 && args[^1] is Name pn && patterns.TryGetValue(pn.Raw, out object? tile) && Tile(tile) is { } other)
                         {
                             string cutName;
@@ -156,8 +179,8 @@ internal sealed partial class PdfComposer
                     case "gs":
                         if (owner.Get(states, NameAt(0)) is Dict gs)
                         {
-                            if (owner.Get(gs, "/SMask") is Dict) throw new CannotCutException("a soft mask in the graphics state");
-                            if (owner.Get(gs, "/Font") is List<object> gf) { g.Font = FontOf(owner.Resolve(gf[0]) as Dict); g.Size = double.Parse(((Raw)owner.Resolve(gf[1])).Text, CultureInfo.InvariantCulture); }
+                            if (!gentle && owner.Get(gs, "/SMask") is Dict) throw new CannotCutException("a soft mask in the graphics state");
+                            if (owner.Get(gs, "/Font") is List<object> gf) { g.Font = Known(owner.Resolve(gf[0]) as Dict); g.Size = double.Parse(((Raw)owner.Resolve(gf[1])).Text, CultureInfo.InvariantCulture); }
                         }
                         Keep(); break;
 
@@ -165,7 +188,7 @@ internal sealed partial class PdfComposer
                     case "BMC": marks.Push((-1, 0, "", 0)); Keep(); break;
                     case "EMC": if (marks.Count > 0) CloseMark(); Keep(); break;
                     case "MP": Keep(); break;
-                    case "DP": break;
+                    case "DP": if (gentle) Keep(); break;
                     case "BDC":
                         if (args[1] is Dict)
                         {
@@ -174,26 +197,32 @@ internal sealed partial class PdfComposer
                         }
                         else
                         {
-                            marks.Push((-1, 0, "", 0));
                             string key = NameAt(1);
+                            if (gentle)
+                            {
+                                marks.Push(owner.Get(props, key) is Dict says && says.ContainsKey("/ActualText") ? (ms.Length, to - from + 1, NameAt(0) + " BMC\n", Glyphs + Pictures + Lines) : (-1, 0, "", 0));
+                                Keep();
+                                break;
+                            }
+                            marks.Push((-1, 0, "", 0));
                             if (owner.Get(props, key) is Dict layer && owner.Get(layer, "/Type") is Name { Raw: "/OCG" or "/OCMD" }) { usedProps[key] = props[key]; Keep(); }
                             else Put(NameAt(0) + " BMC\n");
                         }
                         break;
 
                     // ---- text ----
-                    case "BT": tm = tlm = Mat.One; Keep(); break;
+                    case "BT": tm = tlm = Mat.One; lost = false; Keep(); break;
                     case "ET": Keep(); break;
                     case "Tc": g.Tc = N(0); Keep(); break;
                     case "Tw": g.Tw = N(0); Keep(); break;
                     case "Tz": g.Th = N(0) / 100; Keep(); break;
                     case "TL": g.Tl = N(0); Keep(); break;
                     case "Ts": g.Rise = N(0); Keep(); break;
-                    case "Tr": Keep(); break;
-                    case "Tf": g.Font = FontOf(owner.Get(fonts, NameAt(0)) as Dict); g.Size = N(1); Keep(); break;
-                    case "Td": tm = tlm = new Mat(1, 0, 0, 1, N(0), N(1)).Then(tlm); Keep(); break;
-                    case "TD": g.Tl = -N(1); tm = tlm = new Mat(1, 0, 0, 1, N(0), N(1)).Then(tlm); Keep(); break;
-                    case "Tm": tm = tlm = new Mat(N(0), N(1), N(2), N(3), N(4), N(5)); Keep(); break;
+                    case "Tr": g.Unseen = N(0) == 3; Keep(); break;
+                    case "Tf": g.Font = Known(owner.Get(fonts, NameAt(0)) as Dict); g.Size = N(1); Keep(); break;
+                    case "Td": lost = false; tm = tlm = new Mat(1, 0, 0, 1, N(0), N(1)).Then(tlm); Keep(); break;
+                    case "TD": lost = false; g.Tl = -N(1); tm = tlm = new Mat(1, 0, 0, 1, N(0), N(1)).Then(tlm); Keep(); break;
+                    case "Tm": lost = false; tm = tlm = new Mat(N(0), N(1), N(2), N(3), N(4), N(5)); Keep(); break;
                     case "T*": NextLine(); Keep(); break;
                     case "Tj": if (Show([args[0]]) is { } tj) Put(tj); else Keep(); break;
                     case "TJ": if (Show(args[0] as List<object> ?? throw new CannotCutException("text without an array")) is { } array) Put(array); else Keep(); break;
@@ -218,8 +247,9 @@ internal sealed partial class PdfComposer
                     case "BI":
                         int bodyAt = r.PastInlineImage(content.Length);
                         to = r.At;
+                        if (gentle) { if (!Under(Area.Of(g.Ctm, 0, 0, 1, 1))) Keep(); else { Pictures++; Note(Area.Of(g.Ctm, 0, 0, 1, 1)); } break; }
                         if (!Hit(Area.Of(g.Ctm, 0, 0, 1, 1))) { Keep(); break; }
-                        object? inline = Image(new Ref(-1), owner.Inline(data, from + 2, bodyAt, to - 3, owner.Get(resources, "/ColorSpace") as Dict));
+                        object? inline = Image(new Ref(-1), owner.Inline(data, from + 2, bodyAt, " \n\r\t\0".Contains((char)data[to - 3]) ? to - 3 : to - 2, owner.Get(resources, "/ColorSpace") as Dict));
                         if (inline is null) break;
                         string own;
                         do own = $"/KkCut{++made}"; while (objects.ContainsKey(own));
@@ -243,10 +273,16 @@ internal sealed partial class PdfComposer
                         }
                     case "W": case "W*": clipOp = from; clipLen = to - from; break;
                     case "n": case "S": case "s": case "f": case "F": case "f*": case "B": case "B*": case "b": case "b*": Paint(); break;
-                    default: throw new CannotCutException("unknown operator");
+                    default: if (gentle) { Keep(); break; } throw new CannotCutException("unknown operator");
                 }
 
-                void NextLine() => tm = tlm = new Mat(1, 0, 0, 1, 0, -g.Tl).Then(tlm);
+                void NextLine() { lost = false; tm = tlm = new Mat(1, 0, 0, 1, 0, -g.Tl).Then(tlm); }
+                CutFont? Known(Dict? d)
+                {
+                    try { return FontOf(d); }
+                    catch (CannotCutException) when (gentle) { return null; }
+                }
+                bool Gone(Area a) => gentle ? Under(a) : boxes.Exists(b => b.Holds(a, 0.5));
                 void Begin() { if (pathFrom < 0) pathFrom = from; }
                 void Curve(params int[] at)
                 {
@@ -257,27 +293,43 @@ internal sealed partial class PdfComposer
                 {
                     // A clipping path draws nothing itself, so it stays whole.
                     bool drop = false;
-                    if (op != "n")
+                    if (op != "n" && !(gentle && (!drawings || clipOp >= 0)))
                     {
                         foreach (var p in pieces)
                         {
                             if (!Hit(p.Box)) continue;
-                            if (boxes.Exists(b => b.Holds(p.Box, 0.5))) { drop = true; Lines++; Note(p.Box); continue; }
-                            if (!p.Plain) throw new CannotCutException("a drawing that is only partly covered");
+                            if (Gone(p.Box)) { drop = true; Lines++; Note(p.Box); continue; }
+                            if (!gentle && !p.Plain) throw new CannotCutException("a drawing that is only partly covered");
                         }
                     }
                     if (drop && clipOp >= 0) throw new CannotCutException("a covered drawing that also clips");
                     foreach (var p in pieces)
-                        if (!drop || !(Hit(p.Box) && boxes.Exists(b => b.Holds(p.Box, 0.5)))) { ms.Write(data, p.From, p.To - p.From); ms.WriteByte((byte)'\n'); }
+                        if (!drop || !(Hit(p.Box) && Gone(p.Box))) { ms.Write(data, p.From, p.To - p.From); ms.WriteByte((byte)'\n'); }
                     if (clipOp >= 0) { ms.Write(data, clipOp, clipLen); ms.WriteByte((byte)'\n'); }
-                    Put((pieces.Count > 0 && drop && pieces.TrueForAll(p => boxes.Exists(b => b.Holds(p.Box, 0.5))) ? "n" : op) + "\n");
+                    if (clipOp >= 0 && pieces.Count > 0)
+                    {
+                        Area c = pieces.Select(p => p.Box).Aggregate((a, b) => a.Join(b));
+                        g.Clip = g.Clip is Area o ? new Area(Math.Max(o.L, c.L), Math.Max(o.B, c.B), Math.Min(o.R, c.R), Math.Min(o.T, c.T)) : c;
+                    }
+                    Put((pieces.Count > 0 && drop && pieces.TrueForAll(p => Gone(p.Box)) ? "n" : op) + "\n");
                     pieces.Clear();
                     pathFrom = clipOp = -1;
+                }
+
+                // What a cell cuts off lies unseen under the cells beside it: it belongs to its own cell and not to the one above it.
+                bool Chosen(Mat at, double w)
+                {
+                    if (!gentle || drawings || unseenOn is not null) return Covered(at, w);
+                    if (window is Area cell && !(g.Clip is Area own && own.Holds(cell, 0.6) && cell.Holds(own, 0.6))) return false;
+                    Area letter = Area.Of(at, 0, 0, Math.Max(w, 0.05), 0.7);
+                    if (g.Clip is not Area seen || g.Unseen || seen.Meets(letter)) return Covered(at, w);
+                    return window is not null && boxes.Exists(b => (letter.B + letter.T) / 2 is var y && y >= b.B && y <= b.T);
                 }
 
                 // Null when nothing of this text is covered.
                 string? Show(List<object> parts)
                 {
+                    if (gentle && (g.Font is null || lost)) { lost = Unsure = true; return null; }
                     CutFont font = g.Font ?? throw new CannotCutException("text without a font");
                     var sb = new StringBuilder("[");
                     bool cut = false;
@@ -302,9 +354,9 @@ internal sealed partial class PdfComposer
                             int code = size == 1 ? codes[i] : codes[i] << 8 | codes[i + 1];
                             double w = font.Width(code), extra = g.Tc + (size == 1 && code == 32 ? g.Tw : 0);
                             Mat at = new Mat(g.Size * g.Th, 0, 0, g.Size, 0, g.Rise).Then(tm).Then(g.Ctm);
-                            if (Covered(at, w))
+                            if ((unseenOn is null || (g.Unseen && OnLine(at))) && Chosen(at, w))
                             {
-                                if (font.Drawn) throw new CannotCutException("letters that are drawings");
+                                if (font.Drawn && !gentle) throw new CannotCutException("letters that are drawings");
                                 if (g.Size == 0) throw new CannotCutException("text without a size");
                                 if (open) { sb.Append('>'); open = false; }
                                 gap -= w * 1000 + extra * 1000 / g.Size;
@@ -330,6 +382,11 @@ internal sealed partial class PdfComposer
             for (; stack.Count > 0; stack.Pop()) Put("Q\n");
 
             var result = new Dict(resources);
+            if (gentle)
+            {
+                if (used.Count > 0) { var all = new Dict(objects); foreach (var (k, v) in used) all[k] = v; result["/XObject"] = all; }
+                return (ms.ToArray(), result);
+            }
             result.Remove("/XObject"); result.Remove("/Properties"); result.Remove("/Pattern");
             if (newPatterns.Count > 0) result["/Pattern"] = newPatterns;
             if (used.Count > 0) result["/XObject"] = used;
@@ -383,7 +440,12 @@ internal sealed partial class PdfComposer
                 if (owner.Get(x.Head, "/BBox") is not List<object> { Count: 4 } bb) throw new CannotCutException("a form without a size");
                 double[] v = [.. bb.Select(owner.Number)];
                 if (!Hit(Area.Of(m, Math.Min(v[0], v[2]), Math.Min(v[1], v[3]), Math.Max(v[0], v[2]), Math.Max(v[1], v[3])))) return held;
-                var (inner, res) = Run(owner.Decoded(x), owner.Get(x.Head, "/Resources") as Dict ?? resources, m, depth + 1, g);
+                int before = Glyphs + Pictures + Lines;
+                byte[] body;
+                try { body = owner.Decoded(x); }
+                catch (CannotCutException) when (gentle) { Unsure = true; return held; }
+                var (inner, res) = Run(body, owner.Get(x.Head, "/Resources") as Dict ?? resources, m, depth + 1, g);
+                if (gentle && Glyphs + Pictures + Lines == before) return held;
                 var head = new Dict(x.Head) { ["/Resources"] = res };
                 foreach (string k in new[] { "/PieceInfo", "/Metadata", "/StructParents", "/StructParent", "/LastModified", "/Ref" }) head.Remove(k);
                 return owner.Packed(head, inner);
@@ -392,17 +454,31 @@ internal sealed partial class PdfComposer
             object? Image(object held, StreamObj x)
             {
                 Area place = Area.Of(g.Ctm, 0, 0, 1, 1);
-                if (!Hit(place)) return held;
+                if (!Hit(place) || (gentle && !points && !Under(place))) return held;
+                if (gentle && points && !Under(place))
+                {
+                    try { return Holed(held, x, place, 0.7); }
+                    catch (CannotCutException) { PictureKept = true; return held; } // it is covered all the same
+                }
                 Pictures++;
                 if (boxes.Exists(b => b.Holds(place, 0.5))) { Note(place); return null; }
+                return Holed(held, x, place, 0);
+            }
+
+            object? Holed(object held, StreamObj x, Area place, double inset)
+            {
                 Mat back = g.Ctm.Inverse();
                 int w = owner.Int(owner.Get(x.Head, "/Width")), h = owner.Int(owner.Get(x.Head, "/Height"));
-                List<Area> holes = [.. boxes.Where(place.Meets).Select(b => Area.Of(back, b.L, b.B, b.R, b.T))];
+                // Somewhat smaller where a cover comes over it, or a dark rim would be seen around that
+                List<Area> under = [.. boxes.Where(b => b.R - b.L > 2 * inset && b.T - b.B > 2 * inset).Select(b => new Area(b.L + inset, b.B + inset, b.R - inset, b.T - inset)).Where(place.Meets)];
+                if (under.Count == 0) return held;
+                List<Area> holes = [.. under.Select(b => Area.Of(back, b.L, b.B, b.R, b.T))];
                 if (owner.Get(x.Head, "/Mask") is StreamObj) throw new CannotCutException("a picture with a stencil");
-                var blank = owner.Blacked(x, w, h, holes);
+                var blank = owner.Blacked(x, w, h, holes, paper: inset > 0);
                 if (owner.Get(x.Head, "/SMask") is StreamObj soft)
-                    blank.Head["/SMask"] = new Ref(owner.Add(owner.Blacked(soft, owner.Int(owner.Get(soft.Head, "/Width")), owner.Int(owner.Get(soft.Head, "/Height")), holes)));
+                    blank.Head["/SMask"] = new Ref(owner.Add(owner.Blacked(soft, owner.Int(owner.Get(soft.Head, "/Width")), owner.Int(owner.Get(soft.Head, "/Height")), holes, paper: inset > 0)));
                 foreach (string k in new[] { "/Metadata", "/PieceInfo", "/Alternates", "/OPI", "/StructParent" }) blank.Head.Remove(k);
+                if (inset > 0) Pictures++;
                 foreach (Area b in boxes.Where(place.Meets)) Note(new(b.L - 1.5, b.B - 1.5, b.R + 1.5, b.T + 1.5));
                 return new Ref(owner.Add(blank));
             }
@@ -411,8 +487,25 @@ internal sealed partial class PdfComposer
         /// <summary>Whether a good part of the letter lies in the boxes. Twenty points of the area where letters have ink are looked at.</summary>
         private bool Covered(Mat glyph, double width)
         {
+            if (onlyPictures) return false;
             Area all = Area.Of(glyph, 0, -0.3, Math.Max(width, 0.05), 1);
             if (!Hit(all)) return false;
+            if (gentle)
+            {
+                if (angle is double way && Math.Abs(Math.IEEERemainder(Math.Atan2(glyph.B, glyph.A) * 180 / Math.PI - way, 360)) > 4) return false;
+                // Of a letter that is far larger than what is rubbed out, such as one of a watermark, most must lie under it
+                double em = Math.Sqrt(glyph.C * glyph.C + glyph.D * glyph.D);
+                if (drawings && boxes.TrueForAll(b => em > 2 * Math.Min(b.R - b.L, b.T - b.B)))
+                {
+                    int under = 0;
+                    for (int i = 1; i < 6; i++)
+                        for (int j = 0; j < 4; j++) { var (gx, gy) = glyph.At(width * i / 6, j * 0.22); if (boxes.Exists(b => b.Holds(gx, gy))) under++; }
+                    return under >= 12;
+                }
+                // The middle of the letter decides; low and high ones for signs like the full stop or the quotation mark
+                double middle = width < 0.05 ? -0.2 : width / 2;
+                return Array.Exists(s_heights, y => { var (mx, my) = glyph.At(middle, y); return boxes.Exists(b => b.Holds(mx, my)); });
+            }
             int inside = 0;
             // Marks that sit on the letter before them have no width of their own.
             if (width < 0.05) (glyph, width) = (new Mat(1, 0, 0, 1, -0.5, 0).Then(glyph), 0.6);
@@ -531,12 +624,105 @@ internal sealed partial class PdfComposer
         foreach (var (filter, o) in Filters(s.Head))
         {
             if (!all && filter is ("/DCTDecode" or "/CCITTFaxDecode" or "/JBIG2Decode")) return data;
-            if (filter != "/FlateDecode") throw new CannotCutException($"packed with {filter}");
-            using var ms = new MemoryStream();
-            using (var z = new ZLibStream(new MemoryStream(data), CompressionMode.Decompress)) z.CopyTo(ms);
-            data = Unpredicted(ms.ToArray(), Get(o, "/Predictor") is { } p ? Int(p) : 1, Get(o, "/Colors") is { } c ? Int(c) : 1, Get(o, "/BitsPerComponent") is { } b ? Int(b) : 8, Get(o, "/Columns") is { } w ? Int(w) : 1);
+            switch (filter)
+            {
+                case "/ASCIIHexDecode": data = FromHex(data); continue;
+                case "/ASCII85Decode": data = From85(data); continue;
+                case "/RunLengthDecode": data = FromRuns(data); continue;
+                case "/LZWDecode": data = FromLzw(data, Get(o, "/EarlyChange") is { } early ? Int(early) : 1); break;
+                case "/FlateDecode":
+                    using (var ms = new MemoryStream())
+                    {
+                        using (var z = new ZLibStream(new MemoryStream(data), CompressionMode.Decompress)) z.CopyTo(ms);
+                        data = ms.ToArray();
+                    }
+                    break;
+                default: throw new CannotCutException($"packed with {filter}");
+            }
+            data = Unpredicted(data, Get(o, "/Predictor") is { } p ? Int(p) : 1, Get(o, "/Colors") is { } c ? Int(c) : 1, Get(o, "/BitsPerComponent") is { } b ? Int(b) : 8, Get(o, "/Columns") is { } w ? Int(w) : 1);
         }
         return data;
+    }
+
+    // The ways of packing of old programs and scanners. What is cut off or wrong ends the data; nothing is made up.
+
+    internal static byte[] FromHex(byte[] d)
+    {
+        var o = new List<byte>(d.Length / 2);
+        int half = -1;
+        foreach (byte b in d)
+        {
+            if (b == '>') break;
+            if (b is <= 32) continue;
+            if (!char.IsAsciiHexDigit((char)b)) throw new CannotCutException("broken hex data");
+            int v = Convert.ToInt32(((char)b).ToString(), 16);
+            if (half < 0) half = v; else { o.Add((byte)(half << 4 | v)); half = -1; }
+        }
+        if (half >= 0) o.Add((byte)(half << 4));
+        return [.. o];
+    }
+
+    internal static byte[] From85(byte[] d)
+    {
+        var o = new List<byte>(d.Length);
+        uint v = 0;
+        int n = 0;
+        foreach (byte b in d)
+        {
+            if (b == '~') break;
+            if (b is <= 32) continue;
+            if (b == 'z' && n == 0) { o.AddRange([0, 0, 0, 0]); continue; }
+            if (b is < (byte)'!' or > (byte)'u') throw new CannotCutException("broken base 85 data");
+            v = unchecked(v * 85 + (uint)(b - '!'));
+            if (++n < 5) continue;
+            o.AddRange([(byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v]);
+            (v, n) = (0, 0);
+        }
+        if (n > 1)
+        {
+            for (int i = n; i < 5; i++) v = unchecked(v * 85 + 84);
+            for (int i = 0; i < n - 1; i++) o.Add((byte)(v >> 24 - 8 * i));
+        }
+        return [.. o];
+    }
+
+    internal static byte[] FromRuns(byte[] d)
+    {
+        using var o = new MemoryStream();
+        for (int i = 0; i < d.Length && d[i] != 128;)
+        {
+            int n = d[i++];
+            if (n < 128) { int many = Math.Min(n + 1, d.Length - i); o.Write(d, i, many); i += many; }
+            else if (i < d.Length) { for (int k = 0; k < 257 - n; k++) o.WriteByte(d[i]); i++; }
+        }
+        return o.ToArray();
+    }
+
+    internal static byte[] FromLzw(byte[] d, int early)
+    {
+        using var o = new MemoryStream();
+        var words = new List<byte[]>(4096);
+        void Fresh() { words.Clear(); for (int i = 0; i < 258; i++) words.Add(i < 256 ? [(byte)i] : []); }
+        Fresh();
+        byte[]? last = null;
+        int bits = 0, held = 0, wide = 9;
+        foreach (byte b in d)
+        {
+            held = held << 8 | b;
+            bits += 8;
+            if (bits < wide) continue;
+            bits -= wide;
+            int code = held >> bits & (1 << wide) - 1;
+            held &= (1 << bits) - 1;
+            if (code == 257) break;
+            if (code == 256) { Fresh(); last = null; wide = 9; continue; }
+            byte[] word = code < words.Count ? words[code] : last is not null && code == words.Count ? [.. last, last[0]] : throw new CannotCutException("broken LZW data");
+            o.Write(word);
+            if (last is not null && words.Count < 4096) words.Add([.. last, word[0]]);
+            last = word;
+            wide = words.Count + early >= 2048 ? 12 : words.Count + early >= 1024 ? 11 : words.Count + early >= 512 ? 10 : 9;
+        }
+        return o.ToArray();
     }
 
     /// <summary>Windows reads the fax format when it comes as a TIFF file, so the data gets the head of one.</summary>
@@ -658,7 +844,8 @@ internal sealed partial class PdfComposer
     }
 
     /// <summary>The picture with its points under the holes set to nothing. Holes are given in the picture's own square from 0 to 1, bottom up.</summary>
-    private StreamObj Blacked(StreamObj x, int w, int h, List<Area> holes)
+    /// <param name="paper">Filled with the colour around it instead of black, for a part that gets a cover.</param>
+    private StreamObj Blacked(StreamObj x, int w, int h, List<Area> holes, bool paper = false)
     {
         if (w <= 0 || h <= 0) throw new CannotCutException("a picture without a size");
         var filters = Filters(x.Head);
@@ -666,6 +853,12 @@ internal sealed partial class PdfComposer
         IEnumerable<(int X0, int Y0, int X1, int Y1)> Places() => holes.Select(a => (
             Math.Clamp((int)Math.Floor(a.L * w) - 1, 0, w), Math.Clamp((int)Math.Floor((1 - a.T) * h) - 1, 0, h),
             Math.Clamp((int)Math.Ceiling(a.R * w) + 1, 0, w), Math.Clamp((int)Math.Ceiling((1 - a.B) * h) + 1, 0, h)));
+        // The points around a hole
+        IEnumerable<(int X, int Y)> Rim(int x0, int y0, int x1, int y1)
+        {
+            for (int i = x0; i < x1; i++) { if (y0 > 0) yield return (i, y0 - 1); if (y1 < h) yield return (i, y1); }
+            for (int i = y0; i < y1; i++) { if (x0 > 0) yield return (x0 - 1, i); if (x1 < w) yield return (x1, i); }
+        }
         byte[] packed = Decoded(x, all: false);
         if (filters is [.., ("/DCTDecode", _)])
         {
@@ -676,6 +869,14 @@ internal sealed partial class PdfComposer
             byte[] px = new byte[stride * h];
             shot.CopyPixels(px, stride, 0);
             foreach (var (x0, y0, x1, y1) in Places()) for (int y = y0; y < y1; y++) if (x1 > x0) Array.Clear(px, y * stride + x0 * n, (x1 - x0) * n);
+            if (paper)
+                foreach (var (x0, y0, x1, y1) in Places())
+                {
+                    byte[][] rim = [.. Rim(x0, y0, x1, y1).Select(p => px.AsSpan(p.Y * stride + p.X * n, n).ToArray())];
+                    if (rim.Length == 0) continue;
+                    byte[] usual = [.. Enumerable.Range(0, n).Select(k => rim.Select(v => v[k]).Order().ElementAt(rim.Length / 2))];
+                    for (int y = y0; y < y1; y++) for (int i = x0; i < x1; i++) usual.CopyTo(px, y * stride + i * n);
+                }
             var enc = new JpegBitmapEncoder { QualityLevel = Math.Clamp(QualityOf(packed) + 3, 50, 95) };
             enc.Frames.Add(BitmapFrame.Create(BitmapSource.Create(w, h, 96, 96, shot.Format, null, px, stride)));
             using var ms = new MemoryStream();
@@ -694,11 +895,26 @@ internal sealed partial class PdfComposer
         int parts = Enumerable.Range(1, 4).FirstOrDefault(k => { long need = (long)((w * k * bits + 7) / 8) * h; return raw.Length >= need && raw.Length < need + Math.Max(h, 64) && (k == 1 || raw.Length > (long)((w * (k - 1) * bits + 7) / 8) * h + 64); });
         if (parts == 0) throw new CannotCutException("a picture with too little or too much data");
         int row = (w * parts * bits + 7) / 8;
+        List<(int X0, int Y0, int X1, int Y1, ulong Usual)> fills = [];
+        if (paper)
+            foreach (var (x0, y0, x1, y1) in Places())
+                if (Rim(x0, y0, x1, y1).GroupBy(p => Point(p.X, p.Y)).MaxBy(g => g.Count()) is { } most) fills.Add((x0, y0, x1, y1, most.Key));
+        ulong Point(int px, int py)
+        {
+            ulong v = 0;
+            for (int bit = px * parts * bits; bit < (px + 1) * parts * bits; bit++) v = v << 1 | (uint)(raw[py * row + bit / 8] >> 7 - bit % 8 & 1);
+            return v;
+        }
         foreach (var (x0, y0, x1, y1) in Places())
             for (int y = y0; y < y1; y++)
                 for (int bit = x0 * parts * bits; bit < x1 * parts * bits;)
                     if (bit % 8 == 0 && bit + 8 <= x1 * parts * bits) { raw[y * row + bit / 8] = 0; bit += 8; }
                     else { raw[y * row + bit / 8] &= (byte)~(0x80 >> bit % 8); bit++; }
+        foreach (var (x0, y0, x1, y1, usual) in fills)
+            for (int y = y0; y < y1; y++)
+                for (int px = x0, size = parts * bits; px < x1; px++)
+                    for (int k = 0; k < size; k++)
+                        if ((usual >> size - 1 - k & 1) != 0) raw[y * row + (px * size + k) / 8] |= (byte)(0x80 >> (px * size + k) % 8);
         if (bits * parts == 1 && Jbig2.Encode(raw, w, h) is { } tight && Jbig2.IsExact(tight, raw, w, h))
         {
             head.Remove("/DecodeParms");
@@ -711,7 +927,7 @@ internal sealed partial class PdfComposer
 
     // ---- the page ----
 
-    /// <summary>Takes what lies under the boxes out of a page. Notes, stamps and form fields become part of the page first, as in a print.</summary>
+    /// <summary>Takes what lies under the boxes out of a page. Notes, stamps and form fields become part of the page first, as they are seen on the screen.</summary>
     private CutReport CutPage(Source doc, Dict page, IReadOnlyList<PdfRect> rects)
     {
         List<Area> boxes = [.. rects.Select(r => new Area(Math.Min(r.Left, r.Right), Math.Min(r.Bottom, r.Top), Math.Max(r.Left, r.Right), Math.Max(r.Bottom, r.Top)))];
@@ -729,6 +945,7 @@ internal sealed partial class PdfComposer
         }
         ms.Write("Q\n"u8);
         int made = 0;
+        var notes = new List<(double, double, double, double)>();
         foreach (object a in Get(page, "/Annots") as List<object> ?? [])
             if (Resolve(a) is Dict d && Look(d) is { } look && Get(d, "/Rect") is List<object> { Count: 4 } rect)
             {
@@ -741,6 +958,7 @@ internal sealed partial class PdfComposer
                 string name;
                 do name = $"/KkNote{++made}"; while (xobjects.ContainsKey(name));
                 xobjects[name] = look;
+                notes.Add((l, bottom, l + w, bottom + h));
                 ms.Write(Encoding.ASCII.GetBytes($"q {R(sx)} 0 0 {R(sy)} {R(l - inner.L * sx)} {R(bottom - inner.B * sy)} cm {name} Do Q\n"));
             }
         var cutter = new Cutter(this, boxes);
@@ -754,12 +972,15 @@ internal sealed partial class PdfComposer
         page["/Resources"] = used;
         page["/Contents"] = Packed([], [.. content, .. Encoding.ASCII.GetBytes(sb.ToString())]);
         if (links.Count > 0) page["/Annots"] = links;
-        return new CutReport(cutter.Changed, cutter.Glyphs, cutter.Pictures, cutter.Lines);
+        return new CutReport(cutter.Changed, cutter.Glyphs, cutter.Pictures, cutter.Lines) { Notes = notes };
 
         static string R(double v) => v.ToString("0.#####", CultureInfo.InvariantCulture);
         object? Look(Dict d)
         {
-            if (Get(d, "/Subtype") is Name { Raw: "/Popup" or "/Link" } || (Int(Get(d, "/F")) & (2 | 32)) != 0) return null;
+            int flags = Int(Get(d, "/F"));
+            if (Get(d, "/Subtype") is Name { Raw: "/Popup" or "/Link" } || (flags & 2) != 0) return null;
+            if ((flags & (32 | 4)) == (32 | 4)) throw new CannotCutException("a note that is only seen in a print");
+            if ((flags & 32) != 0) return null;
             if (Get(d, "/AP") is not Dict ap || !ap.TryGetValue("/N", out object? n)) return null;
             if (Resolve(n) is StreamObj) return n;
             return Resolve(n) is Dict looks && Get(d, "/AS") is Name state && looks.TryGetValue(state.Raw, out object? on) && Resolve(on) is StreamObj ? on : null;

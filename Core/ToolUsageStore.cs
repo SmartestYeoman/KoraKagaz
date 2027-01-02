@@ -153,6 +153,7 @@ public static class ToolUsageStore
             }
             catch (Exception ex)
             {
+                SafeFile.NotRead(path);
                 AppLogger.Warn("ToolUsage", "Could not read pinned_tools.json", ex.Message);
                 return [];
             }

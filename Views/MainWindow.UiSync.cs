@@ -7,7 +7,6 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Button = System.Windows.Controls.Button;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using MessageBoxResult = System.Windows.MessageBoxResult;
@@ -61,7 +60,7 @@ public partial class MainWindow
 
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed) return;
+        if (!e.LeftDown()) return;
         if (e.OriginalSource is DependencyObject dep &&
             (FindVisualAncestor<Button>(dep) is not null || IsInsideTabPill(dep)))
             return;
@@ -73,7 +72,7 @@ public partial class MainWindow
         }
         if (WindowState == WindowState.Maximized)
         {
-            Point rel = e.GetPosition(this);
+            Point rel = e.At(this);
             Point screen = PointToScreen(rel);
             DpiScale dpi = VisualTreeHelper.GetDpi(this);
             double fracX = ActualWidth > 1 ? Math.Clamp(rel.X / ActualWidth, 0.1, 0.9) : 0.5;
@@ -131,29 +130,19 @@ public partial class MainWindow
         if (PowerStudioStrip is not null)
         {
             if (power) RebuildPowerStudioStrip();
-            if (animate)
-                MotionEffects.AnimateStripHeight(PowerStudioStrip, power, expandedHeight: 34.0);
-            else
-            {
-                PowerStudioStrip.Visibility = power ? Visibility.Visible : Visibility.Collapsed;
-                PowerStudioStrip.Height = power ? 34.0 : 0.0;
-                PowerStudioStrip.Opacity = power ? 1.0 : 0.0;
-            }
+            MotionEffects.AnimateStripHeight(PowerStudioStrip, power, expandedHeight: 34.0, instant: !animate);
         }
     }
 
     private bool _powerStripCacheBuilt;
-    private readonly List<(Button Btn, bool ReqDoc)> _powerStripCacheBtns = [];
 
     private void RebuildPowerStudioStrip()
     {
         if (PowerStudioStripPanel is null) return;
-        bool hasDoc = _activeView?.Engine is not null;
 
         if (!_powerStripCacheBuilt)
         {
             PowerStudioStripPanel.Children.Clear();
-            _powerStripCacheBtns.Clear();
 
             var items = new[] { "organize", "edit_text", "eraser", "table", "redact", "compress", "ocr", "sign" }.Select(Tool);
 
@@ -167,8 +156,7 @@ public partial class MainWindow
                     BorderThickness = new Thickness(0),
                     Padding = new Thickness(7, 2, 5, 2),
                     Cursor = Cursors.Hand,
-                    Focusable = false,
-                    IsEnabled = !it.NeedsPdf || hasDoc
+                    Focusable = false
                 };
                 var btnInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var icEl = AtelierIcons.Create(it.Icon, 13, "KoraKagazInk2Brush");
@@ -182,9 +170,8 @@ public partial class MainWindow
 
                 mainBtn.Content = btnInner;
                 mainBtn.ToolTip = it.Keys is null ? it.What : $"{it.What} ({it.Keys})";
-                mainBtn.Click += it.Open;
+                mainBtn.Click += (_, _) => RunTool(it);
                 chipPanel.Children.Add(mainBtn);
-                _powerStripCacheBtns.Add((mainBtn, it.NeedsPdf));
 
                 var chip = new Border
                 {
@@ -213,8 +200,6 @@ public partial class MainWindow
             _powerStripCacheBuilt = true;
         }
 
-        foreach (var (btn, reqDoc) in _powerStripCacheBtns)
-            btn.IsEnabled = !reqDoc || hasDoc;
     }
 
     // -----------------------------------------------------------------------
@@ -301,7 +286,7 @@ public partial class MainWindow
             return;
         }
         _isDraggingCanvasDock = true;
-        _canvasDockDragStartWin = e.GetPosition(this);
+        _canvasDockDragStartWin = e.At(this);
         _canvasDockStartTxX = CanvasDockPosTx.X;
         _canvasDockStartTxY = CanvasDockPosTx.Y;
         CanvasDockDragGrip.CaptureMouse();
@@ -347,8 +332,8 @@ public partial class MainWindow
 
     private void CanvasDockGrip_MouseMove(object sender, MouseEventArgs e)
     {
-        if (!_isDraggingCanvasDock || e.LeftButton != MouseButtonState.Pressed) return;
-        Point cur = e.GetPosition(this);
+        if (!_isDraggingCanvasDock || !e.LeftDown()) return;
+        Point cur = e.At(this);
         ApplyCanvasDockOffset(_canvasDockStartTxX + (cur.X - _canvasDockDragStartWin.X),
                               _canvasDockStartTxY + (cur.Y - _canvasDockDragStartWin.Y));
     }
@@ -508,7 +493,7 @@ public partial class MainWindow
             Multiselect = false
         };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) != true) return null;
+        if (Outside.Choose(dlg, this) != true) return null;
         DialogPathMemory.RememberOpenPath(dlg.FileName);
         return dlg.FileName;
     }
@@ -521,7 +506,7 @@ public partial class MainWindow
             Multiselect = true
         };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        if (Outside.Choose(dlg, this) == true && dlg.FileNames.Length > 0)
         {
             DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
             _ = OpenPdfFilesAsync(dlg.FileNames);
@@ -664,7 +649,10 @@ public partial class MainWindow
 
     private void AnnexureCompiler_Click(object sender, RoutedEventArgs e) => OpenAnnexureCompilerDialog(null);
 
-    internal async void OpenAnnexureCompilerDialog(IReadOnlyList<string>? initialPaths)
+    internal void OpenAnnexureCompilerDialog(IReadOnlyList<string>? initialPaths)
+        => RunUiAction("Tools", "Build a Pack", () => OpenAnnexureCompilerDialogAsync(initialPaths));
+
+    private async Task OpenAnnexureCompilerDialogAsync(IReadOnlyList<string>? initialPaths)
     {
         ToolUsageStore.Record("annexure");
         var dlg = new AnnexureCompilerDialog(initialPaths) { Owner = this };
@@ -703,17 +691,10 @@ public partial class MainWindow
                 Filter = "PDF Document (*.pdf)|*.pdf"
             };
             DialogPathMemory.ApplySaveDirectory(sfd);
-            if (sfd.ShowDialog(ctx.Dialog) != true) return false;
+            if (Outside.Choose(sfd, ctx.Dialog) != true) return false;
             DialogPathMemory.RememberSavePath(sfd.FileName);
 
             string outPath = sfd.FileName;
-            bool conflictOpen = _tabs.Any(t => string.Equals(t.Engine.FilePath, outPath, StringComparison.OrdinalIgnoreCase))
-                || IsFileOpenInOtherWindow(outPath, diskHash: null, out _, out _);
-            if (conflictOpen)
-            {
-                MessageBox.Show(ctx.Dialog, $"\"{Path.GetFileName(outPath)}\" is currently open in a tab or window.\n\nClose that tab first or choose a different filename.", "File Open Elsewhere", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return false;
-            }
             var imgPaths = d.SelectedImagePaths;
             var pageMode = d.PageMode;
             double marginPt = d.MarginPt;
@@ -756,7 +737,10 @@ public partial class MainWindow
         _activeView.ShowToast($"Created a PDF with {Words.N(imgPdfCount, "page")}");
     }
 
-    private async void ExportPagesAsImages_Click(object sender, RoutedEventArgs e)
+    private void ExportPagesAsImages_Click(object sender, RoutedEventArgs e)
+        => RunUiAction("Tools", "Pages as Pictures", () => ExportPagesAsImagesAsync(sender, e));
+
+    private async Task ExportPagesAsImagesAsync(object sender, RoutedEventArgs e)
     {
         ToolUsageStore.Record("export_images");
         if (!EnsureViewerActive() || _activeView.Engine is null) return;
@@ -770,7 +754,7 @@ public partial class MainWindow
             if (d.SelectedPages.Count == 0) return false;
             var folderDlg = new OpenFolderDialog { Title = "Select Folder to Save Exported Page Images" };
             DialogPathMemory.ApplyOutputFolder(folderDlg, Path.GetDirectoryName(eng.FilePath));
-            if (folderDlg.ShowDialog(ctx.Dialog) != true) return false;
+            if (Outside.Choose(folderDlg, ctx.Dialog) != true) return false;
             DialogPathMemory.RememberOutputFolder(folderDlg.FolderName);
 
             string outFolder = folderDlg.FolderName;
@@ -802,17 +786,9 @@ public partial class MainWindow
                 return false;
             }
         };
-        if (!await ShowToolAsync(dlg, eng) || exportedImages is null) return;
-        if (MessageBox.Show(this, $"Saved {Words.N(exportedImages.Count, "image")} to:\n{exportedFolder}\n\nOpen the output folder now?", "Export Images Complete", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
-        {
-            try
-            {
-                var psi = new System.Diagnostics.ProcessStartInfo("explorer.exe") { UseShellExecute = false };
-                psi.ArgumentList.Add(exportedFolder);
-                Outside.Start(psi);
-            }
-            catch (Exception ex) { AppLogger.Warn("Shell", "Could not open output file/folder", ex.Message); }
-        }
+        TabDoc? tab = FindTabForEngine(eng);
+        if (!await ShowToolAsync(dlg, eng, saysItself: true) || exportedImages is null) return;
+        NoteSaved(exportedImages.Count == 1 ? exportedImages[0] : exportedFolder, "Saved " + Words.N(exportedImages.Count, "picture"), "In " + exportedFolder, tab, dlg, ExportPagesAsImages_Click, openHere: false, folderOnly: exportedImages.Count != 1);
     }
 
     private async void CaptureUiAudit_Click(object sender, RoutedEventArgs e)
@@ -875,7 +851,7 @@ public partial class MainWindow
             if (dlg.ShowDialog() == true && dlg.ExtractImagesRequested)
             {
                 var folderDlg = new OpenFolderDialog { Title = "Select Folder to Save Extracted Images" };
-                if (folderDlg.ShowDialog(this) != true) return;
+                if (Outside.Choose(folderDlg, this) != true) return;
                 string outFolder = folderDlg.FolderName;
                 string stem = Path.GetFileNameWithoutExtension(eng.FileName);
                 string? pwd = eng.OpenedPassword;
@@ -934,6 +910,10 @@ public partial class MainWindow
     {
         if (_activeView.Engine is not null)
             SaveDocument(_activeView.Engine, FindTabForEngine(_activeView.Engine), saveAs: _defaultSaveAsCopy, promptSaveChoice: !_defaultSaveAsCopy);
+    }
+    private void SaveCopy_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeView.Engine is not null) SaveDocument(_activeView.Engine, FindTabForEngine(_activeView.Engine), saveAs: true, promptSaveChoice: false);
     }
     private void ExtractPages_Click(object sender, RoutedEventArgs e) => RunUiAction("Extract", "Extract pages", () => ExtractPagesFromViewAsync(_activeView, _activeView.CurrentPage));
     private void InsertPages_Click(object sender, RoutedEventArgs e) => RunUiAction("InsertPages", "Insert pages", () => InsertPagesIntoViewAsync(_activeView, _activeView.CurrentPage));
@@ -996,7 +976,7 @@ public partial class MainWindow
             Title = "Select Image to Insert into PDF",
             Filter = "Images (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp)|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp|All Files (*.*)|*.*"
         };
-        if (dlg.ShowDialog(this) != true) return;
+        if (Outside.Choose(dlg, this) != true) return;
 
         try
         {

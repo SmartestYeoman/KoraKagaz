@@ -17,7 +17,6 @@ using ComboBox = System.Windows.Controls.ComboBox;
 using Grid = System.Windows.Controls.Grid;
 using Image = System.Windows.Controls.Image;
 using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using MessageBoxResult = System.Windows.MessageBoxResult;
@@ -1131,7 +1130,7 @@ public sealed class SignPdfDialog : FluentWindow
     private void BrowsePfx()
     {
         var dlg = new OpenFileDialog { Title = "Select Signing Certificate (.pfx / .p12)", Filter = "PKCS#12 Certificate (*.pfx;*.p12)|*.pfx;*.p12" };
-        if (dlg.ShowDialog(this) == true)
+        if (Outside.Choose(dlg, this) == true)
         {
             _rbPfxFile.IsChecked = true;
             _pfxPathBox.Text = dlg.FileName;
@@ -1363,6 +1362,11 @@ public sealed class SignPdfDialog : FluentWindow
             return;
         }
 
+        if (!PdfSignatureService.CertificatePermitsDocumentSigning(cert, out _) &&
+            MessageBox.Show(this, $"The certificate \"{cert.GetNameInfo(X509NameType.SimpleName, false)}\" is not made for signing documents. Whoever checks this signature will see it as not valid.\n\nSign with it anyway?",
+                "Sign PDF", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
         DateTime nowLocal = DateTime.Now;
         if (nowLocal > cert.NotAfter || nowLocal < cert.NotBefore)
         {
@@ -1511,7 +1515,7 @@ public sealed class VerifySignaturesDialog : FluentWindow
                     certBtn.Margin = new Thickness(0, 0, 6, 4);
                     actRow.Children.Add(certBtn);
 
-                    if (!sigCopy.ChainTrusted)
+                    if (PdfSignatureService.CanBeTrusted(sigCopy))
                     {
                         var trustBtn = DialogChrome.SmallButton("Trust Certificate...", (_, _) =>
                         {
@@ -1554,7 +1558,7 @@ public sealed class VerifySignaturesDialog : FluentWindow
                         string safe = string.Concat(sigCopy.SignerName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
                         var sfd = new SaveFileDialog { FileName = $"{safe}.cer", Filter = "X.509 Certificate (*.cer)|*.cer" };
                         DialogPathMemory.ApplySaveDirectory(sfd);
-                        if (sfd.ShowDialog(this) == true)
+                        if (Outside.Choose(sfd, this) == true)
                         {
                             DialogPathMemory.RememberSavePath(sfd.FileName);
                             try
@@ -1797,7 +1801,7 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         var browseMapBtn = DialogChrome.SmallButton("Browse...", (_, _) =>
         {
             var d = new OpenFileDialog { Filter = "Restore Map (*.json)|*.json|All Files (*.*)|*.*" };
-            if (d.ShowDialog(this) == true) _mapPathBox.Text = d.FileName;
+            if (Outside.Choose(d, this) == true) _mapPathBox.Text = d.FileName;
         });
         browseMapBtn.Margin = new Thickness(8, 0, 0, 0);
         DockPanel.SetDock(browseMapBtn, Dock.Right);
@@ -1809,7 +1813,7 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         var browseScrubBtn = DialogChrome.SmallButton("Browse...", (_, _) =>
         {
             var d = new OpenFileDialog { Filter = "Supported (*.docx;*.xlsx;*.txt;*.csv;*.zip)|*.docx;*.xlsx;*.txt;*.csv;*.zip|All Files (*.*)|*.*" };
-            if (d.ShowDialog(this) == true) _scrubbedFileBox.Text = d.FileName;
+            if (Outside.Choose(d, this) == true) _scrubbedFileBox.Text = d.FileName;
         });
         browseScrubBtn.Margin = new Thickness(8, 0, 0, 0);
         DockPanel.SetDock(browseScrubBtn, Dock.Right);
@@ -1863,7 +1867,7 @@ public sealed class MultiFormatRedactDialog : FluentWindow
     private void AddFiles()
     {
         var dlg = new OpenFileDialog { Title = "Select ZIP Archives, PDFs, Word, Excel or Image Files", Multiselect = true, Filter = "Supported Files (*.zip;*.pdf;*.docx;*.xlsx;*.png;*.jpg;*.jpeg;*.txt;*.csv)|*.zip;*.pdf;*.docx;*.xlsx;*.png;*.jpg;*.jpeg;*.txt;*.csv|All Files (*.*)|*.*" };
-        if (dlg.ShowDialog(this) == true)
+        if (Outside.Choose(dlg, this) == true)
         {
             foreach (string f in dlg.FileNames)
                 if (!_inputPaths.Contains(f, StringComparer.OrdinalIgnoreCase)) _inputPaths.Add(f);
@@ -1874,7 +1878,7 @@ public sealed class MultiFormatRedactDialog : FluentWindow
     private void AddFolder()
     {
         var fd = new OpenFolderDialog { Title = "Select Folder of Client Files to Redact" };
-        if (fd.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(fd.FolderName) && !_inputPaths.Contains(fd.FolderName, StringComparer.OrdinalIgnoreCase))
+        if (Outside.Choose(fd, this) == true && !string.IsNullOrWhiteSpace(fd.FolderName) && !_inputPaths.Contains(fd.FolderName, StringComparer.OrdinalIgnoreCase))
         {
             _inputPaths.Add(fd.FolderName);
             UpdateInputsSummary();
@@ -1990,7 +1994,7 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         if (_currentPlan is null) return;
         var sfd = new SaveFileDialog { Title = "Save Redacted Archive", FileName = "ClientFiles_Redacted.zip", Filter = "ZIP Archive (*.zip)|*.zip" };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         var mode = _rbReversible.IsChecked == true ? BulkRedactionMode.ReversiblePlaceholders : BulkRedactionMode.Permanent;
         _exportBtn.IsEnabled = false;
         bool scrubNames = _chkScrubNames.IsChecked == true;
@@ -2007,13 +2011,10 @@ public sealed class MultiFormatRedactDialog : FluentWindow
                 var p2 = new Progress<string>(msg => { if (!_isClosed) { _statusText.Text = msg; report(msg, null); } });
                 return await MultiFormatRedactor.ApplyRedactionsToZipAsync(_currentPlan, mode, sfd.FileName, restoreMapPath: null, p2, linked.Token, scrubFilenames: scrubNames);
             }, "Applying permanent/reversible redactions...");
-            int exclCount = res.ExcludedFiles?.Count ?? 0;
             string mapNote = res.RestoreMapPath is not null ? $"\n\nLocal Restore Map saved to:\n{res.RestoreMapPath}" : "";
-            string warnNote = res.Warnings.Count > 0 ? $"\n\nExcluded / Warnings ({res.Warnings.Count}):\n• {string.Join("\n• ", res.Warnings.Take(15))}" : "";
             if (_shell.Background is { } job) job.Outcome = $"{res.RedactedFiles} of {Words.N(res.TotalFiles, "file")} redacted{(res.Warnings.Count > 0 ? ", with warnings" : "")}";
-            ShowOutcome = owner => MessageBox.Show(owner, $"Saved archive to:\n{res.OutputZipPath}\n\nFiles redacted: {res.RedactedFiles} / {res.TotalFiles}\nItems redacted: {res.TotalRedactions}{mapNote}{warnNote}",
-                exclCount > 0 ? "Bulk Redaction Finished — Files Excluded" : "Bulk Redaction Complete",
-                MessageBoxButton.OK, exclCount > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
+            ShowOutcome = owner => MessageBox.Show(owner, $"Saved archive to:\n{res.OutputZipPath}\n\nFiles redacted: {res.RedactedFiles} / {res.TotalFiles}\nItems redacted: {res.TotalRedactions}{mapNote}{res.Remarks}",
+                res.Headline, MessageBoxButton.OK, res.Icon);
             return true;
         }
         catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }
@@ -2035,7 +2036,7 @@ public sealed class MultiFormatRedactDialog : FluentWindow
         string ext = Path.GetExtension(_scrubbedFileBox.Text);
         var sfd = new SaveFileDialog { Title = "Save Restored File", FileName = Path.GetFileNameWithoutExtension(_scrubbedFileBox.Text) + "_Restored" + ext, Filter = $"Same format (*{ext})|*{ext}|All Files (*.*)|*.*" };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         if (string.Equals(Path.GetFullPath(sfd.FileName), Path.GetFullPath(_mapPathBox.Text), StringComparison.OrdinalIgnoreCase))
         {
             MessageBox.Show(this, "Choose a different output file — cannot overwrite the _RestoreMap.json file itself.", "Restore Placeholders", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -2135,10 +2136,15 @@ public sealed class BulkRedactReviewWindow : FluentWindow
     private readonly Grid _imageHost;
     private readonly Canvas _imageCanvas;
     private readonly Image _imageDisplay;
+    private readonly ScrollViewer _imageScroll;
     private readonly TextBlock _imageHintText;
     private List<PdfRect> _activeImageRects = [];
     private int _selectedImageRectIndex = -1;
     private int _activeImgW, _activeImgH;
+    private List<BitmapSource> _imagePages = [];
+    private int _imagePage;
+    private readonly StackPanel _imagePageBar;
+    private readonly TextBlock _imagePageText;
     private bool _imgDragging;
     private Point _imgDragStart;
     private Rectangle? _imgRubberBand;
@@ -2235,18 +2241,28 @@ public sealed class BulkRedactReviewWindow : FluentWindow
         DockPanel.SetDock(imgUndoBtn, Dock.Right);
         _imageHintText = new TextBlock { Text = "Drag anywhere on the image to draw a redaction box · Right-click any box to remove it", VerticalAlignment = VerticalAlignment.Center, FontSize = 11.6 };
         _imageHintText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
-        imgBar.Children.Add(imgClearBtn); imgBar.Children.Add(imgUndoBtn); imgBar.Children.Add(_imageHintText);
+        // A scan as one picture file with several pages
+        _imagePageText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 11.6, FontWeight = FontWeights.SemiBold, Margin = new Thickness(8, 0, 8, 0) };
+        _imagePageText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInkBrush");
+        _imagePageBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 12, 0) };
+        _imagePageBar.Children.Add(DialogChrome.SmallButton("◀ Page", (_, _) => ShowImagePage(_imagePage - 1)).OnlyWhen(() => _imagePage > 0));
+        _imagePageBar.Children.Add(_imagePageText);
+        _imagePageBar.Children.Add(DialogChrome.SmallButton("Page ▶", (_, _) => ShowImagePage(_imagePage + 1)).OnlyWhen(() => _imagePage < _imagePages.Count - 1));
+        DockPanel.SetDock(_imagePageBar, Dock.Left);
+        imgBar.Children.Add(imgClearBtn); imgBar.Children.Add(imgUndoBtn); imgBar.Children.Add(_imagePageBar); imgBar.Children.Add(_imageHintText);
         Grid.SetRow(imgBar, 0);
         _imageHost.Children.Add(imgBar);
 
         var imgScroll = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         _imageCanvas = new Canvas { Cursor = Cursors.Cross, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-        _imageDisplay = new Image { Stretch = Stretch.None };
+        _imageDisplay = new Image { Stretch = Stretch.Fill };
         _imageCanvas.Children.Add(_imageDisplay);
         _imageCanvas.MouseLeftButtonDown += ImageCanvas_MouseDown;
         _imageCanvas.MouseMove += ImageCanvas_MouseMove;
         _imageCanvas.MouseLeftButtonUp += ImageCanvas_MouseUp;
         imgScroll.Content = _imageCanvas;
+        _imageScroll = imgScroll;
+        imgScroll.SizeChanged += (_, _) => FitImage();
         Grid.SetRow(imgScroll, 1);
         _imageHost.Children.Add(imgScroll);
         stageHost.Children.Add(_imageHost);
@@ -2366,7 +2382,7 @@ public sealed class BulkRedactReviewWindow : FluentWindow
         _progressLabel.Text = $"Reviewed: {rev}/{Words.N(_plan.Files.Count, "file")} · {Words.N(_plan.Files.Sum(f => f.ActiveRedactionCount), "active redaction")}";
         _prevBtn.IsEnabled = _currentIndex > 0;
         _nextBtn.IsEnabled = _currentIndex >= 0 && _currentIndex < _plan.Files.Count - 1;
-        _saveNextBtn.Content = (_currentIndex >= _plan.Files.Count - 1) ? "Save & Mark Done ✓" : "Save & Next ▶";
+        _saveNextBtn.Content = (_currentIndex >= _plan.Files.Count - 1 && _imagePage >= _imagePages.Count - 1) ? "Save & Mark Done ✓" : "Save & Next ▶";
     }
 
     private void SaveCurrentFileEdits()
@@ -2374,7 +2390,13 @@ public sealed class BulkRedactReviewWindow : FluentWindow
         if (_currentIndex < 0 || _currentIndex >= _plan.Files.Count) return;
         BulkRedactionFileItem item = _plan.Files[_currentIndex];
         if (item.FileKind == "PDF" && _activePdfEngine is not null) { item.EditedPdfRegions = _pdfView.GetPendingRedactionsSnapshot(); item.Reviewed = true; }
-        else if (item.FileKind == "Image") { item.EditedImageRegions = [.. _activeImageRects]; item.Reviewed = true; }
+        else if (item.FileKind == "Image")
+        {
+            // A picture that could not be shown was not checked, and neither was one with a page that nobody has seen
+            if (_imagePages.Count == 0) return;
+            item.EditedImageRegions[_imagePage] = [.. _activeImageRects];
+            item.Reviewed = item.EditedImageRegions.Count == _imagePages.Count;
+        }
         else item.Reviewed = true;
     }
 
@@ -2382,7 +2404,35 @@ public sealed class BulkRedactReviewWindow : FluentWindow
     {
         SaveCurrentFileEdits();
         RefreshDropdownLabels();
-        if (_currentIndex < _plan.Files.Count - 1) SelectFile(_currentIndex + 1);
+        if (_imageHost.Visibility == Visibility.Visible && _imagePage < _imagePages.Count - 1) ShowImagePage(_imagePage + 1);
+        else if (_currentIndex < _plan.Files.Count - 1) SelectFile(_currentIndex + 1);
+    }
+
+    private void ShowImagePage(int page)
+    {
+        if (page < 0 || page >= _imagePages.Count) return;
+        if (page != _imagePage) SaveCurrentFileEdits();
+        _imagePage = page;
+        BitmapSource bmp = _imagePages[page];
+        _activeImgW = bmp.PixelWidth; _activeImgH = bmp.PixelHeight;
+        // One point of the picture is one unit, whatever resolution the file names: the boxes are counted in its points
+        _imageDisplay.Source = bmp; _imageDisplay.Width = _activeImgW; _imageDisplay.Height = _activeImgH;
+        _imageCanvas.Width = _activeImgW; _imageCanvas.Height = _activeImgH;
+        _activeImageRects = _plan.Files[_currentIndex].GetEffectiveImageRegions(page);
+        _selectedImageRectIndex = -1;
+        _imagePageBar.Visibility = _imagePages.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        _imagePageText.Text = $"{page + 1} of {_imagePages.Count}";
+        FitImage();
+        RedrawImageBoxes();
+        RefreshDropdownLabels();
+    }
+
+    /// <summary>A large scan is made as wide as the window; a small picture keeps its size.</summary>
+    private void FitImage()
+    {
+        if (_activeImgW <= 0 || _imageScroll.ActualWidth < 60) return;
+        double fit = Math.Min(1, (_imageScroll.ActualWidth - 24) / _activeImgW);
+        _imageCanvas.LayoutTransform = new ScaleTransform(fit, fit);
     }
 
     private void SelectFile(int index)
@@ -2402,6 +2452,7 @@ public sealed class BulkRedactReviewWindow : FluentWindow
         _pdfView.LoadDocument(null);
         _activePdfEngine?.Dispose();
         _activePdfEngine = null;
+        _imagePages = [];
 
         try
         {
@@ -2418,13 +2469,9 @@ public sealed class BulkRedactReviewWindow : FluentWindow
             else if (item.FileKind == "Image")
             {
                 List<BitmapSource> frames = MultiFormatRedactor.LoadOrientedFramesFromBytes(item.SourceBytes);
-                BitmapSource bmp = frames.Count > 0 ? frames[0] : MultiFormatRedactor.LoadBitmapFromBytes(item.SourceBytes);
-                _activeImgW = bmp.PixelWidth; _activeImgH = bmp.PixelHeight;
-                _imageDisplay.Source = bmp;
-                _imageCanvas.Width = _activeImgW; _imageCanvas.Height = _activeImgH;
-                _activeImageRects = item.GetEffectiveImageRegions();
-                _selectedImageRectIndex = -1;
-                RedrawImageBoxes();
+                _imagePages = frames.Count > 0 ? frames : [MultiFormatRedactor.LoadBitmapFromBytes(item.SourceBytes)];
+                _imagePage = 0;
+                ShowImagePage(0);
                 _imageHost.Visibility = Visibility.Visible;
             }
             else if (item.FileKind is "Word" or "Excel" or "Text")
@@ -2436,7 +2483,7 @@ public sealed class BulkRedactReviewWindow : FluentWindow
             }
             else
             {
-                _binaryInfoText.Text = $"{item.RelativePath}\n\nNon-document file ({item.SourceBytes.Length / 1024.0:0.0} KB) — copied unchanged into the redacted archive.";
+                _binaryInfoText.Text = $"{item.RelativePath}\n\nThis kind of file ({item.SourceBytes.Length / 1024.0:0.0} KB) cannot be searched, so it is not put into the redacted archive.";
                 _binaryHost.Visibility = Visibility.Visible;
             }
         }
@@ -2498,12 +2545,12 @@ public sealed class BulkRedactReviewWindow : FluentWindow
             Canvas.SetLeft(box, x); Canvas.SetTop(box, y);
             _imageCanvas.Children.Add(box);
         }
-        _imageHintText.Text = $"{_activeImageRects.Count} redaction box(es) · Drag to draw new box · Click + Del or right-click any box to remove";
+        _imageHintText.Text = $"{_activeImageRects.Count} {(_activeImageRects.Count == 1 ? "box" : "boxes")} · Drag to draw a new box · Click + Del or right-click any box to remove";
     }
 
     private void ImageCanvas_MouseDown(object sender, MouseButtonEventArgs e)
     {
-        _imgDragging = true; _imgDragStart = e.GetPosition(_imageCanvas);
+        _imgDragging = true; _imgDragStart = e.At(_imageCanvas);
         _imgRubberBand = new Rectangle { Stroke = new SolidColorBrush(Color.FromRgb(224, 79, 91)), StrokeThickness = 1.6, Fill = new SolidColorBrush(Color.FromArgb(90, 224, 79, 91)), IsHitTestVisible = false };
         Canvas.SetLeft(_imgRubberBand, _imgDragStart.X); Canvas.SetTop(_imgRubberBand, _imgDragStart.Y);
         _imageCanvas.Children.Add(_imgRubberBand);
@@ -2513,7 +2560,7 @@ public sealed class BulkRedactReviewWindow : FluentWindow
     private void ImageCanvas_MouseMove(object sender, MouseEventArgs e)
     {
         if (!_imgDragging || _imgRubberBand is null) return;
-        Point cur = e.GetPosition(_imageCanvas);
+        Point cur = e.At(_imageCanvas);
         double x = Math.Max(0, Math.Min(_imgDragStart.X, cur.X));
         double y = Math.Max(0, Math.Min(_imgDragStart.Y, cur.Y));
         Canvas.SetLeft(_imgRubberBand, x); Canvas.SetTop(_imgRubberBand, y);
@@ -2558,7 +2605,7 @@ public sealed class BulkRedactReviewWindow : FluentWindow
         SaveCurrentFileEdits();
         var sfd = new SaveFileDialog { Title = "Save Redacted ZIP", Filter = "ZIP Archive (*.zip)|*.zip", FileName = "ClientFiles_Redacted.zip" };
         DialogPathMemory.ApplySaveDirectory(sfd);
-        if (sfd.ShowDialog(this) != true) return;
+        if (Outside.Choose(sfd, this) != true) return;
         string? mapPath = _mode == BulkRedactionMode.ReversiblePlaceholders ? Path.ChangeExtension(sfd.FileName, ".restore_key.json") : null;
         _exportBtn.IsEnabled = false;
         try
@@ -2566,7 +2613,7 @@ public sealed class BulkRedactReviewWindow : FluentWindow
             var prog = new Progress<string>(m => { if (!_isClosed) _progressLabel.Text = m; });
             BulkRedactionResult res = await MultiFormatRedactor.ApplyRedactionsToZipAsync(_plan, _mode, sfd.FileName, mapPath, prog, _reviewCts.Token, _scrubFilenames);
             if (_isClosed) return;
-            MessageBox.Show(this, $"Exported {res.RedactedFiles}/{Words.N(res.TotalFiles, "file")} ({res.TotalRedactions} redactions) to:\n{res.OutputZipPath}", "Bulk Redaction Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, $"Exported {res.RedactedFiles}/{Words.N(res.TotalFiles, "file")} ({res.TotalRedactions} redactions) to:\n{res.OutputZipPath}{res.Remarks}", res.Headline, MessageBoxButton.OK, res.Icon);
             DialogResult = true;
         }
         catch (OperationCanceledException) { /* Cancelled or superseded: nothing to report */ }

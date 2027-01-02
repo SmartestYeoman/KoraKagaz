@@ -69,7 +69,7 @@ public partial class MainWindow
             Filter = "All files KoraKagaz can use|*.pdf;*.docx;*.xlsx;*.pptx;*.html;*.htm;*.md;*.csv;*.txt;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.zip|PDF|*.pdf|All files|*.*"
         };
         DialogPathMemory.ApplyOpenDirectory(pick);
-        if (pick.ShowDialog(this) != true || pick.FileNames.Length == 0) return;
+        if (Outside.Choose(pick, this) != true || pick.FileNames.Length == 0) return;
         DialogPathMemory.RememberOpenPath(pick.FileNames[0]);
         ShowChosenFiles(pick.FileNames);
     }

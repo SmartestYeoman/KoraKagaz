@@ -5,7 +5,6 @@ using System.Windows.Media;
 using Wpf.Ui.Controls;
 using Button = System.Windows.Controls.Button;
 using Grid = System.Windows.Controls.Grid;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using TextBlock = System.Windows.Controls.TextBlock;
@@ -141,6 +140,9 @@ public sealed class WindowsIntegrationDialog : FluentWindow
     private readonly Button _regBtn;
     private readonly Button _unregBtn;
 
+    internal static readonly (string Browser, string Address)[] BrowserPdfSettings =
+        [("Chrome", "chrome://settings/content/pdfDocuments"), ("Edge", "edge://settings/content/pdfDocuments")];
+
     public WindowsIntegrationDialog()
     {
         var shell = DialogChrome.CreateStudioShell(this, "Open PDFs with KoraKagaz", 540, null, resizable: false, iconKey: "windows");
@@ -150,16 +152,6 @@ public sealed class WindowsIntegrationDialog : FluentWindow
         _statusText = new TextBlock { FontSize = 12.2, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
         _statusText.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInkBrush");
         sp.Children.Add(_statusText);
-
-        var desc = new TextBlock
-        {
-            Text = "Chrome and Edge show PDFs themselves. To get them here instead, turn on \"Download PDFs\" in the browser settings under Site settings, PDF documents.",
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 12)
-        };
-        desc.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
-        sp.Children.Add(desc);
 
         var row = new WrapPanel();
         _regBtn = DialogChrome.PrimaryButton("Add to Windows", (_, _) => { WindowsShellRegistrar.RegisterCurrentUser(); Sync(); }, isDefault: false);
@@ -174,6 +166,34 @@ public sealed class WindowsIntegrationDialog : FluentWindow
         defBtn.Margin = new Thickness(0, 0, 0, 6);
         row.Children.Add(_regBtn); row.Children.Add(_unregBtn); row.Children.Add(defBtn);
         sp.Children.Add(row);
+
+        sp.Children.Add(DialogChrome.Eyebrow("PDFs you click in the browser", 12, 6));
+        var browsers = new TextBlock
+        {
+            Text = "Browsers show PDFs themselves, whatever Windows is set to. To get them here: copy the address, paste it into the address bar of the browser and choose the setting to download PDFs. A click on a downloaded PDF then opens it here.",
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        browsers.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
+        sp.Children.Add(browsers);
+        var copyRow = new WrapPanel();
+        var copied = new TextBlock { FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 6) };
+        copied.SetResourceReference(TextBlock.ForegroundProperty, "KoraKagazInk2Brush");
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(copied, System.Windows.Automation.AutomationLiveSetting.Polite);
+        foreach (var (browser, address) in BrowserPdfSettings)
+        {
+            Button copy = DialogChrome.SecondaryButton($"Copy for {browser}", (_, _) =>
+            {
+                try { Outside.Copy(address); copied.Text = $"Copied. Paste it into {browser}."; }
+                catch (Exception ex) { AppLogger.Warn("Shell", "Address could not be copied", ex.Message); copied.Text = $"Could not copy. Type this in {browser}: {address}"; }
+            });
+            copy.ToolTip = address;
+            copy.Margin = new Thickness(0, 0, 8, 6);
+            copyRow.Children.Add(copy);
+        }
+        copyRow.Children.Add(copied);
+        sp.Children.Add(copyRow);
 
         shell.Workspace.Children.Add(DialogChrome.CreateFocusedSheetBody(sp));
         var closeBtn = DialogChrome.PrimaryButton("Done", (_, _) => DialogResult = true);
@@ -265,15 +285,9 @@ public sealed class AppUpdateDialog : FluentWindow
         _skipBtn.IsEnabled = false;
         _installBtn = DialogChrome.PrimaryButton("Download & Install", async (_, _) => await RunInstallAsync(), isDefault: false);
         _installBtn.IsEnabled = false;
-        _closeBtn = DialogChrome.SecondaryButton("Close", (_, _) =>
-        {
-            if (_isDownloading)
-            {
-                _dlCts?.Cancel();
-                return;
-            }
-            DialogResult = true;
-        }, isCancel: true);
+        _closeBtn = DialogChrome.SecondaryButton("Close", (_, _) => { if (!_isDownloading) DialogResult = true; }, isCancel: true);
+        // A button with "isCancel" closes the window whatever its click did, as Escape and the cross do. While something is downloaded, all three only stop that
+        Closing += (_, e) => { if (_isDownloading) { e.Cancel = true; _dlCts?.Cancel(); } };
         shell.SetFooter([_checkBtn, _releasePageBtn, _skipBtn], [_closeBtn, _installBtn]);
 
         ApplyResult(_result);
@@ -287,11 +301,12 @@ public sealed class AppUpdateDialog : FluentWindow
         _result = r;
         _headline.Text = r.IsUpdateAvailable && r.LatestRelease is not null
             ? $"Update Available: v{r.LatestRelease.Version}"
+            : r.ErrorMessage is not null ? $"Not checked (you have v{AppUpdaterService.CurrentVersion})"
             : $"You're up to date (v{AppUpdaterService.CurrentVersion})";
         _subStatus.Text = r.StatusMessage;
         _changelogBox.Text = r.NewerReleases.Count > 0
             ? AppUpdaterService.BuildCombinedChangelog(r.NewerReleases)
-            : (r.LatestRelease?.Changelog ?? "No newer releases found.");
+            : (r.LatestRelease?.Changelog ?? (r.ErrorMessage is null ? "No newer releases found." : ""));
         _installBtn.IsEnabled = r.IsUpdateAvailable && !string.IsNullOrWhiteSpace(r.LatestRelease?.DownloadUrl);
         _releasePageBtn.IsEnabled = !string.IsNullOrWhiteSpace(r.LatestRelease?.ReleasePageUrl);
         _skipBtn.IsEnabled = r.IsUpdateAvailable && r.LatestRelease is not null;
@@ -353,6 +368,7 @@ public sealed class AppUpdateDialog : FluentWindow
                 }
             });
             string pkg = await AppUpdaterService.DownloadAndVerifyInstallerAsync(rel, prog, _dlCts.Token);
+            _isDownloading = false;
             if (AppUpdaterService.LaunchDownloadedPackage(pkg, rel.Sha256))
                 Application.Current?.Shutdown();
         }
@@ -400,9 +416,10 @@ public sealed class EnginesAndDependenciesDialog : FluentWindow
         shell.Workspace.Children.Add(DialogChrome.CreateFocusedSheetBody(grid));
 
         _checkBtn = DialogChrome.SecondaryButton("Check Again", async (_, _) => await RefreshAsync(allowOnline: !PdfSignatureService.StrictOfflineRevocation));
-        _fixBtn = DialogChrome.SecondaryButton("Repair", async (_, _) => await RepairAsync());
+        _fixBtn = DialogChrome.SecondaryButton("Install", async (_, _) => await InstallAsync());
         var closeBtn = DialogChrome.PrimaryButton("Close", (_, _) => DialogResult = true);
         shell.SetFooter([_checkBtn, _fixBtn], [closeBtn]);
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(_summaryText, System.Windows.Automation.AutomationLiveSetting.Polite);
 
         RenderReport(initialReport ?? DependencyUpdaterService.InspectLocal());
     }
@@ -430,10 +447,21 @@ public sealed class EnginesAndDependenciesDialog : FluentWindow
         _ => "Word, Excel, forms and passwords.",
     };
 
-    private void RenderReport(DependencyCheckReport rep)
+    private static string PlainStatus(DependencyStatusKind status) => status switch
     {
-        _summaryText.Text = rep.HasRequiredIssue ? "One or more parts need attention." : "All parts are in order.";
-        _fixBtn.IsEnabled = rep.HasAnyUpdate || rep.HasRequiredIssue;
+        DependencyStatusKind.Ready => "Ready",
+        DependencyStatusKind.UpdateAvailable => "Update available",
+        DependencyStatusKind.OutdatedRequired => "Too old",
+        DependencyStatusKind.MissingRequired => "Missing",
+        _ => "Not installed",
+    };
+
+    private void RenderReport(DependencyCheckReport rep, string? happened = null)
+    {
+        _summaryText.Text = happened is null ? rep.Summary : happened;
+        DependencyItem? toInstall = rep.Items.FirstOrDefault(i => i.CanInstallOrUpdate);   // what belongs to the app itself comes back only by installing the app again
+        _fixBtn.Content = toInstall?.ActionLabel ?? "Install";
+        _fixBtn.IsEnabled = toInstall is not null;
         _itemsHost.Children.Clear();
 
         foreach (DependencyItem it in rep.Items)
@@ -442,7 +470,7 @@ public sealed class EnginesAndDependenciesDialog : FluentWindow
                            : it.Status is DependencyStatusKind.MissingRequired or DependencyStatusKind.OutdatedRequired ? "accent"
                            : "warn";
             var dock = new DockPanel();
-            var chip = DialogChrome.Chip(it.Status.ToString(), variant);
+            var chip = DialogChrome.Chip(PlainStatus(it.Status), variant);
             DockPanel.SetDock(chip, Dock.Right);
             dock.Children.Add(chip);
 
@@ -463,22 +491,32 @@ public sealed class EnginesAndDependenciesDialog : FluentWindow
     }
 
     private async Task RefreshAsync(bool allowOnline)
-    {
-        _checkBtn.IsEnabled = false;
-        try { RenderReport(await DependencyUpdaterService.CheckForUpdatesAsync(allowOnline)); }
-        finally { _checkBtn.IsEnabled = true; }
-    }
-
-    private async Task RepairAsync()
-    {
-        _fixBtn.IsEnabled = false;
-        try
+        => await WorkAsync(allowOnline ? "Looking for newer versions..." : "Checking the parts on this PC...", async () =>
         {
-            var (_, msg, refreshed) = await DependencyUpdaterService.InstallOrUpdateAllDependenciesAsync();
-            RenderReport(refreshed);
-            MessageBox.Show(this, msg, "Dependencies", MessageBoxButton.OK, MessageBoxImage.Information);
+            DependencyCheckReport rep = await DependencyUpdaterService.CheckForUpdatesAsync(allowOnline);
+            RenderReport(rep, allowOnline ? null : rep.Summary + " Newer versions were not looked for, because Strict offline mode is on.");
+        });
+
+    private async Task InstallAsync()
+        => await WorkAsync("Follow the window of the installer. Windows asks for your permission.", async () =>
+        {
+            DependencyUpdaterService.RuntimeSetupResult result = await DependencyUpdaterService.InstallRuntimeAsync();
+            RenderReport(DependencyUpdaterService.InspectLocal(), result.Message);
+        });
+
+    private async Task WorkAsync(string doing, Func<Task> work)
+    {
+        bool canFix = _fixBtn.IsEnabled;
+        _checkBtn.IsEnabled = _fixBtn.IsEnabled = false;
+        _summaryText.Text = doing;
+        try { await work(); }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Updater", "Parts of the app: the check or the installation failed", ex.Message);
+            _summaryText.Text = ex.Plain();
+            _fixBtn.IsEnabled = canFix;
         }
-        finally { _fixBtn.IsEnabled = true; }
+        finally { _checkBtn.IsEnabled = true; }
     }
 }
 

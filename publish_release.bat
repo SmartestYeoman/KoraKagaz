@@ -17,7 +17,7 @@ if errorlevel 1 (
 set "OUT_DIR=%~dp0dist\KoraKagaz_win-x64"
 
 echo ============================================================================
-echo  KoraKagaz v2.3.0 - Production Release Publish (win-x64 Self-Contained)
+echo  KoraKagaz v2.3.2 - Production Release Publish (win-x64 Self-Contained)
 echo ============================================================================
 echo.
 if exist "%~dp0QA\SelfTest.cs" (

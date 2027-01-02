@@ -342,6 +342,7 @@ public partial class PdfViewControl : UserControl
     private Point _dragStartViewportPt;
     private Point _lastDragViewportPt;
     private int _anchorPage = -1;
+    private (PdfEngine In, int Page, int Char)? _clicked; // the letter of the last click, where Shift+Click begins
     private int _anchorChar = -1;
     private int _activePage = -1;
     private int _activeChar = -1;
@@ -626,7 +627,7 @@ public partial class PdfViewControl : UserControl
         PagesPanel.MouseDown += PagesPanel_MouseDown;
         PagesPanel.MouseUp += PagesPanel_MouseUp;
         PagesPanel.MouseLeave += (_, _) => { ClearStampGhost(); ClearHoveredLink(); HideDscHoverTip(); };
-        PagesPanel.LostMouseCapture += (_, _) => CancelActiveDrag();
+        PagesPanel.LostMouseCapture += (_, _) => { if (Hands.Mouse is null) CancelActiveDrag(); }; // a click of the real mouse does not disturb a test
         PreviewMouseDown += PdfViewControl_PreviewMouseDown;
         IsVisibleChanged += (_, _) => { if (!IsVisible) { ClearHoveredLink(); HideDscHoverTip(); } };
         PageScroller.MouseLeftButtonDown += (_, _) => { if (!_isDraggingSelection) ClearSelection(); };
@@ -689,6 +690,7 @@ public partial class PdfViewControl : UserControl
         ClearDetectedTableReflow(redraw: false);
         CancelSignaturePlacement(resetToolMode: false);
         CancelImagePlacement(resetToolMode: false);
+        if (_toolMode is PdfToolMode.PlaceSignature or PdfToolMode.PlaceImage) SetToolMode(PdfToolMode.Select); // there is nothing left to place
         ClearStampGhost();
         _matches.Clear();
         _activeMatchIndex = -1;
@@ -1301,6 +1303,39 @@ public partial class PdfViewControl : UserControl
         return runTask;
     }
 
+    /// <summary>Where a mark goes once the changes that are still on their way are done.</summary>
+    private sealed class MarkGoal(PdfAnnotInfo mark, PdfRect to, long session)
+    {
+        internal PdfAnnotInfo Mark => mark;
+        internal long Session => session;
+        internal PdfRect To { get { lock (this) return _to; } set { lock (this) _to = value; } }
+        internal bool Waits { get => _waits; set => _waits = value; }
+        private PdfRect _to = to;
+        private volatile bool _waits;
+    }
+    private MarkGoal? _markGoal;
+
+    /// <summary>
+    /// Changes a mark on a page. The file knows marks by number only, and a change that is still on its way can shift the numbers:
+    /// so the mark is looked for again when its turn comes. Otherwise deleting two notes quickly would delete the wrong second one.
+    /// </summary>
+    private Task EnqueueMarkEditAsync(PdfAnnotInfo mark, Func<byte[], string?, int, byte[]> transform, int affectedPageIndex, string actionLabel, string errorTitle,
+        Action? onSuccessUi = null, bool showErrorDialog = true)
+    {
+        bool others = _pendingEditCount > 0;
+        return EnqueuePdfEditAsync((bytes, pwd) => transform(bytes, pwd, others ? NumberNow(bytes, pwd, mark) : mark.AnnotIndex), affectedPageIndex, actionLabel, errorTitle, onSuccessUi, showErrorDialog);
+    }
+
+    /// <exception cref="OperationCanceledException">The change before this one took the mark away.</exception>
+    internal static int NumberNow(byte[] pdf, string? password, PdfAnnotInfo mark)
+    {
+        static double Apart(PdfRect a, PdfRect b) => Math.Abs(a.Left - b.Left) + Math.Abs(a.Top - b.Top) + Math.Abs(a.Right - b.Right) + Math.Abs(a.Bottom - b.Bottom);
+        List<PdfAnnotInfo> there = [.. PdfOperations.ReadAllAnnotations(pdf, password).Where(a => a.PageIndex == mark.PageIndex && a.Kind == mark.Kind)];
+        return (there.Where(a => Apart(a.Rect, mark.Rect) < 1).OrderByDescending(a => a.Contents == mark.Contents).ThenBy(a => Math.Abs(a.AnnotIndex - mark.AnnotIndex)).FirstOrDefault()
+            ?? there.Find(a => a.AnnotIndex == mark.AnnotIndex && a.Contents == mark.Contents)
+            ?? throw new OperationCanceledException()).AnnotIndex;
+    }
+
     private async Task RunQueuedEditAsync(
         long expectedSession,
         Func<byte[], string?, byte[]> transform,
@@ -1339,7 +1374,7 @@ public partial class PdfViewControl : UserControl
         {
             AppLogger.Error("EditQueue", $"{errorTitle} ({actionLabel}) failed", ex);
             if (showErrorDialog)
-                MessageBox.Show($"Could not {actionLabel.ToLowerInvariant()}: {ex.Plain()}", errorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show($"This did not work, the document is as it was: {ex.Plain()}", errorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {
@@ -2209,9 +2244,19 @@ public partial class PdfViewControl : UserControl
 
         if (_selectedAnnot is PdfAnnotInfo sel && sel.PageIndex >= 0 && sel.PageIndex < _engine.PageCount)
         {
-            PdfRect moved = ShiftPdfRectClamped(sel.Rect, dxPt, dyPt, sel.PageIndex);
-            _ = EnqueuePdfEditAsync(
-                (latestBytes, latestPwd) => PdfOperations.MoveOrResizeAnnotation(latestBytes, latestPwd, sel.PageIndex, sel.AnnotIndex, moved),
+            // A change before this one may still be on its way: go on from where it puts the mark, not from where it was
+            MarkGoal? on = _pendingEditCount > 0 && _markGoal is { } g && g.Session == _documentSessionId
+                && (g.Mark.PageIndex, g.Mark.AnnotIndex, g.Mark.Kind) == (sel.PageIndex, sel.AnnotIndex, sel.Kind) ? g : null;
+            PdfRect moved = ShiftPdfRectClamped(on?.To ?? sel.Rect, dxPt, dyPt, sel.PageIndex);
+            if (on is { Waits: true }) { on.To = moved; return true; } // a key that is held down: one change takes all its steps
+            var goal = new MarkGoal(sel, moved, _documentSessionId) { Waits = true };
+            _markGoal = goal;
+            _ = EnqueueMarkEditAsync(sel,
+                (latestBytes, latestPwd, at) =>
+                {
+                    goal.Waits = false;
+                    return PdfOperations.MoveOrResizeAnnotation(latestBytes, latestPwd, sel.PageIndex, at, goal.To);
+                },
                 sel.PageIndex,
                 "Markup nudged",
                 "Move Markup",

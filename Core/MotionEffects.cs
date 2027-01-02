@@ -17,7 +17,6 @@ public static class MotionEffects
     public static bool Enabled => !ReducedMotion && !SuppressForAudit && SystemParameters.ClientAreaAnimation;
 
     private static readonly CubicEase EaseOut = Freeze(new CubicEase { EasingMode = EasingMode.EaseOut });
-    private static readonly SineEase SmoothSine = Freeze(new SineEase { EasingMode = EasingMode.EaseInOut });
     private static readonly QuarticEase RibbonEase = Freeze(new QuarticEase { EasingMode = EasingMode.EaseOut });
 
 
@@ -25,21 +24,6 @@ public static class MotionEffects
     private static readonly Color Vermilion = Color.FromRgb(0xB8, 0x22, 0x32);
 
     private static T Freeze<T>(T obj) where T : Freezable { obj.Freeze(); return obj; }
-
-
-    /// <summary>Snappy, silky 60fps loop (default ~1.15s half-cycle — ~2x livelier than old 2.4s loops).</summary>
-    private static DoubleAnimation SmoothLoop(double from, double to, double seconds, double beginSec = 0, bool autoReverse = true)
-    {
-        var a = new DoubleAnimation(from, to, TimeSpan.FromSeconds(seconds))
-        {
-            BeginTime = TimeSpan.FromSeconds(beginSec),
-            AutoReverse = autoReverse,
-            RepeatBehavior = RepeatBehavior.Forever,
-            EasingFunction = SmoothSine
-        };
-        Timeline.SetDesiredFrameRate(a, 60);
-        return a;
-    }
 
     public static void GlideRibbon(TranslateTransform tx, DependencyProperty axisProp, double to, int durationMs = 95, bool instant = false)
     {
@@ -151,9 +135,13 @@ public static class MotionEffects
     public static void PopUpDock(FrameworkElement element, int durationMs = 105)
         => FadeSlideIn(element, fromY: 10.0, durationMs: durationMs);
 
-    public static void AnimateStripHeight(FrameworkElement strip, bool visible, double expandedHeight = 34.0)
+    /// <summary>What was asked last. A strip that is shown again while it still closes must not be hidden by the end of that.</summary>
+    private static readonly DependencyProperty StripShownProperty = DependencyProperty.RegisterAttached("StripShown", typeof(bool), typeof(MotionEffects), new PropertyMetadata(true));
+
+    public static void AnimateStripHeight(FrameworkElement strip, bool visible, double expandedHeight = 34.0, bool instant = false)
     {
-        if (!Enabled)
+        strip.SetValue(StripShownProperty, visible);
+        if (instant || !Enabled)
         {
             strip.BeginAnimation(FrameworkElement.HeightProperty, null);
             strip.BeginAnimation(UIElement.OpacityProperty, null);
@@ -180,7 +168,7 @@ public static class MotionEffects
             var hAnim = new DoubleAnimation(strip.ActualHeight > 0 ? strip.ActualHeight : expandedHeight, 0, dur) { EasingFunction = EaseOut };
             var oAnim = new DoubleAnimation(strip.Opacity, 0, dur) { EasingFunction = EaseOut };
             Timeline.SetDesiredFrameRate(hAnim, 60); Timeline.SetDesiredFrameRate(oAnim, 60);
-            hAnim.Completed += (_, _) => strip.Visibility = Visibility.Collapsed;
+            hAnim.Completed += (_, _) => { if (!(bool)strip.GetValue(StripShownProperty)) strip.Visibility = Visibility.Collapsed; };
             strip.BeginAnimation(FrameworkElement.HeightProperty, hAnim);
             strip.BeginAnimation(UIElement.OpacityProperty, oAnim);
         }

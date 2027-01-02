@@ -35,16 +35,23 @@ public sealed class BulkRedactionFileItem
     public required byte[] SourceBytes { get; init; }
     public List<BulkRedactionMatch> Matches { get; } = [];
     public List<RedactionRegion>? EditedPdfRegions { get; set; }
-    public List<PdfRect>? EditedImageRegions { get; set; }
+    /// <summary>The boxes of each page of a picture file (a scan as TIFF has several) that somebody looked at, as they left them.</summary>
+    public Dictionary<int, List<PdfRect>> EditedImageRegions { get; } = [];
     public List<string> CustomExtraTerms { get; } = [];
     public bool Reviewed { get; set; }
     public string? Warning { get; set; }
     public List<int> FailedOcrPages { get; } = [];
+    /// <summary>Pictures and files laid into this document, by their place in it. Their finds stand in <see cref="Matches"/> too.</summary>
+    internal List<(string Entry, BulkRedactionFileItem Item)> Inside { get; } = [];
+    /// <summary>A PDF with digital signatures. Its clean copy has none.</summary>
+    internal bool Signed { get; set; }
+    /// <summary>What was read in a picture, so that a name found in another file can be looked for in it.</summary>
+    internal List<(PdfPageSize Size, OcrPageResult Read)> Pages { get; } = [];
 
     public int ActiveRedactionCount => FileKind switch
     {
         "PDF" when EditedPdfRegions is not null => EditedPdfRegions.Count,
-        "Image" when EditedImageRegions is not null => EditedImageRegions.Count,
+        "Image" => EditedImageRegions.Values.Sum(r => r.Count) + Matches.Count(m => m.Selected && !EditedImageRegions.ContainsKey(m.PageIndex)),
         _ => Matches.Count(m => m.Selected) + CustomExtraTerms.Count
     };
 
@@ -58,14 +65,8 @@ public sealed class BulkRedactionFileItem
         return list;
     }
 
-    public List<PdfRect> GetEffectiveImageRegions()
-    {
-        if (EditedImageRegions is not null) return [.. EditedImageRegions];
-        var list = new List<PdfRect>();
-        foreach (BulkRedactionMatch m in Matches.Where(x => x.Selected))
-            list.AddRange(m.PdfRects);
-        return list;
-    }
+    public List<PdfRect> GetEffectiveImageRegions(int page) => EditedImageRegions.TryGetValue(page, out List<PdfRect>? edited) ? [.. edited]
+        : [.. Matches.Where(m => m.Selected && m.PageIndex == page).SelectMany(m => m.PdfRects)];
 }
 
 public sealed record BulkRedactionPlan(List<BulkRedactionFileItem> Files, PiiScanOptions Options);
@@ -78,13 +79,19 @@ public sealed record BulkRedactionResult(
     string? RestoreMapPath,
     int PlaceholderCount,
     List<string> Warnings,
-    List<string>? ExcludedFiles = null);
+    List<string>? ExcludedFiles = null)
+{
+    /// <summary>What was left out or changed beyond the redaction, for the window that says it is done. Empty when there is nothing to say.</summary>
+    internal string Remarks => Warnings.Count == 0 ? "" : $"\n\nPlease note:\n• {string.Join("\n• ", Warnings.Take(15))}{(Warnings.Count > 15 ? $"\n• and {Warnings.Count - 15} more" : "")}";
+    internal string Headline => ExcludedFiles is { Count: > 0 } ? "Bulk Redaction Finished — Files Excluded" : "Bulk Redaction Complete";
+    internal System.Windows.MessageBoxImage Icon => ExcludedFiles is { Count: > 0 } ? System.Windows.MessageBoxImage.Warning : System.Windows.MessageBoxImage.Information;
+}
 
-public static class MultiFormatRedactor
+public static partial class MultiFormatRedactor
 {
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly HashSet<string> ImageExts = new(StringComparer.OrdinalIgnoreCase)
-        { ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp" };
+        { ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif" };
 
     public static string ClassifyFileKind(string path)
     {
@@ -205,27 +212,7 @@ public static class MultiFormatRedactor
             progress?.Report($"Scanning {i + 1}/{items.Count}: {item.RelativePath}...");
             try
             {
-                switch (item.FileKind)
-                {
-                    case "PDF":
-                        await ScanPdfItemAsync(item, options, ct).ConfigureAwait(false);
-                        break;
-                    case "Word":
-                        ScanDocxItem(item, options);
-                        break;
-                    case "Excel":
-                        ScanXlsxItem(item, options);
-                        break;
-                    case "Image":
-                        await ScanImageItemAsync(item, options, ct).ConfigureAwait(false);
-                        break;
-                    case "Text":
-                        ScanTextItem(item, options);
-                        break;
-                    default:
-                        item.Warning = "Unsupported format — excluded from clean ZIP by default";
-                        break;
-                }
+                await ScanItemAsync(item, options, depth: 0, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -242,9 +229,37 @@ public static class MultiFormatRedactor
         return new BulkRedactionPlan(items, options);
     }
 
+    private static async Task ScanItemAsync(BulkRedactionFileItem item, PiiScanOptions options, int depth, CancellationToken ct)
+    {
+        switch (item.FileKind)
+        {
+            case "PDF":
+                await ScanPdfItemAsync(item, options, ct).ConfigureAwait(false);
+                break;
+            case "Word":
+                ScanDocxItem(item, options);
+                await ScanInsideAsync(item, options, depth, ct).ConfigureAwait(false);
+                break;
+            case "Excel":
+                ScanXlsxItem(item, options);
+                await ScanInsideAsync(item, options, depth, ct).ConfigureAwait(false);
+                break;
+            case "Image":
+                await ScanImageItemAsync(item, options, ct).ConfigureAwait(false);
+                break;
+            case "Text":
+                ScanTextItem(item, options);
+                break;
+            default:
+                item.Warning = "Unsupported format — excluded from clean ZIP by default";
+                break;
+        }
+    }
+
     private static async Task ScanPdfItemAsync(BulkRedactionFileItem item, PiiScanOptions options, CancellationToken ct)
     {
         using var eng = PdfEngine.OpenBytes(item.SourceBytes, item.RelativePath, Path.GetFileName(item.RelativePath));
+        item.Signed = eng.SignatureCount > 0;
         (List<PiiCandidate> hits, _) = await PdfRedaction.ScanForPiiAsync(eng, options, progress: null, ct, failedOcrPages: item.FailedOcrPages).ConfigureAwait(false);
         if (item.FailedOcrPages.Count > 0)
             item.Warning = $"OCR failed on page {string.Join(", ", item.FailedOcrPages)} — unverified scan";
@@ -274,7 +289,8 @@ public static class MultiFormatRedactor
         {
             foreach (W.Paragraph p in paras)
             {
-                string txt = p.InnerText;
+                string deleted = string.Concat(p.Descendants<W.DeletedText>().Select(t => t.Text)), codes = string.Concat(p.Descendants<W.FieldCode>().Select(t => t.Text));
+                string txt = $"{string.Concat(p.Descendants<W.Text>().Select(t => t.Text))}\n{deleted}\n{codes}";
                 if (string.IsNullOrWhiteSpace(txt)) continue;
                 foreach (TextPiiMatch m in PdfRedaction.ScanTextForPii(txt, options))
                 {
@@ -367,7 +383,10 @@ public static class MultiFormatRedactor
                     string cellRef = c.CellReference?.Value ?? "Cell";
                     string? rawVal = null;
                     if (c.InlineString is not null)
+                    {
                         rawVal = c.InlineString.InnerText;
+                        Collect(rawVal, cellRef);
+                    }
                     else if (c.DataType?.Value == S.CellValues.SharedString && int.TryParse(c.CellValue?.Text, out int idx) && idx >= 0 && idx < sharedStrings.Count)
                         rawVal = sharedStrings[idx];
                     else if (c.CellValue is not null)
@@ -407,12 +426,12 @@ public static class MultiFormatRedactor
             }
             foreach (S.HeaderFooter hf in wsp.Worksheet.Descendants<S.HeaderFooter>())
             {
-                Collect(hf.OddHeader?.Text, "Header");
-                Collect(hf.OddFooter?.Text, "Footer");
-                Collect(hf.EvenHeader?.Text, "Header");
-                Collect(hf.EvenFooter?.Text, "Footer");
-                Collect(hf.FirstHeader?.Text, "Header");
-                Collect(hf.FirstFooter?.Text, "Footer");
+                Collect(WithoutLayoutSigns(hf.OddHeader?.Text ?? ""), "Header");
+                Collect(WithoutLayoutSigns(hf.OddFooter?.Text ?? ""), "Footer");
+                Collect(WithoutLayoutSigns(hf.EvenHeader?.Text ?? ""), "Header");
+                Collect(WithoutLayoutSigns(hf.EvenFooter?.Text ?? ""), "Footer");
+                Collect(WithoutLayoutSigns(hf.FirstHeader?.Text ?? ""), "Header");
+                Collect(WithoutLayoutSigns(hf.FirstFooter?.Text ?? ""), "Footer");
             }
             foreach (HyperlinkRelationship hr in wsp.HyperlinkRelationships)
                 Collect(hr.Uri.OriginalString, "Hyperlink");
@@ -474,27 +493,7 @@ public static class MultiFormatRedactor
         BitmapDecoder dec = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         foreach (BitmapFrame frame in dec.Frames)
         {
-            BitmapSource cur = frame;
-            try
-            {
-                if (frame.Metadata is BitmapMetadata meta && meta.ContainsQuery("System.Photo.Orientation")
-                    && meta.GetQuery("System.Photo.Orientation") is ushort orient && orient is >= 2 and <= 8)
-                {
-                    Transform? tx = orient switch
-                    {
-                        2 => new ScaleTransform(-1, 1),
-                        3 => new RotateTransform(180),
-                        4 => new ScaleTransform(1, -1),
-                        5 => new TransformGroup { Children = { new RotateTransform(90), new ScaleTransform(-1, 1) } },
-                        6 => new RotateTransform(90),
-                        7 => new TransformGroup { Children = { new RotateTransform(270), new ScaleTransform(-1, 1) } },
-                        8 => new RotateTransform(270),
-                        _ => null
-                    };
-                    if (tx is not null) cur = new TransformedBitmap(frame, tx);
-                }
-            }
-            catch (Exception ex) { AppLogger.Warn("BulkRedact", "EXIF orientation read skipped", ex.Message); }
+            BitmapSource cur = ImagePdfService.Upright(frame);
             var bgra = new FormatConvertedBitmap(cur, PixelFormats.Bgra32, null, 0);
             bgra.Freeze();
             list.Add(bgra);
@@ -518,6 +517,7 @@ public static class MultiFormatRedactor
                 try
                 {
                     OcrPageResult ocr = await PdfOcrService.RecognizeBitmapAsync(bmp, fi, languageTag: null, ct).ConfigureAwait(false);
+                    item.Pages.Add((sz, ocr));
                     foreach (PiiCandidate c in PdfRedaction.ScanOcrPageResult(fi, sz, ocr, options))
                     {
                         item.Matches.Add(new BulkRedactionMatch
@@ -626,6 +626,8 @@ public static class MultiFormatRedactor
         int redactedFiles = 0;
         int totalRedactions = 0;
         var warnings = new List<string>();
+        var unsigned = new List<string>();
+        var flat = new List<string>();
         var excludedFiles = new List<string>();
         var usedOutPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -654,7 +656,9 @@ public static class MultiFormatRedactor
                         continue;
                     }
 
-                    if (!string.IsNullOrEmpty(item.Warning) && !item.Reviewed)
+                    // Looking at it helps with a page or a picture. What lies inside a Word or Excel file no preview shows
+                    bool lookedAt = item.Reviewed && item.FileKind is ("PDF" or "Image");
+                    if (!string.IsNullOrEmpty(item.Warning) && !lookedAt)
                     {
                         excludedFiles.Add(item.RelativePath);
                         warnings.Add($"EXCLUDED ({item.Warning}): {item.RelativePath}");
@@ -666,30 +670,25 @@ public static class MultiFormatRedactor
                     string effectiveRelPath = item.RelativePath;
                     bool fileFailed = false;
 
-                    if (effectiveCount > 0 || item.FileKind is "Word" or "Excel")
                     {
                         try
                         {
                             List<RedactionRegion>? pdfRegs = item.FileKind == "PDF" && effectiveCount > 0 ? item.GetEffectivePdfRegions() : null;
-                            outBytes = item.FileKind switch
-                            {
-                                "PDF" when pdfRegs is { Count: > 0 } => await Task.Run(() => RedactPdfRegions(item.SourceBytes, pdfRegs, ct), ct).ConfigureAwait(false),
-                                "Word" => RedactDocxBytes(item.SourceBytes, selected, ResolveReplacement),
-                                "Excel" => RedactXlsxBytes(item.SourceBytes, selected, ResolveReplacement),
-                                "Image" when effectiveCount > 0 => await Task.Run(() => RedactImageRegionsMultiFrame(item.SourceBytes, Path.GetExtension(item.RelativePath), item, out effectiveRelPath), ct).ConfigureAwait(false),
-                                "Text" when selected.Count > 0 => RedactTextBytes(item.SourceBytes, selected, ResolveReplacement),
-                                _ => item.SourceBytes
-                            };
+                            // Found in one file, looked for in all; except what the user ticked off here
+                            HashSet<string> left = item.Matches.Where(m => !m.Selected).Select(m => m.MatchedText).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                            List<string> known = item.FileKind != "PDF" ? [] : [.. selected.Concat(plan.Files.SelectMany(f => f.Matches.Where(m => m.Selected))).Where(m => m.Category != "QR Code").Select(m => m.MatchedText)
+                                .Concat(plan.Files.SelectMany(f => f.CustomExtraTerms)).Select(t => t.Trim()).Where(t => t.Length >= 4 && !left.Contains(t)).Distinct(StringComparer.OrdinalIgnoreCase)];
+                            (outBytes, effectiveRelPath) = await Task.Run(() => (RedactItem(item, selected, known, ResolveReplacement, ct, out string name), name), ct).ConfigureAwait(false);
 
-                            if (item.FileKind == "PDF" && pdfRegs is { Count: > 0 })
+                            if (item.FileKind == "PDF" && (pdfRegs is { Count: > 0 } || known.Count > 0))
                             {
-                                var burnedTerms = selected.Where(m => m.Category != "QR Code").Select(m => m.MatchedText).ToList();
+                                List<string> burnedTerms = [.. selected.Where(m => m.Category != "QR Code").Select(m => m.MatchedText), .. known];
                                 try
                                 {
                                     using var srcEng = PdfEngine.OpenBytes(item.SourceBytes, "bulk_src.pdf", "bulk_src.pdf");
-                                    burnedTerms.AddRange(PdfRedaction.ExtractTextUnderRegions(srcEng, pdfRegs));
+                                    if (pdfRegs is not null) burnedTerms.AddRange(PdfRedaction.ExtractTextUnderRegions(srcEng, pdfRegs));
                                 }
-                                catch (Exception ex) { AppLogger.Warn("BulkRedact", "Manual region leak term extraction skipped", ex.Message); }
+                                catch (Exception ex) { AppLogger.Warn("BulkRedact", "Manual region leak term extraction skipped", ex.Message); LeftOut.Say("The text under the redaction boxes could not be read. It was removed there, but not looked for in the rest of the PDF."); }
                                 List<string> pdfLeaks = await Task.Run(() => PdfRedaction.VerifyRedactedPdfLeaks(outBytes, null, burnedTerms), ct).ConfigureAwait(false);
                                 if (pdfLeaks.Count > 0)
                                     throw new InvalidOperationException($"Post-redaction PDF leak verification failed ({Words.N(pdfLeaks.Count, "term")} still extractable)");
@@ -720,8 +719,15 @@ public static class MultiFormatRedactor
                     ZipArchiveEntry entry = za.CreateEntry(outEntryPath, CompressionLevel.Optimal);
                     using Stream es = entry.Open();
                     await es.WriteAsync(outBytes, ct).ConfigureAwait(false);
+                    if (item.Signed) unsigned.Add(item.RelativePath);
+                    if (item.FileKind == "Excel" && HasPivots(item.SourceBytes)) flat.Add(item.RelativePath);
+                    if (!string.IsNullOrEmpty(item.Warning)) warnings.Add($"In the archive because you looked at it ({item.Warning}): {item.RelativePath}");
                 }
             }
+            if (flat.Count > 0)
+                warnings.Add($"Pivot tables became plain tables, because they keep a hidden copy of their data: {string.Join(", ", flat.Take(5))}{(flat.Count > 5 ? $" and {flat.Count - 5} more" : "")}");
+            if (unsigned.Count > 0)
+                warnings.Add($"Clean copies are changed files, so digital signatures were taken out of {Words.N(unsigned.Count, "file")}: {string.Join(", ", unsigned.Take(5))}{(unsigned.Count > 5 ? $" and {unsigned.Count - 5} more" : "")}");
 
             SafeFile.CommitTempFile(tmpZip, outputZipPath);
         }
@@ -744,29 +750,44 @@ public static class MultiFormatRedactor
         return new BulkRedactionResult(plan.Files.Count, redactedFiles, totalRedactions, outputZipPath, savedMapPath, tokenToValue.Count, warnings, excludedFiles);
     }
 
-    private static byte[] RedactPdfRegions(byte[] pdfBytes, List<RedactionRegion> regions, CancellationToken ct = default)
+    /// <summary>The clean copy of one file. What the file says about itself (who made it, where a photo was taken) goes too, also when nothing was found in it.</summary>
+    /// <param name="known">For a PDF: what is blacked out in any file of the plan. It may stand in a comment here.</param>
+    private static byte[] RedactItem(BulkRedactionFileItem item, List<BulkRedactionMatch> selected, List<string> known, Func<string, string, string> resolver, CancellationToken ct, out string name)
     {
-        if (regions.Count == 0) return pdfBytes;
-        byte[] burned = PdfRedaction.ApplyPermanentRedactions(pdfBytes, password: null, regions, ct: ct);
-        try { return PdfOperations.SanitizeDocument(burned, null, stripMetadata: true, removeBookmarks: true, flattenAnnotations: false); }
-        catch (Exception ex) { AppLogger.Warn("BulkRedact", "Post-redaction metadata sanitize fallback", ex.Message); return burned; }
+        name = item.RelativePath;
+        switch (item.FileKind)
+        {
+            case "PDF":
+                List<RedactionRegion> regions = item.GetEffectivePdfRegions();
+                return regions.Count > 0 || known.Count > 0 ? RedactPdfRegions(item.SourceBytes, regions, known, ct) : PdfOperations.SanitizeDocument(item.SourceBytes, null);
+            case "Word" or "Excel":
+                Dictionary<string, byte[]> parts = CleanInside(item, selected, resolver, ct);
+                byte[] clean = item.FileKind == "Word" ? RedactDocxBytes(item.SourceBytes, selected, resolver) : RedactXlsxBytes(item.SourceBytes, selected, resolver);
+                var pairs = BuildReplacementPairs(selected, resolver);
+                clean = ReplaceInside(clean, pairs, parts, restoring: false, out _);
+                VerifyOpenXmlPackageNoLeaks(clean, pairs, item.FileKind == "Word" ? "Word (.docx)" : "Excel (.xlsx)");
+                return clean;
+            case "Image" when item.ActiveRedactionCount > 0 || Path.GetExtension(item.RelativePath).ToLowerInvariant() is not (".jpg" or ".jpeg" or ".png"):
+                return RedactImageRegionsMultiFrame(item.SourceBytes, Path.GetExtension(item.RelativePath), item, out name);
+            case "Image":
+                return WithoutPhotoDetails(item.SourceBytes);
+            case "Text" when selected.Count > 0:
+                return RedactTextBytes(item.SourceBytes, selected, resolver);
+            default:
+                return item.SourceBytes;
+        }
+    }
+
+    private static byte[] RedactPdfRegions(byte[] pdfBytes, List<RedactionRegion> regions, List<string> known, CancellationToken ct = default)
+    {
+        byte[] burned = PdfRedaction.ApplyPermanentRedactions(pdfBytes, password: null, regions, ct: ct, terms: known);
+        return PdfOperations.SanitizeDocument(burned, null, stripMetadata: true, removeBookmarks: true, flattenAnnotations: false);
     }
 
     private static byte[] RedactImageRegionsMultiFrame(byte[] imgBytes, string ext, BulkRedactionFileItem item, out string outRelPath)
     {
         outRelPath = item.RelativePath;
         List<BitmapSource> frames = LoadOrientedFramesFromBytes(imgBytes);
-        var rectsByFrame = new Dictionary<int, List<PdfRect>>();
-        foreach (BulkRedactionMatch m in item.Matches.Where(x => x.Selected))
-        {
-            if (item.EditedImageRegions is not null && m.PageIndex == 0) continue;
-            if (!rectsByFrame.TryGetValue(m.PageIndex, out var list))
-                rectsByFrame[m.PageIndex] = list = [];
-            list.AddRange(m.PdfRects);
-        }
-        if (item.EditedImageRegions is not null)
-            rectsByFrame[0] = [.. item.EditedImageRegions];
-
         var outFrames = new List<BitmapSource>(frames.Count);
         for (int fi = 0; fi < frames.Count; fi++)
         {
@@ -775,7 +796,7 @@ public static class MultiFormatRedactor
             byte[] pixels = new byte[stride * h];
             bgra.CopyPixels(pixels, stride, 0);
 
-            if (rectsByFrame.TryGetValue(fi, out var rects))
+            if (item.GetEffectiveImageRegions(fi) is { Count: > 0 } rects)
             {
                 foreach (PdfRect r in rects)
                 {
@@ -794,7 +815,7 @@ public static class MultiFormatRedactor
                     }
                 }
             }
-            var outBmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
+            var outBmp = BitmapSource.Create(w, h, bgra.DpiX, bgra.DpiY, PixelFormats.Bgra32, null, pixels, stride);
             outBmp.Freeze();
             outFrames.Add(outBmp);
         }
@@ -808,6 +829,8 @@ public static class MultiFormatRedactor
             enc = new TiffBitmapEncoder { Compression = TiffCompressOption.Zip };
         else if (lowExt == ".bmp")
             enc = new BmpBitmapEncoder();
+        else if (lowExt == ".gif")
+            enc = new GifBitmapEncoder();
         else
         {
             enc = new PngBitmapEncoder();
@@ -817,7 +840,7 @@ public static class MultiFormatRedactor
 
         if (outFrames.Count == 0)
             throw new InvalidDataException("Image contains no decodable frames.");
-        if (enc is TiffBitmapEncoder)
+        if (enc is TiffBitmapEncoder or GifBitmapEncoder)
             foreach (BitmapSource f in outFrames) enc.Frames.Add(BitmapFrame.Create(f));
         else
             enc.Frames.Add(BitmapFrame.Create(outFrames[0]));
@@ -839,7 +862,7 @@ public static class MultiFormatRedactor
         {
             if (string.IsNullOrEmpty(e.Name)) continue;
             string eExt = Path.GetExtension(e.Name).ToLowerInvariant();
-            if (eExt is not (".xml" or ".rels" or ".vml" or ".txt")) continue;
+            if (!TextParts.Contains(eExt)) continue;
             string lowFull = e.FullName.Replace('\\', '/').ToLowerInvariant();
             if (lowFull == "[content_types].xml" || lowFull.Contains("/theme/")
                 || lowFull.EndsWith("/styles.xml", StringComparison.Ordinal) || lowFull.EndsWith("/fonttable.xml", StringComparison.Ordinal)
@@ -848,16 +871,7 @@ public static class MultiFormatRedactor
                 continue;
             using Stream es = e.Open();
             byte[] partBytes = ReadEntryCapped(es, ref acc, 128L * 1024 * 1024);
-            string xmlText = Encoding.UTF8.GetString(partBytes);
-            string decoded = System.Net.WebUtility.HtmlDecode(xmlText);
-            foreach (string term in terms)
-            {
-                if (xmlText.Contains(term, StringComparison.OrdinalIgnoreCase) || decoded.Contains(term, StringComparison.OrdinalIgnoreCase))
-                {
-                    leaks.Add($"{e.FullName} still contains redacted value");
-                    break;
-                }
-            }
+            if (StillThere(partBytes, terms)) leaks.Add($"{e.FullName} still contains redacted value");
             if (leaks.Count >= 5) break;
         }
         if (leaks.Count > 0)
@@ -948,9 +962,7 @@ public static class MultiFormatRedactor
             }
             doc.MainDocumentPart?.Document?.Save();
         }
-        byte[] result = ms.ToArray();
-        VerifyOpenXmlPackageNoLeaks(result, pairs, "Word (.docx)");
-        return result;
+        return ms.ToArray();
     }
 
     private static byte[] RedactXlsxBytes(byte[] xlsxBytes, List<BulkRedactionMatch> selected, Func<string, string, string> resolver)
@@ -971,15 +983,14 @@ public static class MultiFormatRedactor
                 foreach (CustomXmlPart cxp in wb.CustomXmlParts.ToList())
                     wb.DeletePart(cxp);
             }
+            if (wb?.Workbook is not null) WithoutPivots(wb);
             if (wb is not null && pairs.Count > 0)
             {
-                foreach (PivotTableCacheDefinitionPart pcd in wb.PivotTableCacheDefinitionParts.ToList())
-                    wb.DeletePart(pcd);
-
                 if (wb.Workbook?.Sheets is not null)
                 {
                     bool wbDirty = false;
-                    var usedSheetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    // Names that stay are taken from the start: Excel calls a workbook with the same name twice damaged
+                    var usedSheetNames = new HashSet<string>(wb.Workbook.Sheets.Elements<S.Sheet>().Select(s => s.Name?.Value ?? "").Where(n => ApplyPairs(n, pairs) == n), StringComparer.OrdinalIgnoreCase);
                     foreach (S.Sheet sh in wb.Workbook.Sheets.Elements<S.Sheet>())
                     {
                         string? origName = sh.Name?.Value;
@@ -999,10 +1010,6 @@ public static class MultiFormatRedactor
                             }
                             sh.Name = candidate;
                             wbDirty = true;
-                        }
-                        else
-                        {
-                            usedSheetNames.Add(origName);
                         }
                     }
                     if (wb.Workbook.DefinedNames is not null)
@@ -1138,9 +1145,7 @@ public static class MultiFormatRedactor
                 }
             }
         }
-        byte[] result = ms.ToArray();
-        VerifyOpenXmlPackageNoLeaks(result, pairs, "Excel (.xlsx)");
-        return result;
+        return ms.ToArray();
     }
 
     private static byte[] RedactTextBytes(byte[] textBytes, List<BulkRedactionMatch> selected, Func<string, string, string> resolver)
@@ -1218,55 +1223,18 @@ public static class MultiFormatRedactor
         string low = ext.ToLowerInvariant();
         if (low == ".docx")
         {
-            using var ms = new MemoryStream();
-            ms.Write(bytes, 0, bytes.Length);
-            ms.Position = 0;
-            using (var doc = WordprocessingDocument.Open(ms, true))
-            {
-                int hits = 0;
-                if (doc.MainDocumentPart?.Document?.Body is W.Body b) hits += ReplaceInWordParagraphs(b.Descendants<W.Paragraph>(), pairs);
-                if (doc.MainDocumentPart is not null)
-                {
-                    if (ScrubHyperlinkRelationshipsCount(doc.MainDocumentPart, pairs) > 0) hits++;
-                    foreach (HeaderPart hp in doc.MainDocumentPart.HeaderParts)
-                    {
-                        if (ScrubHyperlinkRelationshipsCount(hp, pairs) > 0) hits++;
-                        if (hp.Header is not null && ReplaceInWordParagraphs(hp.Header.Descendants<W.Paragraph>(), pairs) > 0) { hp.Header.Save(); hits++; }
-                    }
-                    foreach (FooterPart fp in doc.MainDocumentPart.FooterParts)
-                    {
-                        if (ScrubHyperlinkRelationshipsCount(fp, pairs) > 0) hits++;
-                        if (fp.Footer is not null && ReplaceInWordParagraphs(fp.Footer.Descendants<W.Paragraph>(), pairs) > 0) { fp.Footer.Save(); hits++; }
-                    }
-                    if (doc.MainDocumentPart.WordprocessingCommentsPart is { } cmtsPart)
-                    {
-                        if (ScrubHyperlinkRelationshipsCount(cmtsPart, pairs) > 0) hits++;
-                        if (cmtsPart.Comments is W.Comments cmts && ReplaceInWordParagraphs(cmts.Descendants<W.Paragraph>(), pairs) > 0) { cmts.Save(); hits++; }
-                    }
-                    if (doc.MainDocumentPart.FootnotesPart is { } fnsPart)
-                    {
-                        if (ScrubHyperlinkRelationshipsCount(fnsPart, pairs) > 0) hits++;
-                        if (fnsPart.Footnotes is W.Footnotes fns && ReplaceInWordParagraphs(fns.Descendants<W.Paragraph>(), pairs) > 0) { fns.Save(); hits++; }
-                    }
-                    if (doc.MainDocumentPart.EndnotesPart is { } ensPart)
-                    {
-                        if (ScrubHyperlinkRelationshipsCount(ensPart, pairs) > 0) hits++;
-                        if (ensPart.Endnotes is W.Endnotes ens && ReplaceInWordParagraphs(ens.Descendants<W.Paragraph>(), pairs) > 0) { ens.Save(); hits++; }
-                    }
-                }
-                if (hits > 0) filesTouched++;
-                doc.MainDocumentPart?.Document?.Save();
-            }
-            return ms.ToArray();
+            byte[] back = RestoreInside(bytes, pairs, out bool any);
+            if (any) filesTouched++;
+            return back;
         }
         if (low == ".xlsx")
         {
             using var ms = new MemoryStream();
             ms.Write(bytes, 0, bytes.Length);
             ms.Position = 0;
+            bool touched = false;
             using (var doc = SpreadsheetDocument.Open(ms, true))
             {
-                bool touched = false;
                 WorkbookPart? wb = doc.WorkbookPart;
                 if (wb?.SharedStringTablePart?.SharedStringTable is S.SharedStringTable sst)
                 {
@@ -1292,7 +1260,7 @@ public static class MultiFormatRedactor
                         bool wbDirty = false;
                         if (wb.Workbook.Sheets is not null)
                         {
-                            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            var usedNames = new HashSet<string>(wb.Workbook.Sheets.Elements<S.Sheet>().Select(s => s.Name?.Value ?? "").Where(n => ApplyPairs(ApplyPairs(n, pairs), sheetPairs) == n), StringComparer.OrdinalIgnoreCase);
                             foreach (S.Sheet sh in wb.Workbook.Sheets.Elements<S.Sheet>())
                             {
                                 string? orig = sh.Name?.Value;
@@ -1313,7 +1281,6 @@ public static class MultiFormatRedactor
                                     sh.Name = cand;
                                     wbDirty = touched = true;
                                 }
-                                else usedNames.Add(orig);
                             }
                         }
                         if (wb.Workbook.DefinedNames is not null)
@@ -1403,9 +1370,10 @@ public static class MultiFormatRedactor
                         }
                     }
                 }
-                if (touched) filesTouched++;
             }
-            return ms.ToArray();
+            byte[] back = RestoreInside(ms.ToArray(), pairs, out bool more);
+            if (touched || more) filesTouched++;
+            return back;
         }
         if (low is ".txt" or ".csv" or ".md" or ".json")
         {
@@ -1492,16 +1460,17 @@ public static class MultiFormatRedactor
 
     private static void StripOpenXmlProperties(OpenXmlPackage pkg)
     {
-        try
-        {
             pkg.PackageProperties.Creator = string.Empty;
             pkg.PackageProperties.LastModifiedBy = string.Empty;
             pkg.PackageProperties.Title = string.Empty;
             pkg.PackageProperties.Subject = string.Empty;
             pkg.PackageProperties.Description = string.Empty;
             pkg.PackageProperties.Keywords = string.Empty;
-        }
-        catch (Exception ex) { AppLogger.Warn("BulkRedact", "OpenXML property strip skipped", ex.Message); }
+            pkg.PackageProperties.Category = string.Empty;
+            pkg.PackageProperties.ContentStatus = string.Empty;
+            // The company, the manager, and the names of the sheets once more
+            if (pkg is WordprocessingDocument { ExtendedFilePropertiesPart: { } w }) pkg.DeletePart(w);
+            if (pkg is SpreadsheetDocument { ExtendedFilePropertiesPart: { } x }) pkg.DeletePart(x);
     }
 
     private static string NormalizeExcelNumericForScan(string raw)
@@ -1573,9 +1542,31 @@ public static class MultiFormatRedactor
                     }
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { AppLogger.Warn("BulkRedact", $"Audit PDF scan skipped on '{item.RelativePath}'", ex.Message); }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("BulkRedact", $"'{item.RelativePath}' could not be searched for what other files contain", ex.Message);
+                    item.Warning ??= NotSearched;
+                }
             }
-            else if (item.FileKind is "Word" or "Excel" or "Text")
+            foreach (BulkRedactionFileItem picture in Pictures(item))
+            {
+                // Where the spelling of the picture's reading differs a little, the search of its own finds it
+                var here = new HashSet<string>(picture.Matches.Select(m => m.MatchedText.Trim()), StringComparer.OrdinalIgnoreCase);
+                List<(string Category, string Term)> missing = [.. termList.Where(t => !here.Contains(t.Term))];
+                var wanted = new PiiScanOptions(false, false, false, false, false, false, false, [.. missing.Select(t => t.Term)], Tan: false, BankPassport: false, ClientNamesAddresses: false, RedactQrCodes: false);
+                for (int f = 0; missing.Count > 0 && f < picture.Pages.Count; f++)
+                    foreach (PiiCandidate c in PdfRedaction.ScanOcrPageResult(f, picture.Pages[f].Size, picture.Pages[f].Read, wanted))
+                    {
+                        var m = new BulkRedactionMatch
+                        {
+                            Selected = true, RelativePath = picture.RelativePath, FileKind = "Image", LocationLabel = "Picture (Cross-File)", PageIndex = f, PdfRects = c.Rects, MatchedText = c.MatchedText,
+                            Category = missing.FirstOrDefault(t => t.Term.Equals(c.MatchedText, StringComparison.OrdinalIgnoreCase)).Category ?? "Keyword"
+                        };
+                        picture.Matches.Add(m);
+                        if (!ReferenceEquals(picture, item)) item.Matches.Add(m);
+                    }
+            }
+            if (item.FileKind is "Word" or "Excel" or "Text")
             {
                 string rawCorpus = ExtractRawSearchableText(item);
                 if (string.IsNullOrEmpty(rawCorpus)) continue;
@@ -1600,11 +1591,17 @@ public static class MultiFormatRedactor
         }
     }
 
+    private static IEnumerable<BulkRedactionFileItem> Pictures(BulkRedactionFileItem item) =>
+        item.FileKind == "Image" ? [item] : item.Inside.SelectMany(i => Pictures(i.Item));
+
+    private const string NotSearched = "could not be searched for what the other files contain";
+
     private static string ExtractRawSearchableText(BulkRedactionFileItem item)
     {
         try
         {
             if (item.FileKind == "Text") return DecodeTextDetectEncoding(item.SourceBytes, out _);
+            string others = string.Join("\n", OtherWords(item.SourceBytes).Select(o => o.Text).Concat(item.Inside.Where(i => i.Item.FileKind is "Word" or "Excel" or "Text").Select(i => ExtractRawSearchableText(i.Item))));
             if (item.FileKind == "Word")
             {
                 using var ms = new MemoryStream(item.SourceBytes, writable: false);
@@ -1628,7 +1625,7 @@ public static class MultiFormatRedactor
                     if (doc.MainDocumentPart.EndnotesPart?.Endnotes is W.Endnotes ens) sb.AppendLine(ens.InnerText);
                     foreach (HyperlinkRelationship hr in doc.MainDocumentPart.HyperlinkRelationships) sb.AppendLine(hr.Uri.OriginalString);
                 }
-                return sb.ToString();
+                return sb.AppendLine(others).ToString();
             }
             if (item.FileKind == "Excel")
             {
@@ -1664,10 +1661,14 @@ public static class MultiFormatRedactor
                         }
                     }
                 }
-                return sb.ToString();
+                return sb.AppendLine(others).ToString();
             }
         }
-        catch (Exception ex) { AppLogger.Warn("BulkRedact", "Text extraction for audit skipped", ex.Message); }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("BulkRedact", $"'{item.RelativePath}' could not be searched for what other files contain", ex.Message);
+            item.Warning ??= NotSearched;
+        }
         return string.Empty;
     }
 
@@ -1882,15 +1883,5 @@ public static class MultiFormatRedactor
         return "(Binary file — copied unchanged)";
     }
 
-    internal static BitmapSource LoadBitmapFromBytes(byte[] bytes)
-    {
-        using var ms = new MemoryStream(bytes);
-        var bi = new BitmapImage();
-        bi.BeginInit();
-        bi.CacheOption = BitmapCacheOption.OnLoad;
-        bi.StreamSource = ms;
-        bi.EndInit();
-        bi.Freeze();
-        return bi;
-    }
+    internal static BitmapSource LoadBitmapFromBytes(byte[] bytes) => ImagePdfService.Upright(bytes);
 }

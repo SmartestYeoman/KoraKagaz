@@ -32,12 +32,14 @@ public sealed class FirstRunSetupDialog : FluentWindow
 
     public bool SelectedDarkTheme { get; private set; }
     /// <summary>Whether the app may look for new versions of itself and of its parts on its own.</summary>
-    public bool SelectedAutoUpdateChecks { get; private set; } = AppUpdaterService.AutoCheckEnabled;
+    public bool SelectedAutoUpdateChecks { get; private set; }
     public string SelectedUserDisplayName => (_nameBox.Text ?? string.Empty).Trim();
 
-    public FirstRunSetupDialog(bool initialDarkTheme = false, string initialDisplayName = "")
+    /// <param name="lookForUpdates">How the switch for updates starts; as it is set now when not given. On at the very first start.</param>
+    public FirstRunSetupDialog(bool initialDarkTheme = false, string initialDisplayName = "", bool? lookForUpdates = null)
     {
         SelectedDarkTheme = initialDarkTheme;
+        SelectedAutoUpdateChecks = lookForUpdates ?? AppUpdaterService.AutoCheckEnabled;
 
         var shell = DialogChrome.CreateStudioShell(
             this,
@@ -109,7 +111,7 @@ public sealed class FirstRunSetupDialog : FluentWindow
         themeLeft.Children.Add(DialogChrome.Eyebrow("1. Light or dark", topMargin: 0, bottomMargin: 3));
         var themeDesc = new TextBlock
         {
-            Text = "You can switch at any time with the button at the lower left.",
+            Text = "You can switch at any time on the home screen.",
             FontSize = 11.5,
             TextWrapping = TextWrapping.Wrap
         };
@@ -185,8 +187,8 @@ public sealed class FirstRunSetupDialog : FluentWindow
 
         // Step 4: nothing is looked up online before this is answered
         var updates = new StackPanel();
-        updates.Children.Add(DialogChrome.Eyebrow("3. Look for updates?", topMargin: 0, bottomMargin: 3));
-        updates.Children.Add(DialogChrome.ToggleSwitchRow("Yes, check for new versions automatically", SelectedAutoUpdateChecks, on => SelectedAutoUpdateChecks = on, out _));
+        updates.Children.Add(DialogChrome.Eyebrow("3. Updates", topMargin: 0, bottomMargin: 3));
+        updates.Children.Add(DialogChrome.ToggleSwitchRow("Tell me when there is a new version", SelectedAutoUpdateChecks, on => SelectedAutoUpdateChecks = on, out _));
         var updatesText = new TextBlock
         {
             Text = "The app then asks GitHub and Microsoft's package list whether there is something newer. Nothing about you or your documents is sent, and nothing is installed without asking. You can change this in Settings at any time.",
@@ -346,18 +348,18 @@ public sealed class WhatsNewSpotlightDialog : FluentWindow
 
         var cards = new (int Row, int Col, string Tag, string Meta, string Title, string Desc, string Cta, string Key)[]
         {
-            (0, 0, "Home", "", "A new home screen",
-                "See your files as pages and continue where you stopped. Hold files over the home screen and choose what to do with them.",
+            (0, 0, "Office to PDF", "", "Charts and diagrams are drawn",
+                "Word, Excel and PowerPoint files now keep their charts, diagrams, text boxes, shapes and slide design when they become a PDF.",
                 "Open Home", "home"),
-            (0, 2, "Tools", "", "Every tool one click away",
-                "All tools are in one list with a plain name and an explanation. The windows that only asked which tool you meant are gone.",
+            (0, 2, "Word and Excel", "", "Exports look like the PDF",
+                "Pale watermarks stay pale, hyphens at the end of a line stay, and headings and typewriter text look as they do in the PDF.",
                 "Find a Tool", "command"),
-            (2, 0, "Signatures", "", "Can you trust this PDF?",
-                "A signed PDF shows at the top who signed it and whether it was changed. The app goes online only when you ask it to check.",
+            (2, 0, "Redaction", "", "Looks in more places",
+                "Pivot tables, old signatures and damaged parts of Office files no longer keep private details. Every file left out is named.",
                 "Settings", "settings"),
-            (2, 2, "Reconcile", "", "Two statements side by side",
-                "Compares a bank statement with a ledger entry by entry and shows what is missing or different.",
-                "Reconcile", "reconcile")
+            (2, 2, "Forms and notes", "", "What you type stays in place",
+                "Values reach the right field also in government forms. Bookmarks and notes made by other programs keep their place and look.",
+                "Find a Tool", "command")
         };
 
         var cardBorders = new List<Border>();

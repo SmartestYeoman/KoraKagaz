@@ -994,7 +994,7 @@ public partial class PdfViewControl
         catch (Exception ex)
         {
             AppLogger.Error("QuickSum", "Quick-Sum region tally failed", ex);
-            ShowToast($"Could not add up: {ex.Plain()}");
+            SayFailed("Could not add up", ex);
         }
     }
 
@@ -1021,7 +1021,8 @@ public partial class PdfViewControl
             ShowToast("Draw a frame around a table first");
             return;
         }
-        var dlg = new TableSnipPreviewDialog(_lastTableSnip, _lastTableSnipPageIndex + 1, _engine, _lastTableSnipPageIndex, _lastTableSnipRect)
+        using PdfEngine? upright = _engine.Upright(_lastTableSnipPageIndex, _lastTableSnipRect);
+        var dlg = new TableSnipPreviewDialog(_lastTableSnip, _lastTableSnipPageIndex + 1, upright ?? _engine, upright is null ? _lastTableSnipPageIndex : 0, _lastTableSnipRect)
         {
             Owner = Window.GetWindow(this)
         };
@@ -1263,7 +1264,7 @@ public partial class PdfViewControl
         if (dipR.IsEmpty) { HideAnnotActionBar(); return; }
 
         AnnotSelectedBadge.Text = FormatAnnotKindLabel(annot.Kind);
-        bool isEditable = annot.Kind is PdfAnnotKind.StickyNote or PdfAnnotKind.Typewriter or PdfAnnotKind.Image or PdfAnnotKind.Stamp;
+        bool isEditable = annot.CanBeEdited;
         AnnotEditBtn.Visibility = isEditable ? Visibility.Visible : Visibility.Collapsed;
         AnnotEditBtn.Content = annot.Kind switch
         {
@@ -1277,7 +1278,7 @@ public partial class PdfViewControl
             PdfAnnotKind.Stamp => "Edit stamp text, color or date",
             _ => "Edit text content"
         };
-        AnnotColorPanel.Visibility = annot.Kind == PdfAnnotKind.Image ? Visibility.Collapsed : Visibility.Visible;
+        AnnotColorPanel.Visibility = annot.CanTakeColour ? Visibility.Visible : Visibility.Collapsed;
         if (AnnotEmbedBtn is not null)
             AnnotEmbedBtn.Visibility = annot.Kind == PdfAnnotKind.Image ? Visibility.Visible : Visibility.Collapsed;
 
@@ -1316,8 +1317,8 @@ public partial class PdfViewControl
         if (_engine is null || _selectedAnnot is not PdfAnnotInfo target || target.Kind != PdfAnnotKind.Image) return;
         string lbl = string.IsNullOrWhiteSpace(target.Contents) ? "Image" : target.Contents;
         ClearSelectedAnnotation();
-        _ = EnqueuePdfEditAsync(
-            (latestBytes, latestPwd) => PdfOperations.EmbedExistingImageAnnotationPermanently(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex, target.Rect, lbl),
+        _ = EnqueueMarkEditAsync(target,
+            (latestBytes, latestPwd, at) => PdfOperations.EmbedExistingImageAnnotationPermanently(latestBytes, latestPwd, target.PageIndex, at, target.Rect, lbl),
             target.PageIndex,
             $"Embedded image '{lbl}' into paper",
             "Embed Image Permanently",
@@ -1334,16 +1335,16 @@ public partial class PdfViewControl
             if (vdlg.ShowDialog() != true) return;
             if (vdlg.DeleteRequested)
             {
-                _ = EnqueuePdfEditAsync(
-                    (bytes, pwd) => PdfOperations.DeleteAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex),
+                _ = EnqueueMarkEditAsync(annot,
+                    (bytes, pwd, at) => PdfOperations.DeleteAnnotation(bytes, pwd, annot.PageIndex, at),
                     annot.PageIndex, "Sticky note deleted", "Sticky Note",
                     onSuccessUi: () => ShowToast("Sticky note deleted"));
             }
             else if (vdlg.SaveRequested && vdlg.UpdatedText != annot.Contents)
             {
                 string noteText = vdlg.UpdatedText;
-                _ = EnqueuePdfEditAsync(
-                    (bytes, pwd) => PdfOperations.UpdateAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newContents: noteText),
+                _ = EnqueueMarkEditAsync(annot,
+                    (bytes, pwd, at) => PdfOperations.UpdateAnnotation(bytes, pwd, annot.PageIndex, at, newContents: noteText),
                     annot.PageIndex, "Sticky note updated", "Sticky Note",
                     onSuccessUi: () => ShowToast("Sticky note updated — Ctrl+S to save"));
             }
@@ -1353,8 +1354,8 @@ public partial class PdfViewControl
             var dlg = new NoteInputDialog("Edit Typewriter Text", "Text:", annot.Contents, "Save Text") { Owner = Window.GetWindow(this) };
             if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.NoteText)) return;
             string typed = dlg.NoteText;
-            _ = EnqueuePdfEditAsync(
-                (bytes, pwd) => PdfOperations.UpdateAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newContents: typed),
+            _ = EnqueueMarkEditAsync(annot,
+                (bytes, pwd, at) => PdfOperations.UpdateAnnotation(bytes, pwd, annot.PageIndex, at, newContents: typed),
                 annot.PageIndex, "Text updated", "Typewriter Text",
                 onSuccessUi: () => ShowToast("Text updated — Ctrl+S to save"));
         }
@@ -1381,8 +1382,8 @@ public partial class PdfViewControl
                 PdfRect newRect = _engine.PlaceOnPage(annot.PageIndex, new Point(old.X + old.Width / 2, old.Y + old.Height / 2), curW, newH, 4.0);
 
                 if (edited.CanFreeze && !edited.IsFrozen) edited.Freeze(); // the queue reads it from a worker thread
-                _ = EnqueuePdfEditAsync(
-                    (bytes, pwd) => PdfOperations.ReplaceImageAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newRect, edited, removeWhiteBg: false, opacity: 1.0, label: lbl),
+                _ = EnqueueMarkEditAsync(annot,
+                    (bytes, pwd, at) => PdfOperations.ReplaceImageAnnotation(bytes, pwd, annot.PageIndex, at, newRect, edited, removeWhiteBg: false, opacity: 1.0, label: lbl),
                     annot.PageIndex, "Image edited", "Edit Image",
                     onSuccessUi: () =>
                     {
@@ -1406,8 +1407,8 @@ public partial class PdfViewControl
             };
             if (dlg.ShowDialog() != true) return;
             StampConfig newStamp = dlg.ResultStamp;
-            _ = EnqueuePdfEditAsync(
-                (bytes, pwd) => PdfOperations.UpdateStampAnnotation(bytes, pwd, annot.PageIndex, annot.AnnotIndex, newStamp),
+            _ = EnqueueMarkEditAsync(annot,
+                (bytes, pwd, at) => PdfOperations.UpdateStampAnnotation(bytes, pwd, annot.PageIndex, at, newStamp),
                 annot.PageIndex, "Stamp updated", "Edit Stamp",
                 onSuccessUi: () =>
                 {
@@ -1422,8 +1423,8 @@ public partial class PdfViewControl
     {
         if (_engine is null || _selectedAnnot is null) return;
         PdfAnnotInfo target = _selectedAnnot;
-        _ = EnqueuePdfEditAsync(
-            (latestBytes, latestPwd) => PdfOperations.UpdateAnnotation(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex, newColor: newColor),
+        _ = EnqueueMarkEditAsync(target,
+            (latestBytes, latestPwd, at) => PdfOperations.UpdateAnnotation(latestBytes, latestPwd, target.PageIndex, at, newColor: newColor),
             target.PageIndex,
             $"{FormatAnnotKindLabel(target.Kind)} recolored",
             "Recolor Markup",
@@ -1481,8 +1482,8 @@ public partial class PdfViewControl
         PdfAnnotInfo target = _selectedAnnot;
         string kindLbl = FormatAnnotKindLabel(target.Kind);
         ClearSelectedAnnotation();
-        _ = EnqueuePdfEditAsync(
-            (latestBytes, latestPwd) => PdfOperations.DeleteAnnotation(latestBytes, latestPwd, target.PageIndex, target.AnnotIndex),
+        _ = EnqueueMarkEditAsync(target,
+            (latestBytes, latestPwd, at) => PdfOperations.DeleteAnnotation(latestBytes, latestPwd, target.PageIndex, at),
             target.PageIndex,
             $"{kindLbl} deleted",
             "Delete Markup",
@@ -1532,8 +1533,8 @@ public partial class PdfViewControl
                 ev.Handled = true;
                 if (_engine is null) return;
                 delBtn.IsEnabled = false; // annotation indexes shift after a delete: never queue the same one twice
-                Task deletion = EnqueuePdfEditAsync(
-                    (bytes, pwd) => PdfOperations.DeleteAnnotation(bytes, pwd, captured.PageIndex, captured.AnnotIndex),
+                Task deletion = EnqueueMarkEditAsync(captured,
+                    (bytes, pwd, at) => PdfOperations.DeleteAnnotation(bytes, pwd, captured.PageIndex, at),
                     captured.PageIndex, $"{FormatAnnotKindLabel(captured.Kind)} deleted", "Delete Markup");
                 // Success rebuilds this list; after a failure the same button must work again.
                 _ = deletion.ContinueWith(_ => delBtn.IsEnabled = true, TaskScheduler.FromCurrentSynchronizationContext());
@@ -1541,7 +1542,7 @@ public partial class PdfViewControl
             DockPanel.SetDock(delBtn, Dock.Right);
             topRow.Children.Add(delBtn);
 
-            if (captured.Kind is PdfAnnotKind.StickyNote or PdfAnnotKind.Typewriter or PdfAnnotKind.Image or PdfAnnotKind.Stamp)
+            if (captured.CanBeEdited)
             {
                 var editItemBtn = new Button
                 {
@@ -1964,6 +1965,7 @@ public partial class PdfViewControl
             }
         }
 
+        if (rawImage is { IsFrozen: false, CanFreeze: true }) rawImage.Freeze(); // it is put into the file by another thread
         _pendingImageRaw = rawImage;
         _pendingImageLabel = string.IsNullOrWhiteSpace(label) ? "Custom Image" : label;
         _pendingImagePageIndex = pIdx;
@@ -2038,7 +2040,7 @@ public partial class PdfViewControl
         catch (Exception ex)
         {
             AppLogger.Error("ImageLibrary", "SavePendingImageToLibrary failed", ex);
-            ShowToast($"Could not save image: {ex.Plain()}");
+            SayFailed("Could not save the image", ex);
         }
     }
 
@@ -2052,7 +2054,8 @@ public partial class PdfViewControl
         ShowToast("Reading the table...");
         try
         {
-            TableSnipResult snip = await PdfConverterService.ExtractRegionTableAsync(eng, pageIndex, pdfRect, useOcrForScanned: true, mergeWrappedRows: true, ct: ct);
+            using PdfEngine? upright = await Task.Run(() => eng.Upright(pageIndex, pdfRect), ct);
+            TableSnipResult snip = await PdfConverterService.ExtractRegionTableAsync(upright ?? eng, upright is null ? pageIndex : 0, pdfRect, useOcrForScanned: true, mergeWrappedRows: true, ct: ct);
             if (ct.IsCancellationRequested || !ReferenceEquals(_engine, eng)) return;
             if (snip.RowCount == 0 || string.IsNullOrWhiteSpace(snip.Tsv))
             {
@@ -2068,7 +2071,7 @@ public partial class PdfViewControl
 
             if (openPreview)
             {
-                var dlg = new TableSnipPreviewDialog(snip, pageIndex + 1, eng, pageIndex, pdfRect) { Owner = Window.GetWindow(this) };
+                var dlg = new TableSnipPreviewDialog(snip, pageIndex + 1, upright ?? eng, upright is null ? pageIndex : 0, pdfRect) { Owner = Window.GetWindow(this) };
                 bool? ok = dlg.ShowDialog();
                 if (dlg.EditedResult is not null)
                     _lastTableSnip = dlg.EditedResult;
@@ -2098,7 +2101,7 @@ public partial class PdfViewControl
         catch (Exception ex)
         {
             AppLogger.Error("Convert", "CopyRegionTableToClipboardAsync failed", ex);
-            ShowToast($"Could not copy the table: {ex.Plain()}");
+            SayFailed("Could not copy the table", ex);
         }
     }
 
@@ -2199,6 +2202,7 @@ public partial class PdfViewControl
         int pIdx = _pendingImagePageIndex;
         PdfRect targetRect = _pendingImageRect;
         BitmapSource rawImg = _pendingImageRaw;
+        if (rawImg is { IsFrozen: false, CanFreeze: true }) rawImg.Freeze();
         bool removeWhite = ImageRemoveWhiteCheck.IsChecked == true;
         bool embedPermanent = ImageEmbedPermanentCheck?.IsChecked == true;
         double op = _pendingImageOpacity;
@@ -2267,20 +2271,26 @@ public partial class PdfViewControl
                     MotionEffects.PlayBurnHairline(rSlot.AnnotLayer, dipBoxes);
                 }
             }
-            (byte[] scrubbed, IReadOnlyList<int> pictures, List<string> remainingLeaks, List<string> leakLocations) = await Task.Run(() =>
+            (byte[] scrubbed, IReadOnlyList<int> pictures, int files, List<string> remainingLeaks, List<string> leakLocations, string notChecked) = await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
                 List<string> redactedTerms = PdfRedaction.ExtractTextUnderRegions(targetEngine, regions);
                 ct.ThrowIfCancellationRequested();
-                (byte[] burned, IReadOnlyList<int> asPictures, _) = PdfRedaction.Redact(targetEngine.RawBytes, pwd, regions, ct: ct);
+                PdfRedaction.RedactionResult done = PdfRedaction.Redact(targetEngine.RawBytes, pwd, regions, ct: ct);
+                byte[] burned = done.Pdf;
                 var leaks = new List<string>();
                 var locs = new List<string>();
+                string unsure = "";
                 if (redactedTerms.Count > 0)
                 {
                     try { leaks = PdfRedaction.VerifyRedactedPdfLeaksDetailed(burned, null, redactedTerms, out locs); }
-                    catch (Exception vex) { AppLogger.Warn("Redact", "Post-burn leak check skipped", vex.Message); }
+                    catch (Exception vex) when (vex is not OperationCanceledException)
+                    {
+                        AppLogger.Warn("Redact", "The check after redacting did not finish", vex.Message);
+                        unsure = vex.Plain();
+                    }
                 }
-                return (burned, asPictures, leaks, locs);
+                return (burned, done.PicturePages, done.FilesTakenOut, leaks, locs, unsure);
             }, ct);
 
             if (ct.IsCancellationRequested || !ReferenceEquals(_engine, targetEngine))
@@ -2299,7 +2309,12 @@ public partial class PdfViewControl
 #else
             const bool suppressLeakModal = false;
 #endif
-            ShowToast($"{Words.N(regions.Count, "redaction")} applied for good{(pictures.Count > 0 ? $", {Words.N(pictures.Count, "page")} became pictures" : "")} — Ctrl+S to save");
+            ShowToast($"{Words.N(regions.Count, "redaction")} applied for good{(pictures.Count > 0 ? $", {Words.N(pictures.Count, "page")} became pictures" : "")}{(files > 0 ? $", {Words.N(files, "attached file")} taken out" : "")} — Ctrl+S to save");
+            if (notChecked.Length > 0)
+            {
+                Mouse.OverrideCursor = null;
+                MessageBox.Show(Window.GetWindow(this), $"The marked places are blacked out for good. {notChecked}\n\nLook through those yourself before you share the file, or use Remove Hidden Data.", "Redaction Not Fully Checked", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             if (remainingLeaks.Count > 0 && !suppressLeakModal)
             {
                 Mouse.OverrideCursor = null;
@@ -2318,7 +2333,7 @@ public partial class PdfViewControl
         catch (Exception ex)
         {
             AppLogger.Error("Redact", "ApplyPermanentRedactions failed", ex);
-            ShowToast($"Redaction failed: {ex.Plain()}");
+            SayFailed("The redaction did not work", ex);
         }
         finally
         {
@@ -2386,14 +2401,14 @@ public partial class PdfViewControl
 
         if (field.Kind == PdfFormFieldKind.CheckBox)
         {
-            CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, CheckedValue: !field.IsChecked), "Form checkbox toggled");
+            CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, CheckedValue: !field.IsChecked, Field: field), "Form checkbox toggled");
             return;
         }
 
         if (field.Kind == PdfFormFieldKind.RadioButton)
         {
             if (!field.IsChecked)
-                CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, CheckedValue: true), "Form option selected");
+                CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, CheckedValue: true, Field: field), "Form option selected");
             return;
         }
 
@@ -2425,7 +2440,7 @@ public partial class PdfViewControl
                 committed = true;
                 int sel = cb.SelectedIndex;
                 CloseActiveFormEditor(commit: false);
-                CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, OptionIndex: sel), "Form choice updated");
+                CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, OptionIndex: sel, Field: field), "Form choice updated");
             };
             cb.PreviewKeyDown += (_, ke) =>
             {
@@ -2557,7 +2572,7 @@ public partial class PdfViewControl
             if (commit && field is not null && editor is System.Windows.Controls.TextBox tb &&
                 !string.Equals(tb.Text, field.Value, StringComparison.Ordinal))
             {
-                CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, TextValue: tb.Text), "Form field updated");
+                CommitFormEditImmediate(new PdfFormFieldEdit(field.PageIndex, field.AnnotIndex, field.Kind, TextValue: tb.Text, Field: field), "Form field updated");
             }
         }
         finally
@@ -2711,7 +2726,7 @@ public partial class PdfViewControl
             AppLogger.Warn("DSC", "Online certificate check failed", ex.Message);
             if (!ReferenceEquals(_engine, engine)) return;
             UpdateSignedBar();
-            ShowToast("The online check could not be done: " + ex.Plain());
+            SayFailed("The online check could not be done", ex);
         }
     }
 

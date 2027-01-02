@@ -45,15 +45,13 @@ public static class DependencyUpdaterService
 {
     public const int DefaultAutoCheckIntervalDays = 7;
 
-    /// <summary>Off until the user says yes, in the first-run window or in Settings.</summary>
+    /// <summary>On from the first-start window on, unless it is switched off there or in Settings. Nothing is asked online before that window is closed.</summary>
     public static bool AutoCheckEnabled { get; set; }
     public static DateTime? LastCheckedUtc { get; set; }
-    public static DependencyCheckReport? LastReport { get; private set; }
     public static string? LastCatalogVcVersion { get; private set; }
 
     internal static void ResetCachedCatalogState()
     {
-        LastReport = null;
         LastCatalogVcVersion = null;
     }
 
@@ -165,17 +163,17 @@ public static class DependencyUpdaterService
     /// <summary>Instant, 100% offline local check of all KoraKagaz engines and runtime dependencies.</summary>
     public static DependencyCheckReport InspectLocal(string? latestCatalogVcVersion = null, bool onlineCheckAttempted = false)
     {
-        string? effectiveCatalogVc = !string.IsNullOrWhiteSpace(latestCatalogVcVersion)
-            ? latestCatalogVcVersion
-            : (!onlineCheckAttempted ? LastCatalogVcVersion : null);
-        if (!string.IsNullOrWhiteSpace(latestCatalogVcVersion))
-            LastCatalogVcVersion = latestCatalogVcVersion;
+        bool answered = !string.IsNullOrWhiteSpace(latestCatalogVcVersion);
+        if (answered) LastCatalogVcVersion = latestCatalogVcVersion;
+        string? effectiveCatalogVc = LastCatalogVcVersion;   // a list read earlier still tells of an update, but it is not a new answer
 
         var items = new List<DependencyItem>(6);
         string appDir = AppContext.BaseDirectory;
 
         // 1. Microsoft Visual C++ v14 (2015-2026) x64 Runtime — required for bundled Tesseract 5.5 Hindi/English OCR
-        var (vcLoaded, vcOutdated, vcVer) = PdfOcrService.CheckVcRedistX64Live();
+        RuntimeState vc = ReadRuntime();
+        bool vcLoaded = vc.Loaded, vcOutdated = vc.TooOld;
+        string? vcVer = vc.FileVersion;
         string vcCurr = vcLoaded ? (string.IsNullOrWhiteSpace(vcVer) ? "Installed" : $"v{vcVer}") : "Not Installed";
         string vcReq = string.IsNullOrWhiteSpace(effectiveCatalogVc)
             ? $"Required >= v{PdfOcrService.MinVcRedistVersion.Major}.{PdfOcrService.MinVcRedistVersion.Minor}"
@@ -187,7 +185,7 @@ public static class DependencyUpdaterService
         if (!vcLoaded)
         {
             vcStatus = DependencyStatusKind.MissingRequired;
-            vcDetail = "Required by built-in Tesseract 5.5 Hindi+English OCR. Click Install to install via WinGet or official Microsoft installer.";
+            vcDetail = "Required by built-in Tesseract 5.5 Hindi+English OCR. Press Install to get it from Microsoft.";
             vcAction = "Install";
         }
         else if (vcOutdated)
@@ -195,6 +193,11 @@ public static class DependencyUpdaterService
             vcStatus = DependencyStatusKind.OutdatedRequired;
             vcDetail = $"Installed {vcCurr} is older than v{PdfOcrService.MinVcRedistVersion.Major}.{PdfOcrService.MinVcRedistVersion.Minor}. Update recommended for full Tesseract 5.5 compatibility.";
             vcAction = "Update";
+        }
+        else if (IsNewerVersion(vc.InstalledVersion, vcVer) && !IsNewerVersion(effectiveCatalogVc, vc.InstalledVersion))
+        {
+            vcStatus = DependencyStatusKind.Ready;
+            vcDetail = $"Version {vc.InstalledVersion} is installed. Windows uses it after the next restart.";
         }
         else if (IsNewerVersion(effectiveCatalogVc, vcVer))
         {
@@ -208,7 +211,7 @@ public static class DependencyUpdaterService
             vcDetail = !string.IsNullOrWhiteSpace(effectiveCatalogVc)
                 ? $"Up to date (matches latest catalog v{effectiveCatalogVc})."
                 : onlineCheckAttempted
-                    ? "Local runtime active — online WinGet catalog did not respond (click 'Check for Updates' to retry)."
+                    ? "It works. Microsoft's list of versions could not be reached."
                     : "Active & compatible with Tesseract 5.5 LSTM offline OCR.";
         }
         items.Add(new DependencyItem("vcredist_x64", "Microsoft Visual C++ v14 Runtime (x64)", "Native C++ runtime for offline Hindi + English Tesseract 5.5 OCR", vcCurr, vcReq, vcStatus, vcDetail, CanInstallOrUpdate: !vcLoaded || vcOutdated || vcStatus == DependencyStatusKind.UpdateAvailable, ActionLabel: vcAction));
@@ -318,15 +321,12 @@ public static class DependencyUpdaterService
         string summary = issues > 0
             ? $"{issues} part{(issues == 1 ? " needs" : "s need")} attention."
             : updates > 0
-                ? $"{updates} update{(updates == 1 ? " is" : "s are")} available."
-                : (onlineCheckAttempted && string.IsNullOrWhiteSpace(effectiveCatalogVc))
+                ? "An update is available. The version you have keeps working."
+                : (onlineCheckAttempted && !answered)
                     ? "All parts are in order. Microsoft's list of versions could not be reached."
-                    : "All engines and required dependencies are up to date.";
+                    : answered ? "All parts are in order and up to date." : "All parts are in order.";
 
-        var report = new DependencyCheckReport(DateTime.UtcNow, CheckedOnlineCatalog: !string.IsNullOrWhiteSpace(effectiveCatalogVc), items, summary, OnlineCatalogAttempted: onlineCheckAttempted);
-        if (!string.IsNullOrWhiteSpace(effectiveCatalogVc) || LastReport is null || report.HasAnyUpdate)
-            LastReport = report;
-        return report;
+        return new DependencyCheckReport(DateTime.UtcNow, CheckedOnlineCatalog: answered, items, summary, OnlineCatalogAttempted: onlineCheckAttempted);
     }
 
     public static async Task<DependencyCheckReport> CheckForUpdatesAsync(bool allowOnlineCatalog, CancellationToken ct = default)
@@ -334,68 +334,112 @@ public static class DependencyUpdaterService
         string? latestVc = null;
         bool triedOnline = allowOnlineCatalog && !PdfSignatureService.StrictOfflineRevocation;
         if (triedOnline)
-            latestVc = await QueryLatestVcRedistVersionViaWingetAsync(ct).ConfigureAwait(false);
+            latestVc = await AskLatestRuntime(ct).ConfigureAwait(false);
 
-        string? resolvedVc = !string.IsNullOrWhiteSpace(latestVc) ? latestVc : LastCatalogVcVersion;
-        DependencyCheckReport report = InspectLocal(resolvedVc, onlineCheckAttempted: triedOnline);
-        if (report.CheckedOnlineCatalog || !triedOnline)
+        DependencyCheckReport report = InspectLocal(latestVc, onlineCheckAttempted: triedOnline);
+        if (report.CheckedOnlineCatalog)   // only an answer counts, so that the weekly look is made again after a day without internet
             LastCheckedUtc = report.CheckedUtc;
-        LastReport = report;
         AppLogger.Action("Updater", $"Dependency check complete (online={report.CheckedOnlineCatalog}, attempted={triedOnline}): {report.Summary}");
         return report;
     }
 
-    public static async Task<(bool Success, string Message, DependencyCheckReport Refreshed)> InstallOrUpdateAllDependenciesAsync(CancellationToken ct = default)
+    /// <summary>What Windows has of the Microsoft C++ runtime: the file that programs load, and the version its installer wrote down.</summary>
+    internal readonly record struct RuntimeState(bool Loaded, bool TooOld, string? FileVersion, string? InstalledVersion)
     {
-        var (vcLoaded, vcOutdated, _) = PdfOcrService.CheckVcRedistX64Live();
-        string verb = vcLoaded ? "upgrade" : "install";
-        bool launched = false;
-        string msg;
+        internal bool Usable => Loaded && !TooOld;
+    }
+
+    internal enum RuntimeSetup { Installed, RestartNeeded, NothingNew, Cancelled, NoInternet, NotDone, InBrowser, Offline, NoWay }
+
+    internal sealed record RuntimeSetupResult(RuntimeSetup Outcome, string Message);
+
+    // Replaced by tests: they must neither install anything nor depend on what this PC has
+    internal static Func<RuntimeState> ReadRuntime = ReadRuntimeFromWindows;
+    internal static Func<CancellationToken, Task<string?>> AskLatestRuntime = QueryLatestVcRedistVersionViaWingetAsync;
+    /// <summary>Runs the installer and gives its exit code, or null when it could not be started.</summary>
+    internal static Func<string, CancellationToken, Task<int?>> RunRuntimeInstaller = RunWingetAsync;
+
+    internal static RuntimeState ReadRuntimeFromWindows()
+    {
+        var (loaded, tooOld, version) = PdfOcrService.CheckVcRedistX64Live();
+        string? installed = null;
+        try
+        {
+            using Microsoft.Win32.RegistryKey? k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64");
+            if (k?.GetValue("Installed") is 1) installed = (k.GetValue("Version") as string)?.TrimStart('v', 'V');
+        }
+        catch (Exception ex) { AppLogger.Warn("Updater", "The installed runtime version could not be read", ex.Message); }
+        return new(loaded, tooOld, version, installed);
+    }
+
+    private static async Task<int?> RunWingetAsync(string verb, CancellationToken ct)
+    {
+        try
+        {
+            using Process? proc = Outside.Start(new ProcessStartInfo
+            {
+                FileName = "winget",
+                Arguments = $"{verb} --id Microsoft.VCRedist.2015+.x64 --exact --source winget --accept-package-agreements --accept-source-agreements",
+                UseShellExecute = true
+            });
+            if (proc is null) return null;
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            return proc.ExitCode;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppLogger.Warn("Updater", "winget could not be started", ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Says what really happened, by comparing Windows before and after. The exit code only explains why nothing changed: it is never taken as
+    /// proof that something was installed. Codes: winget's returnCodes.md and those of Windows Installer.
+    /// </summary>
+    internal static RuntimeSetupResult Judge(RuntimeState before, RuntimeState after, int exitCode)
+    {
+        uint code = unchecked((uint)exitCode);
+        string version = after.InstalledVersion ?? after.FileVersion ?? "";
+        bool newInstall = IsNewerVersion(after.InstalledVersion, before.InstalledVersion) || (before.InstalledVersion is null && after.InstalledVersion is not null);
+        bool newFile = (!before.Loaded && after.Loaded) || IsNewerVersion(after.FileVersion, before.FileVersion);
+        if (newFile && after.Usable) return new(RuntimeSetup.Installed, version.Length > 0 ? $"Installed: Microsoft C++ runtime {version}." : "Installed: the Microsoft C++ runtime.");
+        if (newInstall || code is 0x8A150109 or 0x8A15010B or 3010 or 1641)
+            return new(RuntimeSetup.RestartNeeded, "Installed. Restart Windows once so that it is used.");
+
+        string stays = before.Usable ? " The version you have keeps working." : " The part is still missing, so some scans cannot be read.";
+        return code switch
+        {
+            0x8A15002B or 0x8A15010D or 0x8A150061 => new(RuntimeSetup.NothingNew, "Nothing was installed: Microsoft has no newer version for this PC." + (before.Usable ? "" : stays)),
+            0x8A15010C or 1602 or 1223 => new(RuntimeSetup.Cancelled, "Nothing was installed, because it was cancelled." + stays),
+            0x8A150107 => new(RuntimeSetup.NoInternet, "Nothing was installed: there is no internet connection." + stays),
+            _ => new(RuntimeSetup.NotDone, "Nothing was installed. The installation was cancelled or could not be finished." + stays),
+        };
+    }
+
+    /// <summary>The one way to install the Microsoft C++ runtime, for every window that offers it.</summary>
+    internal static async Task<RuntimeSetupResult> InstallRuntimeAsync(CancellationToken ct = default)
+    {
+        if (PdfSignatureService.StrictOfflineRevocation)
+            return new(RuntimeSetup.Offline, "Nothing was installed: Strict offline mode is on. Switch it off in Settings to get this part from Microsoft.");
+
+        RuntimeState before = ReadRuntime();
+        if (await RunRuntimeInstaller(before.Loaded ? "upgrade" : "install", ct).ConfigureAwait(false) is int code)
+        {
+            RuntimeSetupResult result = Judge(before, ReadRuntime(), code);
+            AppLogger.Action("Updater", $"Runtime installer ended with 0x{code:X8}: {result.Outcome}");
+            return result;
+        }
 
         try
         {
-            using var proc = Outside.Start(new ProcessStartInfo
-            {
-                FileName = "winget",
-                Arguments = $"{verb} --id Microsoft.VCRedist.2015+.x64 --exact --accept-package-agreements --accept-source-agreements",
-                UseShellExecute = true
-            });
-            if (proc is not null)
-            {
-                launched = true;
-                await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
+            Outside.Start(new ProcessStartInfo(PdfOcrService.VcRedistDownloadUrl) { UseShellExecute = true });
+            return new(RuntimeSetup.InBrowser, "Nothing is installed yet. Microsoft's download opens in your browser: run vc_redist.x64.exe, then press Check Again.");
         }
         catch (Exception ex)
         {
-            AppLogger.Warn("Updater", "WinGet install/upgrade unavailable; opening official Microsoft VC++ v14 download", ex.Message);
+            AppLogger.Warn("Updater", "Could not open the download page of the runtime", ex.Message);
+            return new(RuntimeSetup.NoWay, $"Nothing was installed. Please get it yourself from {PdfOcrService.VcRedistDownloadUrl}, then press Check Again.");
         }
-
-        if (!launched)
-        {
-            try
-            {
-                Outside.Start(new ProcessStartInfo(PdfOcrService.VcRedistDownloadUrl) { UseShellExecute = true });
-                msg = "Opened Microsoft's official Visual C++ v14 (x64) download in your browser. Run vc_redist.x64.exe, then click 'Check for Updates'.";
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("Updater", "Could not open official VC++ download URL", ex.Message);
-                msg = $"Could not launch installer automatically. Please download and install {PdfOcrService.VcRedistDownloadUrl}.";
-            }
-            DependencyCheckReport localAfter = InspectLocal();
-            return (false, msg, localAfter);
-        }
-
-        DependencyCheckReport refreshed = await CheckForUpdatesAsync(allowOnlineCatalog: !PdfSignatureService.StrictOfflineRevocation, ct).ConfigureAwait(false);
-        bool ok = !refreshed.HasRequiredIssue && (vcOutdated || !vcLoaded ? PdfOcrService.IsVcRedistX64Installed() : true);
-        msg = ok
-            ? "Dependencies updated and verified! If an update replaced an in-use DLL, restart KoraKagaz once to apply."
-            : "Installer finished. Click 'Check for Updates' or restart KoraKagaz once to refresh the runtime status.";
-        return (ok, msg, refreshed);
     }
 }

@@ -14,7 +14,6 @@ using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
 using Grid = System.Windows.Controls.Grid;
 using ListBox = System.Windows.Controls.ListBox;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using PasswordBox = System.Windows.Controls.PasswordBox;
@@ -422,7 +421,7 @@ public sealed class MergeDialog : FluentWindow
     {
         var dlg = new OpenFileDialog { Title = "Add PDFs to Merge", Filter = "PDF Documents (*.pdf)|*.pdf", Multiselect = true };
         DialogPathMemory.ApplyOpenDirectory(dlg);
-        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        if (Outside.Choose(dlg, this) == true && dlg.FileNames.Length > 0)
         {
             DialogPathMemory.RememberOpenPath(dlg.FileNames[0]);
             AddPaths(dlg.FileNames);
@@ -979,7 +978,8 @@ public sealed class SanitizeDialog : FluentWindow
 
     public SanitizeDialog(string fileName, PdfMetadataInfo meta, int annotCount, int bookmarkCount, int fileCount = 0, int scriptCount = 0)
     {
-        static string Found(int n, string one, string many) => n == 0 ? "none found" : n == 1 ? $"1 {one} found" : $"{n} {many} found";
+        // Below zero: this file could not be looked through
+        static string Found(int n, string one, string many) => n < 0 ? "not counted" : n == 0 ? "none found" : n == 1 ? $"1 {one} found" : $"{n} {many} found";
         var shell = DialogChrome.CreateStudioShell(this, "Remove Hidden Data", 520, null, resizable: false, iconKey: "sanitize");
         var sp = new StackPanel();
         sp.Children.Add(DialogChrome.Eyebrow("What to remove", 0, 8));
@@ -993,6 +993,11 @@ public sealed class SanitizeDialog : FluentWindow
 
         var cancelBtn = DialogChrome.SecondaryButton("Cancel", (_, _) => DialogResult = false, isCancel: true);
         var okBtn = DialogChrome.PrimaryButton("Remove", (_, _) => DialogResult = true);
+        ToggleButton[] all = [_swMeta, _swFiles, _swScripts, _swFlatten, _swBookmarks];
+        foreach (ToggleButton one in all)
+            one.Checked += (_, _) => okBtn.IsEnabled = true;
+        foreach (ToggleButton one in all)
+            one.Unchecked += (_, _) => okBtn.IsEnabled = all.Any(s => s.IsChecked == true);
         shell.SetFooter(null, [cancelBtn, okBtn]);
     }
 }

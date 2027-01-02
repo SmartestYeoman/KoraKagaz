@@ -52,12 +52,19 @@ public partial class PdfViewControl
                 return;
             }
 
-            List<int> front = [.. Enumerable.Range(0, sides).Where(s => s % 2 == 0)], back = [.. Enumerable.Range(0, sides).Where(s => s % 2 == 1).Reverse()];
+            List<int> front = [.. Enumerable.Range(0, sides).Where(s => s % 2 == 0)];
             if (!await PrintInBackgroundAsync(order with { Sides = front, Title = $"{order.Title} (Front Sides)" })) return;
-            string flip = opts.DuplexMode == 2 ? "Flip the stack top to bottom (short edge)" : "Flip the stack left to right like a page in a book (long edge)";
-            if (MessageBox.Show($"{Words.N(front.Count, "front side")} sent to the printer.\n\nWait until all pages are out. {flip}, without turning it round, and put it back into the paper tray.\n\nOK prints the {Words.N(back.Count, "back side")} in the matching order.",
-                    "Print the Back Sides", MessageBoxButton.OKCancel, MessageBoxImage.Information) == MessageBoxResult.OK)
-                await PrintInBackgroundAsync(order with { Sides = back, Title = $"{order.Title} (Back Sides)" });
+            // Whether the stack has to be turned over differs from printer to printer, and with it the order of the sheets. The sheet on top tells it.
+            var turn = new ToolHubDialog("Print the Back Sides",
+                $"Wait until {(front.Count == 1 ? "the sheet is" : $"all {front.Count} sheets are")} out. Then put the stack back into the paper tray so that the empty sides get printed. "
+                + (opts.DuplexMode == 2 ? "The top of the pages goes to the other end of the tray." : "The top of the pages stays at the same end of the tray.")
+                + " Which sheet now lies on top? If you are not sure how your printer takes the paper, try it with two sheets first.",
+                [
+                    new("first", "The first sheet", "Usual when the stack was turned over", "spread"),
+                    new("last", "The last sheet", "Usual when the stack went back as it came out", "spread")
+                ]) { Owner = owner };
+            if (turn.ShowDialog() == true)
+                await PrintInBackgroundAsync(order with { Sides = PrintService.BackSides(sides, lastOnTop: turn.SelectedKey == "last"), Title = $"{order.Title} (Back Sides)" });
             else ShowToast("Only the front sides were printed");
         }
         catch (Exception ex)

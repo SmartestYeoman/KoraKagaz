@@ -650,6 +650,26 @@ public sealed class AiSettingsDialog : FluentWindow
         RenderStudio();
     }
 
+    /// <summary>The text for the settings file of the other program. VS Code calls its list "servers", the others "mcpServers".</summary>
+    internal static string ConnectorText(string client, bool http, string url, string token, string exe)
+    {
+        bool code = client == "vscode";
+        var entry = new Dictionary<string, object>();
+        if (code) entry["type"] = http ? "http" : "stdio";
+        if (http)
+        {
+            entry["url"] = url;
+            entry["headers"] = new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" };
+        }
+        else
+        {
+            entry["command"] = exe;
+            entry["args"] = new[] { "--mcp-server" };
+        }
+        return JsonSerializer.Serialize(new Dictionary<string, object> { [code ? "servers" : "mcpServers"] = new Dictionary<string, object> { ["korakagaz"] = entry } },
+            new JsonSerializerOptions { WriteIndented = true });
+    }
+
     private void RenderMcpStage()
     {
         FontFamily? mono = Application.Current?.TryFindResource("AtelierCodeFont") as FontFamily;
@@ -689,12 +709,14 @@ public sealed class AiSettingsDialog : FluentWindow
             [("Starts by itself (recommended)", "stdio"), ("Over a local address", "http")],
             _mcpHttpEnabled ? "http" : "stdio",
             val => { _mcpHttpEnabled = val == "http"; RenderStudio(); });
+        if (_mcpClient == "claude") trSeg.Visibility = Visibility.Hidden; // Claude Desktop only starts programs, it takes no address here
         trDock.Children.Add(trSeg);
         _mainPanel.Children.Add(trDock);
 
         string mcpUrl = BuildLoopbackUrl(_mcpHttpPort, "/mcp");
+        bool http = _mcpHttpEnabled && _mcpClient != "claude";
 
-        if (_mcpHttpEnabled)
+        if (http)
         {
             var httpPair = new Grid();
             httpPair.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -729,29 +751,7 @@ public sealed class AiSettingsDialog : FluentWindow
         }
 
         string exePath = Environment.ProcessPath ?? @"C:\Program Files\KoraKagaz\KoraKagaz.exe";
-        string rawJson = _mcpHttpEnabled
-            ? JsonSerializer.Serialize(new
-            {
-                mcpServers = new
-                {
-                    korakagaz = new
-                    {
-                        url = mcpUrl,
-                        headers = new { Authorization = $"Bearer {_sessionToken}" }
-                    }
-                }
-            }, new JsonSerializerOptions { WriteIndented = true })
-            : JsonSerializer.Serialize(new
-            {
-                mcpServers = new
-                {
-                    korakagaz = new
-                    {
-                        command = exePath,
-                        args = new[] { "--mcp-stdio" }
-                    }
-                }
-            }, new JsonSerializerOptions { WriteIndented = true });
+        string rawJson = ConnectorText(_mcpClient, http, mcpUrl, _sessionToken, exePath);
 
         // 3-Step Setup Strip
         var stepsGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
@@ -778,10 +778,15 @@ public sealed class AiSettingsDialog : FluentWindow
         var st1Txt = new TextBlock { Text = _masterEnabled ? "It is on" : "Use the switch at the top right", FontSize = 10.8 };
         st1Txt.SetResourceReference(TextBlock.ForegroundProperty, _masterEnabled ? "KoraKagazSuccessBrush" : "KoraKagazInk2Brush");
 
-        var copyJsonBtn = DialogChrome.PrimaryButton("Copy", (_, _) =>
+        Button copyJsonBtn = null!;
+        copyJsonBtn = DialogChrome.PrimaryButton("Copy", (_, _) =>
         {
-            try { Outside.Copy(rawJson); }
-            catch (Exception ex) { AppLogger.Warn("AI", "Copy MCP JSON to clipboard failed", ex.Message); }
+            try { Outside.Copy(rawJson); copyJsonBtn.Content = "Copied"; }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("AI", "Copy MCP JSON to clipboard failed", ex.Message);
+                copyJsonBtn.Content = "Not copied, try again";
+            }
         }, isDefault: false);
         copyJsonBtn.Height = 25; copyJsonBtn.FontSize = 11; copyJsonBtn.HorizontalAlignment = HorizontalAlignment.Left;
 

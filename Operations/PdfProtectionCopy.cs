@@ -26,6 +26,18 @@ public static class PdfProtectionCopy
             dir => [Path.Combine(dir, "in.pdf"), $"--password={own}", $"--copy-encryption={Path.Combine(dir, "like.pdf")}", $"--encryption-file-password={password}"]);
     }
 
+    /// <summary>
+    /// The document with the remembered protection, or at least with the same password and limits. It never comes back open:
+    /// what was protected must not be written without protection unnoticed.
+    /// </summary>
+    public static byte[] Keep(byte[] pdf, byte[]? remembered, string? password, uint limits)
+    {
+        if (PdfOperations.InspectPdfSecurity(pdf, password).IsEncrypted) return pdf;
+        return (remembered is null ? null : Apply(pdf, remembered, password))
+            ?? (string.IsNullOrEmpty(password) ? throw new InvalidOperationException("The protection of this file could not be kept, so nothing was saved.")
+                : PdfOperations.Protect(pdf, null, password, password, (limits & 0x0004u) != 0, (limits & 0x0010u) != 0, (limits & 0x0008u) != 0));
+    }
+
     private static byte[]? Run((string Name, byte[] Data)[] files, Func<string, string[]> args)
     {
         string dir = Path.Combine(TempCopies.Folder(TempCopies.Protection), Guid.NewGuid().ToString("N"));

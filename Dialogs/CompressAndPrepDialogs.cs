@@ -9,7 +9,6 @@ using Wpf.Ui.Controls;
 using ComboBox = System.Windows.Controls.ComboBox;
 using Grid = System.Windows.Controls.Grid;
 using Image = System.Windows.Controls.Image;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using RadioButton = System.Windows.Controls.RadioButton;
@@ -387,14 +386,14 @@ public sealed class CompressDialog : FluentWindow
             {
                 ev.Handled = true;
                 double factor = ev.Delta > 0 ? 1.25 : 0.80;
-                SetCurtainZoom(_curtainZoom * factor, ev.GetPosition(cGrid));
+                SetCurtainZoom(_curtainZoom * factor, ev.At(cGrid));
             };
             cGrid.MouseDown += (_, ev) =>
             {
                 if (ev.ChangedButton == MouseButton.Middle && _curtainZoom > 1.01)
                 {
                     _panningCurtain = true;
-                    _panStartPt = ev.GetPosition(cGrid);
+                    _panStartPt = ev.At(cGrid);
                     _panStartX = _curtainPan.X;
                     _panStartY = _curtainPan.Y;
                     cGrid.Cursor = Cursors.ScrollAll;
@@ -415,7 +414,7 @@ public sealed class CompressDialog : FluentWindow
             cGrid.MouseLeftButtonDown += (_, ev) =>
             {
                 if (cGrid.ActualWidth <= 4) return;
-                Point pt = ev.GetPosition(cGrid);
+                Point pt = ev.At(cGrid);
                 double dividerX = Math.Clamp(_curtainRatio, 0.05, 0.95) * cGrid.ActualWidth;
                 if (ev.ClickCount == 2)
                 {
@@ -447,7 +446,7 @@ public sealed class CompressDialog : FluentWindow
             cGrid.MouseMove += (_, ev) =>
             {
                 if (cGrid.ActualWidth <= 4) return;
-                Point pt = ev.GetPosition(cGrid);
+                Point pt = ev.At(cGrid);
                 if (_draggingCurtain)
                 {
                     _curtainRatio = Math.Clamp(pt.X / cGrid.ActualWidth, 0.05, 0.95);
@@ -566,7 +565,7 @@ public sealed class CompressDialog : FluentWindow
                 DialogResult = true;
             }
         });
-        shell.SetFooter([fileLbl], [cancelBtn, okBtn]);
+        shell.SetFooter([new MiddleText(fileLbl)], [cancelBtn, okBtn]);
     }
 
     private void SetTargetMb(double mb)

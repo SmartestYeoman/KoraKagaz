@@ -6,10 +6,13 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Windows.Media.Imaging;
+using System.Xml.Linq;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DW = DocumentFormat.OpenXml.Drawing;
 using P = DocumentFormat.OpenXml.Presentation;
+using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 using Ss = DocumentFormat.OpenXml.Spreadsheet;
 using Wp = DocumentFormat.OpenXml.Wordprocessing;
 using PdfSharp.Drawing;
@@ -41,6 +44,7 @@ public static partial class OfficeToPdfService
             report($"Converting ({i + 1}/{files.Count}): {Path.GetFileName(src)}...", i * 100.0 / files.Count);
             try
             {
+                using LeftOut.Listener missing = LeftOut.Listen();
                 string dst = await Task.Run(() =>
                 {
                     byte[] pdf = ConvertFileToPdf(src, orient);
@@ -49,7 +53,7 @@ public static partial class OfficeToPdfService
                     PdfOperations.SaveAtomic(free, pdf);
                     return free;
                 }, ct);
-                results.Add(new BatchItemResult(src, dst, true, "converted"));
+                results.Add(new BatchItemResult(src, dst, true, "converted") { Missing = missing.Said });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -103,6 +107,7 @@ public static partial class OfficeToPdfService
             int sheetIndex = -1;
             bool date1904 = wbPart.Workbook.WorkbookProperties?.Date1904?.Value == true;
             var furniture = new ExcelHeadersFooters(title);
+            var art = new OfficeArt(wbPart.ThemePart);
             foreach (Ss.Sheet sheet in wbPart.Workbook.Sheets.Elements<Ss.Sheet>())
             {
                 sheetIndex++;
@@ -208,7 +213,9 @@ public static partial class OfficeToPdfService
                         rawRows.Add((r.RowIndex?.Value ?? (uint)(rawRows.Count + 1), rowVals));
                     }
                 }
-                if (rawRows.Count == 0) continue;
+                List<(Graphic What, uint Row)> pictures = ExcelPictures(wsPart, printArea, art, range => ExcelRange(wbPart, range, wbPart.SharedStringTablePart));
+                if (rawRows.Count == 0 && pictures.Count == 0) continue;
+                uint firstRow = rawRows.Count > 0 ? rawRows[0].RowIndex : 1;
 
                 // Auto follows the sheet's page setup; a workbook without any keeps the guess from the column count.
                 Ss.PageSetup? setup = wsPart.Worksheet?.GetFirstChild<Ss.PageSetup>();
@@ -220,6 +227,8 @@ public static partial class OfficeToPdfService
                 // The manual print scale; "fit to page" overrules it.
                 double scale = !fitToPage && setup?.Scale?.Value is uint percent ? Math.Clamp(percent, 10u, 400u) / 100.0 : 1.0;
                 writer.DrawWrappedParagraph(sheetName, 13.5 * scale, bold: true, isHeading: true);
+
+                foreach (var (what, _) in pictures.Where(p => p.Row <= firstRow)) writer.DrawGraphic(what);
 
                 var tableRows = new List<List<string>>();
                 var banners = new List<(string Text, bool Repeats)>();
@@ -256,6 +265,7 @@ public static partial class OfficeToPdfService
                     writer.DrawTable(tableRows, firstRowHeader: true, rightAlignNumbers: true, repeatRows, fitPages,
                         () => { foreach (var (banner, repeats) in banners) if (repeats) DrawBanner(banner); }, scale);
                 }
+                foreach (var (what, _) in pictures.Where(p => p.Row > firstRow)) writer.DrawGraphic(what);
                 writer.EnsureAtLeastOnePage();
             }
             furniture.Draw(pdf);
@@ -300,6 +310,7 @@ public static partial class OfficeToPdfService
 
         using var pdf = CreatePdfDoc(title);
         var slideIds = pres?.SlideIdList?.Elements<P.SlideId>().ToList() ?? [];
+        var looks = new Dictionary<SlideMasterPart, SlideLook>();
 
         foreach (P.SlideId sId in slideIds)
         {
@@ -317,14 +328,26 @@ public static partial class OfficeToPdfService
             using XGraphics gfx = XGraphics.FromPdfPage(page);
             gfx.DrawRectangle(XBrushes.White, 0, 0, pageWPt, pageHPt);
 
-            DW.RgbColorModelHex? bgRgb = slide.CommonSlideData?.Background?.BackgroundProperties?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex;
-            if (bgRgb?.Val?.Value is string bgHex && TryParseHexColor(bgHex, out XColor bgCol))
-                gfx.DrawRectangle(new XSolidBrush(bgCol), offX, offY, slideWPt * scale, slideHPt * scale);
-
             P.ShapeTree? tree = slide.CommonSlideData?.ShapeTree;
             if (tree is null) continue;
-
-            DrawPptxTree(gfx, slidePart, tree, offX, offY, scale, slideWPt);
+            SlideLayoutPart? layout = slidePart.SlideLayoutPart;
+            SlideMasterPart? master = layout?.SlideMasterPart;
+            if (master is null || !looks.TryGetValue(master, out SlideLook? look))
+            {
+                look = new SlideLook(new OfficeArt(master?.ThemePart ?? presPart.ThemePart, master?.SlideMaster?.ColorMap is { } map ? XElement.Parse(map.OuterXml) : null), master, presPart);
+                if (master is not null) looks[master] = look;
+            }
+            var whole = new XRect(offX, offY, slideWPt * scale, slideHPt * scale);
+            gfx.IntersectClip(whole);
+            foreach ((OpenXmlPart? Part, P.CommonSlideData? Data) from in new (OpenXmlPart?, P.CommonSlideData?)[] { (slidePart, slide.CommonSlideData), (layout, layout?.SlideLayout?.CommonSlideData), (master, master?.SlideMaster?.CommonSlideData) })
+                if (from.Part is { } owner && from.Data?.Background is { } ground && DrawBackground(gfx, owner, ground, look.Art, whole)) break;
+            // What the layout and the master carry, such as a logo or a coloured bar, lies below the slide's own
+            if (slide.ShowMasterShapes?.Value != false)
+            {
+                if (layout?.SlideLayout?.ShowMasterShapes?.Value != false && master?.SlideMaster?.CommonSlideData?.ShapeTree is { } common) DrawPptxTree(gfx, master, common, look with { Below = true }, offX, offY, scale);
+                if (layout?.SlideLayout?.CommonSlideData?.ShapeTree is { } shared) DrawPptxTree(gfx, layout, shared, look with { Below = true }, offX, offY, scale);
+            }
+            DrawPptxTree(gfx, slidePart, tree, look, offX, offY, scale);
         }
 
         if (pdf.PageCount == 0)
@@ -340,16 +363,234 @@ public static partial class OfficeToPdfService
         return outBytes;
     }
 
-    private static void DrawPptxTree(XGraphics gfx, SlidePart slidePart, OpenXmlCompositeElement tree, double offX, double offY, double scale, double slideWPt)
+    /// <summary>The PDF writer reads PNG, JPEG, BMP and the like. Everything else Windows can read is turned into PNG first: WebP, icons, and the drawings (WMF, EMF) of older Office files.</summary>
+    private static XImage OpenPicture(MemoryStream picture)
     {
-        foreach (var elem in tree.ChildElements)
+        try { return XImage.FromStream(picture); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { AppLogger.Info("Convert", "A picture is converted before it is drawn: " + ex.Message); }
+        picture.Position = 0;
+        BitmapSource seen;
+        try { seen = BitmapFrame.Create(picture, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad); }
+        catch (Exception ex) when (ex is NotSupportedException or FileFormatException or ArgumentException or System.Runtime.InteropServices.COMException)
         {
+            // Not a picture of points: read it as a drawing (WMF, EMF). If it is none of these either, that read throws and the caller says so.
+            picture.Position = 0;
+            using var drawing = new System.Drawing.Imaging.Metafile(picture);
+            double k = Math.Min(3000.0 / Math.Max(drawing.Width, drawing.Height), Math.Max(1.0, 300.0 / Math.Max(72f, drawing.HorizontalResolution)));
+            using var bmp = new System.Drawing.Bitmap(Math.Max(1, (int)(drawing.Width * k)), Math.Max(1, (int)(drawing.Height * k)));
+            using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.Clear(System.Drawing.Color.White); g.DrawImage(drawing, 0, 0, bmp.Width, bmp.Height); }
+            var made = new MemoryStream();
+            bmp.Save(made, System.Drawing.Imaging.ImageFormat.Png);
+            made.Position = 0;
+            return XImage.FromStream(made);
+        }
+        var png = new PngBitmapEncoder { Frames = { BitmapFrame.Create(seen) } };
+        var ready = new MemoryStream();
+        png.Save(ready);
+        ready.Position = 0;
+        return XImage.FromStream(ready);
+    }
+
+    /// <summary>The pictures of a sheet with their size and the row they begin in. Columns have other widths in the PDF, so a picture stands above or below the cells.</summary>
+    private static List<(Graphic What, uint Row)> ExcelPictures(WorksheetPart sheet, List<CellArea> printArea, OfficeArt art, Func<string, List<string?>> cells)
+    {
+        var found = new List<(Graphic, uint)>();
+        if (sheet.DrawingsPart is not { WorksheetDrawing: { } drawing } part) return found;
+        foreach (OpenXmlElement item in drawing.Descendants().Where(d => d is Xdr.Picture or Xdr.GraphicFrame or Xdr.Shape))
+        {
+            OpenXmlElement? anchor = item.Ancestors().FirstOrDefault(a => a.Parent == drawing);
+            Xdr.FromMarker? from = anchor?.GetFirstChild<Xdr.FromMarker>();
+            uint row = uint.TryParse(from?.RowId?.Text, out uint r) ? r + 1 : 1;
+            int col = int.TryParse(from?.ColumnId?.Text, out int c) ? c : 0;
+            if (from is not null && printArea.Count > 0 && !printArea.Any(a => row >= a.FirstRow && row <= a.LastRow && col >= a.FirstCol && col <= a.LastCol)) continue;
+            if (item is Xdr.Picture pic)
+            {
+                if (pic.BlipFill?.Blip?.Embed?.Value is not { Length: > 0 } id || !part.TryGetPartById(id, out OpenXmlPart? at) || at is not ImagePart image) { LeftOut.Say(NoPicture); continue; }
+                using var ms = new MemoryStream();
+                using (Stream s = image.GetStream(FileMode.Open, FileAccess.Read)) s.CopyTo(ms);
+                DW.Extents? size = pic.ShapeProperties?.Transform2D?.Extents;
+                found.Add((new Graphic(ms.ToArray(), new XSize(Math.Max(8.0, (size?.Cx?.Value ?? 1_800_000L) / 12700.0), Math.Max(8.0, (size?.Cy?.Value ?? 900_000L) / 12700.0))), row));
+                continue;
+            }
+            XSize shown = ExcelSpan(sheet, anchor);
+            if (item is Xdr.Shape)
+            {
+                // A shape without words is decoration: cells have other places here, so it would point at nothing
+                if (string.IsNullOrWhiteSpace(item.InnerText)) continue;
+                XElement shape = XElement.Parse(item.OuterXml);
+                if (shape.Child("spPr")?.Child("xfrm") is { } own && OfficeArt.Frame(own) is { Width: > 1, Height: > 1 } f) shown = f.Size;
+                found.Add((new Graphic(null, shown, (g, box, k) => art.Shape(g, shape, _ => box, k, new XElement("xfrm"))), row));
+            }
+            else if (Framed(part, item, art, cells) is { } framed) found.Add((framed with { Shown = shown }, row));
+        }
+        return found;
+    }
+
+    /// <summary>The size of what is fixed to cells, from the widths and heights of those.</summary>
+    private static XSize ExcelSpan(WorksheetPart sheet, OpenXmlElement? anchor)
+    {
+        if (anchor?.GetFirstChild<Xdr.Extent>() is { } ext) return new XSize(Math.Max(8, (ext.Cx?.Value ?? 0) / 12700.0), Math.Max(8, (ext.Cy?.Value ?? 0) / 12700.0));
+        if (anchor?.GetFirstChild<Xdr.FromMarker>() is not { } from || anchor.GetFirstChild<Xdr.ToMarker>() is not { } to) return new XSize(360, 216);
+        static double N(OpenXmlLeafTextElement? e) => double.TryParse(e?.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double v) ? v : 0;
+        Ss.SheetFormatProperties? usual = sheet.Worksheet?.GetFirstChild<Ss.SheetFormatProperties>();
+        List<Ss.Column> cols = [.. sheet.Worksheet?.Descendants<Ss.Column>() ?? []];
+        double Wide(int i) => cols.FirstOrDefault(k => k.Min?.Value <= i + 1 && k.Max?.Value >= i + 1) is { } k ? k.Hidden?.Value == true ? 0 : ((k.Width?.Value ?? 8.43) * 7 + 5) * 0.75 : usual?.DefaultColumnWidth?.Value is { } d ? (d * 7 + 5) * 0.75 : 48;
+        Dictionary<uint, double> rows = [];
+        foreach (Ss.Row r in sheet.Worksheet?.Descendants<Ss.Row>() ?? []) if (r.RowIndex?.Value is { } n) rows[n] = r.Hidden?.Value == true ? 0 : r.Height?.Value ?? usual?.DefaultRowHeight?.Value ?? 15;
+        int c1 = (int)N(from.ColumnId), c2 = (int)Math.Min(N(to.ColumnId), N(from.ColumnId) + 200), r1 = (int)N(from.RowId), r2 = (int)Math.Min(N(to.RowId), N(from.RowId) + 500);
+        double w = Enumerable.Range(c1, Math.Max(0, c2 - c1)).Sum(Wide) + (N(to.ColumnOffset) - N(from.ColumnOffset)) / 12700, h = Enumerable.Range(r1, Math.Max(0, r2 - r1)).Sum(i => rows.GetValueOrDefault((uint)i + 1, usual?.DefaultRowHeight?.Value ?? 15)) + (N(to.RowOffset) - N(from.RowOffset)) / 12700;
+        return new XSize(Math.Max(24, w), Math.Max(18, h));
+    }
+
+    /// <summary>The cells of a range such as 'Sheet 1'!$B$2:$B$9, for charts of programs that do not keep the numbers with the chart.</summary>
+    private static List<string?> ExcelRange(WorkbookPart book, string range, SharedStringTablePart? texts)
+    {
+        var found = new List<string?>();
+        int bang = range.LastIndexOf('!');
+        if (bang < 0 || range.Contains(',')) return found;
+        string name = range[..bang].Trim('\'').Replace("''", "'"); string[] ends = range[(bang + 1)..].Replace("$", "").Split(':');
+        if (book.Workbook?.Descendants<Ss.Sheet>().FirstOrDefault(s => string.Equals(s.Name?.Value, name, StringComparison.OrdinalIgnoreCase))?.Id?.Value is not { } id || !book.TryGetPartById(id, out OpenXmlPart? p) || p is not WorksheetPart { Worksheet: { } ws }) return found;
+        static int RowOf(string cell) => int.TryParse(new string([.. cell.Where(char.IsAsciiDigit)]), out int r) ? r : 0;
+        (int c1, int r1, int c2, int r2) = (ParseExcelColIndex(ends[0]), RowOf(ends[0]), ParseExcelColIndex(ends[^1]), RowOf(ends[^1]));
+        if (c1 < 0 || c2 < c1 || r1 < 1 || r2 < r1 || (long)(c2 - c1 + 1) * (r2 - r1 + 1) > 20000) return found;
+        var held = new Dictionary<(int, int), string?>();
+        foreach (Ss.Cell c in ws.Descendants<Ss.Cell>())
+            if (c.CellReference?.Value is { } at && RowOf(at) is var r && r >= r1 && r <= r2 && ParseExcelColIndex(at) is var k && k >= c1 && k <= c2)
+                held[(r, k)] = c.DataType?.Value == Ss.CellValues.SharedString && int.TryParse(c.CellValue?.Text, out int i) ? texts?.SharedStringTable?.Elements<Ss.SharedStringItem>().ElementAtOrDefault(i)?.InnerText : c.DataType?.Value == Ss.CellValues.InlineString ? c.InlineString?.InnerText : c.CellValue?.Text;
+        for (int r = r1; r <= r2; r++) for (int k = c1; k <= c2; k++) found.Add(held.GetValueOrDefault((r, k)));
+        return found;
+    }
+
+    /// <summary>Something that stands in the text or beside the cells: a picture, or a chart, diagram or shape that is drawn.</summary>
+    private sealed record Graphic(byte[]? Data, XSize? Shown, Action<XGraphics, XRect, double>? Draw = null);
+
+    /// <summary>The chart or diagram in a frame. Null, and said, when there is none that can be drawn.</summary>
+    private static Graphic? Framed(OpenXmlPart owner, OpenXmlElement holder, OfficeArt art, Func<string, List<string?>>? cells = null)
+    {
+        try
+        {
+            XElement frame = XElement.Parse(holder.OuterXml);
+            if (frame.Descendants().FirstOrDefault(e => e.Name.LocalName == "chart") is { } link && OfficeArt.RelationId(link, "id") is { } id && owner.TryGetPartById(id, out OpenXmlPart? part) && part is ChartPart
+                && OfficeChart.Read(art, OfficeArt.Xml(part), cells) is { } chart) return new Graphic(null, null, chart.Draw);
+            if (frame.Descendants().FirstOrDefault(e => e.Name.LocalName == "relIds") is { } ids && OfficeArt.DiagramDrawing(owner, OfficeArt.RelationId(ids, "dm")) is { } drawing)
+                return new Graphic(null, null, (g, box, k) => { if (!art.Diagram(g, drawing, box, k)) LeftOut.Say(NoChart); });
+        }
+        catch (Exception ex) when (ex is System.Xml.XmlException or FormatException or OverflowException or InvalidOperationException or ArgumentException) { AppLogger.Warn("Convert", "A chart or diagram could not be read", ex.Message); }
+        LeftOut.Say(NoChart);
+        return null;
+    }
+
+    internal static List<string> Wrap(XGraphics g, string text, XFont font, double width) => VectorFlowWriter.WrapLines(g, text, font, width);
+
+    private const string NoPicture = "A picture is in a format that cannot be read. It is not in the PDF.";
+    private const string NoChart = "A chart or diagram is of a kind that cannot be drawn. It is not in the PDF. To keep it, use Save as PDF in the Office program itself.";
+
+    /// <summary>What the slides of one master share. <paramref name="Below"/>: only what is not a place for the slide's own text.</summary>
+    private sealed record SlideLook(OfficeArt Art, SlideMasterPart? Master, PresentationPart Deck, bool Below = false)
+    {
+        private readonly XElement? _texts = Master?.SlideMaster?.TextStyles is { } t ? XElement.Parse(t.OuterXml) : null, _usual = Deck.Presentation?.DefaultTextStyle is { } d ? XElement.Parse(d.OuterXml) : null;
+
+        /// <summary>The lists of text styles that apply to a place, the nearest first, and how its text lies.</summary>
+        public (List<XElement> Styles, XElement? Body) Of(SlidePart? slide, P.Shape shape)
+        {
+            var styles = new List<XElement>();
+            XElement? body = null;
+            P.PlaceholderShape? ph = Placeholder(shape);
+            string kind = ph?.Type?.InnerText ?? "obj";
+            if (ph is not null)
+                foreach (P.Shape? above in new[] { InheritedShape(slide, shape, 0), InheritedShape(slide, shape, 1) })
+                    if (above?.TextBody is { } words)
+                    {
+                        if (words.ListStyle is { HasChildren: true } list) styles.Add(XElement.Parse(list.OuterXml));
+                        if (words.BodyProperties is not { } lies) continue;
+                        XElement these = XElement.Parse(lies.OuterXml);
+                        if (body is null) body = these;
+                        else foreach (XAttribute a in these.Attributes()) if (body.Attribute(a.Name) is null) body.Add(a);
+                    }
+            string set = ph is null || kind is "dt" or "ftr" or "sldNum" ? "otherStyle" : kind is "title" or "ctrTitle" ? "titleStyle" : "bodyStyle";
+            if (ph is not null && _texts?.Child(set) is { } fromMaster) styles.Add(fromMaster);
+            if (_usual is not null) styles.Add(_usual);
+            return (styles, body);
+        }
+    }
+
+    private static P.PlaceholderShape? Placeholder(P.Shape shp) => shp.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>();
+
+    private static bool DrawBackground(XGraphics gfx, OpenXmlPart owner, P.Background ground, OfficeArt art, XRect whole)
+    {
+        XElement e = XElement.Parse(ground.OuterXml);
+        if (e.Child("bgPr") is { } own)
+        {
+            if (own.Child("blipFill") is { } picture) { DrawBlip(gfx, owner, picture, whole); return true; }
+            if (art.Fill(own, null, whole) is { } fill) gfx.DrawRectangle(fill.Brush, whole);
+            return true;
+        }
+        if (art.Colour(e.Child("bgRef"), null) is not { } colour) return false;
+        gfx.DrawRectangle(new XSolidBrush(colour), whole);
+        return true;
+    }
+
+    /// <summary>Puts a picture into a box, only the part of it that is shown.</summary>
+    private static void DrawBlip(XGraphics gfx, OpenXmlPart owner, XElement fill, XRect box)
+    {
+        try
+        {
+            if (OfficeArt.RelationId(fill.Child("blip"), "embed") is not { Length: > 0 } id || !owner.TryGetPartById(id, out OpenXmlPart? part) || part is not ImagePart image) return;
+            using var ms = new MemoryStream();
+            using (Stream s = image.GetStream(FileMode.Open, FileAccess.Read)) s.CopyTo(ms);
+            ms.Position = 0;
+            using XImage ximg = OpenPicture(ms);
+            XElement? cut = fill.Child("srcRect") ?? fill.Child("stretch")?.Child("fillRect");
+            double l = OfficeArt.Num(cut, "l", 0) / 100000, t = OfficeArt.Num(cut, "t", 0) / 100000, w = 1 - l - OfficeArt.Num(cut, "r", 0) / 100000, h = 1 - t - OfficeArt.Num(cut, "b", 0) / 100000;
+            if (fill.Child("srcRect") is null or { HasAttributes: false } || w <= 0.01 || h <= 0.01) { gfx.DrawImage(ximg, box); return; }
+            XGraphicsState before = gfx.Save();
+            gfx.IntersectClip(box);
+            gfx.DrawImage(ximg, box.X - l / w * box.Width, box.Y - t / h * box.Height, box.Width / w, box.Height / h);
+            gfx.Restore(before);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Convert", "PPTX image render skipped", ex.Message);
+            LeftOut.Say(NoPicture);
+        }
+    }
+
+    private static void DrawPptxTree(XGraphics gfx, OpenXmlPart owner, OpenXmlCompositeElement tree, SlideLook look, double offX, double offY, double scale)
+    {
+        XRect Place(XRect r) => new(offX + r.X * scale, offY + r.Y * scale, r.Width * scale, r.Height * scale);
+        foreach (OpenXmlElement elem in tree.ChildElements)
+        {
+            // A newer kind of drawing with an older one beside it for programs that do not know it
+            if (elem is AlternateContent either)
+            {
+                if ((OpenXmlCompositeElement?)either.GetFirstChild<AlternateContentFallback>() is { HasChildren: true } old) DrawPptxTree(gfx, owner, old, look, offX, offY, scale);
+                continue;
+            }
+            // What is switched off in the selection pane is not seen on the slide either
+            if (elem.Descendants<P.NonVisualDrawingProperties>().FirstOrDefault()?.Hidden?.Value == true) continue;
             if (elem is P.Picture pic)
-                DrawPptxPicture(gfx, slidePart, pic, offX, offY, scale);
+            {
+                if (look.Below && pic.NonVisualPictureProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>() is not null) continue;
+                XElement xml = XElement.Parse(pic.OuterXml);
+                // The picture is the fill of its frame, so a round frame cuts it round
+                XElement props = new(xml.Child("spPr") ?? new XElement("spPr"));
+                if (props.Child("xfrm") is null) continue;
+                props.Add(new XElement("blipFill", xml.Child("blipFill")?.Nodes()));
+                look.Art.Shape(gfx, new XElement("pic", props), Place, scale, picture: (_, box) => { if (xml.Child("blipFill") is { } fill) DrawBlip(gfx, owner, fill, box); });
+            }
             else if (elem is P.GraphicFrame gf)
-                DrawPptxGraphicFrame(gfx, gf, offX, offY, scale);
+                DrawPptxGraphicFrame(gfx, owner, gf, look, offX, offY, scale);
+            else if (elem is P.ConnectionShape)
+                look.Art.Shape(gfx, XElement.Parse(elem.OuterXml), Place, scale);
             else if (elem is P.Shape shp)
-                DrawPptxShape(gfx, shp, offX, offY, scale, slideWPt, shp.ShapeProperties?.Transform2D ?? InheritedPptxTransform(slidePart, shp));
+            {
+                if (look.Below && Placeholder(shp) is not null) continue;
+                var slide = owner as SlidePart;
+                (List<XElement> styles, XElement? body) = look.Of(slide, shp);
+                DW.Transform2D? inherited = shp.ShapeProperties?.Transform2D ?? InheritedShape(slide, shp, 0)?.ShapeProperties?.Transform2D ?? InheritedShape(slide, shp, 1)?.ShapeProperties?.Transform2D;
+                XElement placed = inherited is not null ? XElement.Parse(inherited.OuterXml) : new XElement("xfrm", new XElement("off", new XAttribute("x", 457200), new XAttribute("y", 457200)), new XElement("ext", new XAttribute("cx", 7315200), new XAttribute("cy", 609600)));
+                look.Art.Shape(gfx, XElement.Parse(shp.OuterXml), Place, scale, placed, styles, body, (fill, box) => DrawBlip(gfx, owner, fill, box));
+            }
             else if (elem is P.GroupShape group)
             {
                 // Children are placed in the group's own coordinates (chOff/chExt), mapped onto its frame (off/ext).
@@ -357,148 +598,43 @@ public static partial class OfficeToPdfService
                 double k = g?.Extents?.Cx?.Value is long ext && g.ChildExtents?.Cx?.Value is long chExt && ext > 0 && chExt > 0 ? (double)ext / chExt : 1.0;
                 double dx = ((g?.Offset?.X?.Value ?? 0L) - (g?.ChildOffset?.X?.Value ?? 0L) * k) / 12700.0 * scale;
                 double dy = ((g?.Offset?.Y?.Value ?? 0L) - (g?.ChildOffset?.Y?.Value ?? 0L) * k) / 12700.0 * scale;
-                DrawPptxTree(gfx, slidePart, group, offX + dx, offY + dy, scale * k, slideWPt);
+                DrawPptxTree(gfx, owner, group, look, offX + dx, offY + dy, scale * k);
             }
         }
     }
 
-    /// <summary>A title or body placeholder usually carries no position of its own: it comes from the layout, else the master.</summary>
-    private static DW.Transform2D? InheritedPptxTransform(SlidePart slidePart, P.Shape shp)
+    /// <summary>The same place on the layout (0) or on the master (1): a title or body usually takes its position and its look from there.</summary>
+    private static P.Shape? InheritedShape(SlidePart? slidePart, P.Shape shp, int level)
     {
-        P.PlaceholderShape? ph = shp.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>();
-        if (ph is null) return null;
+        P.PlaceholderShape? ph = Placeholder(shp);
+        if (ph is null || slidePart is null) return null;
         P.PlaceholderValues type = ph.Type?.Value ?? P.PlaceholderValues.Body;
+        bool title = type == P.PlaceholderValues.Title || type == P.PlaceholderValues.CenteredTitle;
 
-        DW.Transform2D? Find(P.CommonSlideData? data, bool byIndex) => data?.ShapeTree?.Elements<P.Shape>().FirstOrDefault(s =>
+        P.Shape? Find(P.CommonSlideData? data, bool byIndex) => data?.ShapeTree?.Elements<P.Shape>().FirstOrDefault(s =>
         {
-            var other = s.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>();
-            if (other is null || s.ShapeProperties?.Transform2D is null) return false;
-            return byIndex ? ph.Index is not null && other.Index?.Value == ph.Index.Value : (other.Type?.Value ?? P.PlaceholderValues.Body) == type;
-        })?.ShapeProperties?.Transform2D;
+            P.PlaceholderShape? other = Placeholder(s);
+            if (other is null) return false;
+            P.PlaceholderValues its = other.Type?.Value ?? P.PlaceholderValues.Body;
+            return byIndex ? ph.Index is not null && other.Index?.Value == ph.Index.Value : its == type || title && (its == P.PlaceholderValues.Title || its == P.PlaceholderValues.CenteredTitle) || level == 1 && type == P.PlaceholderValues.SubTitle && its == P.PlaceholderValues.Body;
+        });
 
+        if (level == 1) return Find(slidePart.SlideLayoutPart?.SlideMasterPart?.SlideMaster?.CommonSlideData, byIndex: false);
         P.CommonSlideData? layout = slidePart.SlideLayoutPart?.SlideLayout?.CommonSlideData;
-        return Find(layout, byIndex: true) ?? Find(layout, byIndex: false)
-            ?? Find(slidePart.SlideLayoutPart?.SlideMasterPart?.SlideMaster?.CommonSlideData, byIndex: false);
+        return Find(layout, byIndex: true) ?? Find(layout, byIndex: false);
     }
 
-    private static void DrawPptxPicture(XGraphics gfx, SlidePart slidePart, P.Picture pic, double offX, double offY, double scale)
-    {
-        string? relId = pic.BlipFill?.Blip?.Embed?.Value;
-        DW.Transform2D? xfrm = pic.ShapeProperties?.Transform2D;
-        if (string.IsNullOrEmpty(relId) || xfrm?.Offset is null || xfrm.Extents is null) return;
-        try
-        {
-            if (slidePart.GetPartById(relId) is not ImagePart imgPart) return;
-            using var ms = new MemoryStream();
-            using (Stream s = imgPart.GetStream()) s.CopyTo(ms);
-            ms.Position = 0;
-            using XImage ximg = XImage.FromStream(ms);
-            double x = offX + (xfrm.Offset.X?.Value ?? 0L) / 12700.0 * scale;
-            double y = offY + (xfrm.Offset.Y?.Value ?? 0L) / 12700.0 * scale;
-            double w = Math.Max(4.0, (xfrm.Extents.Cx?.Value ?? 0L) / 12700.0 * scale);
-            double h = Math.Max(4.0, (xfrm.Extents.Cy?.Value ?? 0L) / 12700.0 * scale);
-            gfx.DrawImage(ximg, x, y, w, h);
-        }
-        catch (Exception ex) { AppLogger.Warn("Convert", "PPTX image render skipped", ex.Message); }
-    }
-
-    private static void DrawPptxShape(XGraphics gfx, P.Shape shp, double offX, double offY, double scale, double slideWPt, DW.Transform2D? xfrm)
-    {
-        double x = offX + (xfrm?.Offset?.X?.Value ?? (long)(36 * 12700)) / 12700.0 * scale;
-        double y = offY + (xfrm?.Offset?.Y?.Value ?? (long)(36 * 12700)) / 12700.0 * scale;
-        double w = Math.Max(24.0, (xfrm?.Extents?.Cx?.Value ?? (long)((slideWPt - 72) * 12700)) / 12700.0 * scale);
-        double h = Math.Max(14.0, (xfrm?.Extents?.Cy?.Value ?? (long)(48 * 12700)) / 12700.0 * scale);
-
-        DW.RgbColorModelHex? fillRgb = shp.ShapeProperties?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex;
-        bool hasDarkFill = false;
-        if (fillRgb?.Val?.Value is string fHex && TryParseHexColor(fHex, out XColor fillCol))
-        {
-            gfx.DrawRectangle(new XSolidBrush(fillCol), x, y, w, h);
-            hasDarkFill = (fillCol.R * 299 + fillCol.G * 587 + fillCol.B * 114) / 1000 < 130;
-        }
-        DW.Outline? ln = shp.ShapeProperties?.GetFirstChild<DW.Outline>();
-        if (ln?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex?.Val?.Value is string lnHex && TryParseHexColor(lnHex, out XColor lnCol))
-        {
-            double penW = Math.Clamp(((ln.Width?.Value ?? 12700) / 12700.0) * scale, 0.4, 4.0);
-            gfx.DrawRectangle(new XPen(lnCol, penW), x, y, w, h);
-        }
-
-        if (shp.TextBody is null) return;
-        double padX = Math.Max(2.0, 4.0 * scale);
-        double top = y + Math.Max(2.0, 3.0 * scale);
-        double maxW = Math.Max(12.0, w - padX * 2.0);
-        double pageH = gfx.PageSize.Height;
-
-        // Text may run past its box, as on the slide, but never past the page: it is shrunk until it fits.
-        double fit = 1.0;
-        while (fit > 0.3 && Lay(fit, draw: false) > pageH) fit *= 0.92;
-        Lay(fit, draw: true);
-
-        double Lay(double shrink, bool draw)
-        {
-            double curY = top;
-            foreach (DW.Paragraph p in shp.TextBody.Elements<DW.Paragraph>())
-            {
-                var pRuns = new List<(string Text, double Pt, bool Bold, bool Italic, XColor Color)>();
-                bool hasBullet = p.ParagraphProperties?.GetFirstChild<DW.CharacterBullet>() is not null || p.ParagraphProperties?.GetFirstChild<DW.AutoNumberedBullet>() is not null;
-                DW.TextAlignmentTypeValues? rawAl = p.ParagraphProperties?.Alignment?.Value;
-                string align = rawAl == DW.TextAlignmentTypeValues.Center ? "Center"
-                    : rawAl == DW.TextAlignmentTypeValues.Right ? "Right"
-                    : "Left";
-
-                foreach (OpenXmlElement child in p.ChildElements)
-                {
-                    (string txt, DW.RunProperties? rPr) = child switch
-                    {
-                        DW.Run r => (r.Text?.Text ?? string.Empty, r.RunProperties),
-                        DW.Field f => (f.Text?.Text ?? string.Empty, f.RunProperties),
-                        DW.Break => ("\n", null),
-                        _ => (string.Empty, null)
-                    };
-                    if (txt.Length == 0) continue;
-                    double pt = Math.Clamp(((rPr?.FontSize?.Value ?? 1400) / 100.0) * scale, 6.0, 72.0) * shrink;
-                    bool bold = rPr?.Bold?.Value == true;
-                    bool italic = rPr?.Italic?.Value == true;
-                    XColor col = hasDarkFill ? XColors.White : XColor.FromArgb(20, 24, 32);
-                    if (rPr?.GetFirstChild<DW.SolidFill>()?.RgbColorModelHex?.Val?.Value is string rHex && TryParseHexColor(rHex, out XColor rc))
-                        col = rc;
-                    pRuns.Add((txt, pt, bold, italic, col));
-                }
-                if (pRuns.Count == 0) { curY += 6.0 * scale; continue; }
-
-                string fullLine = (hasBullet ? "• " : "") + string.Concat(pRuns.Select(r => r.Text));
-                var primary = pRuns[0];
-                string fontFamily = PdfOperations.ContainsIndic(fullLine) ? "Nirmala UI" : "Segoe UI";
-                XFontStyleEx styleEx = primary.Bold && primary.Italic ? XFontStyleEx.BoldItalic
-                    : primary.Bold ? XFontStyleEx.Bold
-                    : primary.Italic ? XFontStyleEx.Italic
-                    : XFontStyleEx.Regular;
-                var font = new XFont(fontFamily, primary.Pt, styleEx);
-                var brush = new XSolidBrush(primary.Color);
-
-                foreach (string wrapped in VectorFlowWriter.WrapLines(gfx, fullLine, font, maxW))
-                {
-                    if (draw)
-                    {
-                        double lw = gfx.TextWidth(wrapped, font);
-                        double dx = align == "Center" ? x + padX + Math.Max(0, (maxW - lw) * 0.5)
-                            : align == "Right" ? x + padX + Math.Max(0, maxW - lw)
-                            : x + padX;
-                        gfx.DrawText(wrapped, font, brush, new XPoint(dx, curY + primary.Pt * 0.88));
-                    }
-                    curY += primary.Pt * 1.28;
-                }
-                curY += 2.0 * scale;
-            }
-            return curY;
-        }
-    }
-
-    private static void DrawPptxGraphicFrame(XGraphics gfx, P.GraphicFrame gf, double offX, double offY, double scale)
+    private static void DrawPptxGraphicFrame(XGraphics gfx, OpenXmlPart owner, P.GraphicFrame gf, SlideLook look, double offX, double offY, double scale)
     {
         DW.Table? tbl = gf.Graphic?.GraphicData?.GetFirstChild<DW.Table>();
         P.Transform? xfrm = gf.Transform;
-        if (tbl is null || xfrm?.Offset is null || xfrm.Extents is null) return;
+        if (tbl is null)
+        {
+            if (Framed(owner, gf, look.Art) is { Draw: { } draw })
+                draw(gfx, new XRect(offX + (xfrm?.Offset?.X?.Value ?? 0L) / 12700.0 * scale, offY + (xfrm?.Offset?.Y?.Value ?? 0L) / 12700.0 * scale, Math.Max(24, (xfrm?.Extents?.Cx?.Value ?? 0L) / 12700.0 * scale), Math.Max(24, (xfrm?.Extents?.Cy?.Value ?? 0L) / 12700.0 * scale)), scale);
+            return;
+        }
+        if (xfrm?.Offset is null || xfrm.Extents is null) return;
 
         double tx = offX + (xfrm.Offset.X?.Value ?? 0L) / 12700.0 * scale;
         double ty = offY + (xfrm.Offset.Y?.Value ?? 0L) / 12700.0 * scale;
@@ -966,9 +1102,9 @@ public static partial class OfficeToPdfService
         return byStyle;
     }
 
-    private const string ShortDate = "<short date>";
+    internal const string ShortDate = "<short date>";
 
-    /// <summary>A number as Excel shows it under the format code, or null for a kind not covered here (scientific, fraction, elapsed time, text).</summary>
+    /// <summary>A number as Excel shows it under the format code, or null for a kind not covered here (scientific, fraction, text).</summary>
     internal static string? FormatExcelNumber(double value, string code, bool date1904 = false)
     {
         if (code.Equals("General", StringComparison.OrdinalIgnoreCase) || !double.IsFinite(value)) return null;
@@ -977,12 +1113,12 @@ public static partial class OfficeToPdfService
         string bare = Regex.Replace(sections[0], @"""[^""]*""|\\.|_.|\*.|\[[^\]]*\]", "");
         // General with text around it: keep the number as it is rather than print the word.
         if (Regex.IsMatch(Regex.Replace(code, @"""[^""]*""|\\.", ""), "General", RegexOptions.IgnoreCase)) return null;
-        if (code.StartsWith(ShortDate, StringComparison.Ordinal) || Regex.IsMatch(bare, "[ydhs]", RegexOptions.IgnoreCase)
+        if (code.StartsWith(ShortDate, StringComparison.Ordinal) || Regex.IsMatch(bare, "[ydhs]", RegexOptions.IgnoreCase) || Regex.IsMatch(sections[0], @"\[(h+|m+|s+)\]", RegexOptions.IgnoreCase)
             || (bare.Contains('m', StringComparison.OrdinalIgnoreCase) && bare.IndexOfAny(['0', '#']) < 0))
         {
             // A workbook in the 1904 date system (old Mac files) counts its days from 1462 days later.
             double serial = date1904 ? value + 1462 : value;
-            return value >= 0 && serial <= 2958465 ? FormatExcelDate(serial, sections[0]) : null;
+            return value >= 0 && serial <= 2958465 ? FormatExcelDate(serial, sections[0], value) : null;
         }
 
         // Which section: by its condition ([>=100000]) where there are any, else positive; negative; zero.
@@ -1106,19 +1242,25 @@ public static partial class OfficeToPdfService
         return (minus ? "-" : "") + result;
     }
 
-    private static string? FormatExcelDate(double serial, string section)
+    /// <param name="length">The value itself, for a format that counts on over 24 hours ([h]:mm); a date system has no part in that.</param>
+    private static string FormatExcelDate(double serial, string section, double length)
     {
-        DateTime date = DateTime.FromOADate(serial);
+        // Excel rounds to the second, or to the part of it that is shown
+        int places = Math.Min(3, Regex.Match(Regex.Replace(section, @"""[^""]*""|\\.", ""), @"(?<=[sS]\]?)\.(0+)").Groups[1].Length);
+        double seconds = Math.Round(serial * 86400, places, MidpointRounding.AwayFromZero), lasts = Math.Round(length * 86400, places, MidpointRounding.AwayFromZero);
+        double day = Math.Floor(seconds / 86400);
+        // Excel counts a 29 February 1900 that never was, so its first two months lie a day later; day 0 is a time without a date
+        DateTime date = DateTime.FromOADate(day < 60 ? Math.Max(1, day) + 1 : day).AddMilliseconds(Math.Round((seconds - day * 86400) * 1000));
         if (section == ShortDate) return WindowsDateTime.FormatDate(date);
         if (section.StartsWith(ShortDate, StringComparison.Ordinal))
             return WindowsDateTime.FormatDate(date) + " " + date.ToString("H:mm", CultureInfo.InvariantCulture);
-        if (Regex.IsMatch(section, @"\[(h+|m+|s+)\]", RegexOptions.IgnoreCase)) return null;
 
         // Month and day names in English where the format says so, else in the Windows language.
         CultureInfo names = Regex.IsMatch(section, @"-[0-9A-Fa-f]*(409|809|4009)\]") ? CultureInfo.InvariantCulture : CultureInfo.CurrentCulture;
         bool twelveHour = Regex.IsMatch(section, "AM/PM|A/P", RegexOptions.IgnoreCase);
         List<string> parts = [.. Regex.Matches(section, @"""[^""]*""|\\.|_.|\*.|\[[^\]]*\]|AM/PM|A/P|y+|m+|d+|h+|s+|\.0+|.", RegexOptions.IgnoreCase).Select(m => m.Value)];
         static bool Is(string part, char letter) => char.ToLowerInvariant(part[0]) == letter;
+        static string Bare(string part) => part is ['[', 'h' or 'H' or 's' or 'S', ..] ? part[1..] : part;
         var result = new StringBuilder();
         for (int i = 0; i < parts.Count; i++)
         {
@@ -1127,18 +1269,21 @@ public static partial class OfficeToPdfService
             if (p[0] == '"') result.Append(p.Trim('"'));
             else if (p[0] == '\\') result.Append(p[1..]);
             else if (p[0] == '_') result.Append(' ');
+            else if (Regex.Match(p, @"^\[(h+|m+|s+)\]$", RegexOptions.IgnoreCase) is { Success: true } all)
+                result.Append(Math.Floor(lasts / (char.ToLowerInvariant(p[1]) switch { 'h' => 3600, 'm' => 60, _ => 1 })).ToString(new string('0', all.Groups[1].Length), CultureInfo.InvariantCulture));
             else if (p[0] is '*' or '[') continue;
+            else if (p[0] == '.' && n > 1) result.Append((lasts - Math.Floor(lasts)).ToString("." + new string('0', Math.Min(3, n - 1)), CultureInfo.InvariantCulture));
             else if (p.Equals("AM/PM", StringComparison.OrdinalIgnoreCase)) result.Append(date.Hour < 12 ? "AM" : "PM");
             else if (p.Equals("A/P", StringComparison.OrdinalIgnoreCase)) result.Append(date.Hour < 12 ? "A" : "P");
             else if (Is(p, 'y')) result.Append(date.ToString(n > 2 ? "yyyy" : "yy", CultureInfo.InvariantCulture));
-            else if (Is(p, 'd')) result.Append(n >= 3 ? date.ToString(n == 3 ? "ddd" : "dddd", names) : date.Day.ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
+            else if (Is(p, 'd')) result.Append(n >= 3 ? date.ToString(n == 3 ? "ddd" : "dddd", names) : (day < 1 ? 0 : date.Day).ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
             else if (Is(p, 'h')) result.Append((twelveHour ? (date.Hour + 11) % 12 + 1 : date.Hour).ToString(n >= 2 ? "00" : "0", CultureInfo.InvariantCulture));
             else if (Is(p, 's')) result.Append(date.Second.ToString(n >= 2 ? "00" : "0", CultureInfo.InvariantCulture));
             else if (Is(p, 'm'))
             {
                 // "m" means minutes after an hour or before a second, otherwise the month.
-                string? before = parts.Take(i).LastOrDefault(x => Is(x, 'h') || Is(x, 'y') || Is(x, 'd') || Is(x, 's') || Is(x, 'm'));
-                string? after = parts.Skip(i + 1).FirstOrDefault(x => Is(x, 'h') || Is(x, 'y') || Is(x, 'd') || Is(x, 's') || Is(x, 'm'));
+                string? before = parts.Take(i).Select(Bare).LastOrDefault(x => Is(x, 'h') || Is(x, 'y') || Is(x, 'd') || Is(x, 's') || Is(x, 'm'));
+                string? after = parts.Skip(i + 1).Select(Bare).FirstOrDefault(x => Is(x, 'h') || Is(x, 'y') || Is(x, 'd') || Is(x, 's') || Is(x, 'm'));
                 if (n <= 2 && ((before is not null && Is(before, 'h')) || (after is not null && Is(after, 's'))))
                     result.Append(date.Minute.ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
                 else if (n <= 2) result.Append(date.Month.ToString(n == 2 ? "00" : "0", CultureInfo.InvariantCulture));
@@ -1596,7 +1741,7 @@ public static partial class OfficeToPdfService
             try
             {
                 using var ms = new MemoryStream(imageBytes, writable: false);
-                using var xImg = XImage.FromStream(ms);
+                using XImage xImg = OpenPicture(ms);
                 double maxW = ContentW;
                 double maxH = Math.Min(320.0, (_pageH - _layout.Top - _layout.Bottom) * 0.55);
                 double ptW = shown?.Width ?? (xImg.PointWidth > 1 ? xImg.PointWidth : xImg.PixelWidth * 0.75);
@@ -1612,7 +1757,28 @@ public static partial class OfficeToPdfService
             catch (Exception ex)
             {
                 AppLogger.Warn("OfficeToPdf", "Embedded image draw skipped", ex.Message);
+                LeftOut.Say(NoPicture);
             }
+        }
+
+        /// <summary>A picture, chart, diagram or shape, in the middle of the page and as large as in its own program where that fits.</summary>
+        public void DrawGraphic(Graphic what)
+        {
+            if (what.Data is not null) { DrawEmbeddedImage(what.Data, what.Shown); return; }
+            if (_page is null || _gfx is null) StartNewPage();
+            XSize size = what.Shown ?? new XSize(360, 216);
+            double k = Math.Min(1.0, Math.Min(ContentW / Math.Max(1.0, size.Width), (_pageH - _layout.Top - _layout.Bottom) * 0.9 / Math.Max(1.0, size.Height)));
+            XRect box = new(_layout.Left + (ContentW - size.Width * k) / 2, _y, size.Width * k, size.Height * k);
+            if (box.Bottom > Bottom) { StartNewPage(); box.Y = _y; }
+            XGraphicsState before = _gfx!.Save();
+            try { what.Draw!(_gfx, box, k); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                AppLogger.Warn("OfficeToPdf", "A chart or shape could not be drawn", ex.Message);
+                LeftOut.Say(NoChart);
+            }
+            _gfx.Restore(before);
+            _y = box.Bottom + 8.0;
         }
 
         public void DrawWrappedParagraph(string text, double fontSize, bool bold, bool isHeading = false, bool monospace = false, string alignment = "Left")

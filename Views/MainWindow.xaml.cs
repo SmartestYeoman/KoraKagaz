@@ -11,7 +11,6 @@ using Microsoft.Win32;
 using Wpf.Ui.Controls;
 using Button = System.Windows.Controls.Button;
 using ScrollViewer = System.Windows.Controls.ScrollViewer;
-using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxImage = System.Windows.MessageBoxImage;
 using MessageBoxResult = System.Windows.MessageBoxResult;
@@ -73,9 +72,7 @@ public partial class MainWindow : FluentWindow
     private string _activeTaskLabel = string.Empty;
     private readonly List<CancellationTokenSource> _activeTaskCts = [];
     private System.Windows.Threading.DispatcherTimer? _depAutoCheckTimer;
-    private bool _depCheckPromptShown;
     private System.Windows.Threading.DispatcherTimer? _appUpdateTimer;
-    private bool _appUpdatePromptShown;
     private AppUpdateCheckResult? _cachedAppUpdateResult;
     private static bool s_appUpdateCheckStarted;
     private bool _sidebarBeforeSplit = true;
@@ -105,6 +102,8 @@ public partial class MainWindow : FluentWindow
     {
         _persistWindowState = restoreWindowState;
         InitializeComponent();
+        Loaded += (_, _) => LeftOut.Told = SayLeftOut;
+        Activated += (_, _) => LeftOut.Told = SayLeftOut;
         SizeChanged += (_, _) => SyncJobsBar();
         _activeView = PrimaryView;
         TitlebarLogoHost.Content = KoraKagazBrand.CreateLogoMark(20, animated: false, hoverTrigger: BrandLogoBtn);
@@ -147,12 +146,14 @@ public partial class MainWindow : FluentWindow
         SplitView.ExternalChangeReloadRequested += () => ReloadViewFromDisk(SplitView);
         PrimaryView.ExternalChangeKeepMineRequested += () => DismissExternalChangeForView(PrimaryView);
         SplitView.ExternalChangeKeepMineRequested += () => DismissExternalChangeForView(SplitView);
-        PrimaryView.SignaturePlacementConfirmed += opts => ExecuteSignPdf(PrimaryView, opts);
-        SplitView.SignaturePlacementConfirmed += opts => ExecuteSignPdf(SplitView, opts);
+        PrimaryView.SignaturePlacementConfirmed += opts => RunUiAction("DSC", "Signing", () => ExecuteSignPdfAsync(PrimaryView, opts));
+        SplitView.SignaturePlacementConfirmed += opts => RunUiAction("DSC", "Signing", () => ExecuteSignPdfAsync(SplitView, opts));
         PrimaryView.EditSignatureOptionsRequested += opts => { SetActivePane(PrimaryView); OpenSignPdfDialog(PrimaryView, opts); };
         SplitView.EditSignatureOptionsRequested += opts => { SetActivePane(SplitView); OpenSignPdfDialog(SplitView, opts); };
-        PrimaryView.PreferenceChanged += PersistAppPreferencesNow;
-        SplitView.PreferenceChanged += PersistAppPreferencesNow;
+        PrimaryView.PreferenceChanged += () => PersistAppPreferencesNow();
+        PrimaryView.Failed += SayFailed;
+        SplitView.Failed += SayFailed;
+        SplitView.PreferenceChanged += () => PersistAppPreferencesNow();
         PrimaryView.SignatureClicked += sigIdx => RunUiAction("DSC", "Verify signatures", () => OpenVerifySignaturesDialogAsync(PrimaryView.Engine, sigIdx, goOnline: false));
         SplitView.SignatureClicked += sigIdx => RunUiAction("DSC", "Verify signatures", () => OpenVerifySignaturesDialogAsync(SplitView.Engine, sigIdx, goOnline: false));
         PrimaryView.UnsignedSignatureClicked += uf => { SetActivePane(PrimaryView); OpenSignPdfDialog(PrimaryView, initialOptions: null, preselectedUnsignedField: uf); };
@@ -239,14 +240,17 @@ public partial class MainWindow : FluentWindow
         };
     }
 
+    /// <summary>The app was started by opening a file. That file comes first: no welcome, no "what's new" in front of it. They come at the next start without one.</summary>
+    internal bool StartsWithFiles { get; init; }
+
     private void RunOnboardingLifecycleIfNeeded()
     {
         if (MotionEffects.SuppressForAudit) return;
-        bool launchedWithFile = _tabs.Count > 0;
+        bool launchedWithFile = StartsWithFiles || _tabs.Count > 0;
 
         if (UxLifecycleService.ShouldShowFirstRunSetup(_uxState, launchedWithFile))
         {
-            var setup = new FirstRunSetupDialog(_isDark, _uxState.UserDisplayName) { Owner = this };
+            var setup = new FirstRunSetupDialog(_isDark, _uxState.UserDisplayName, lookForUpdates: true) { Owner = this };
             if (setup.ShowDialog() == true)
             {
                 _uxState = _uxState with
@@ -273,7 +277,9 @@ public partial class MainWindow : FluentWindow
             }
             else
             {
-                _uxState = _uxState with { OnboardingCompleted = true };
+                // Closed without Start: what the switch showed counts, and it showed that updates are looked for unless it was switched off
+                AppUpdaterService.AutoCheckEnabled = DependencyUpdaterService.AutoCheckEnabled = setup.SelectedAutoUpdateChecks;
+                _uxState = _uxState with { OnboardingCompleted = true, LastSeenWhatsNewVersion = AppUpdaterService.CurrentVersion };
                 PersistAppPreferencesNow();
             }
         }
@@ -330,6 +336,9 @@ public partial class MainWindow : FluentWindow
         ApplyStudioVisualTheme();
     }
 
+    static MainWindow() => Outside.IsOpen = (path, except) => Application.Current?.Windows.OfType<MainWindow>()
+        .Any(w => w._tabs.Any(t => !ReferenceEquals(t.Engine, except) && string.Equals(t.Engine.FilePath, path, StringComparison.OrdinalIgnoreCase))) == true;
+
     private bool IsFileOpenInOtherWindow(string filePath, string? diskHash, out MainWindow? ownerWin, out int tabIdx)
     {
         ownerWin = null;
@@ -358,8 +367,7 @@ public partial class MainWindow : FluentWindow
 
     public void OpenPdfFile(string filePath, bool intoSplit = false)
     {
-        if (!File.Exists(filePath)) return;
-        if (MotionEffects.SuppressForAudit)
+        if (MotionEffects.SuppressForAudit && File.Exists(filePath))
         {
             OpenPdfFileSync(filePath, intoSplit);
             return;
@@ -367,9 +375,22 @@ public partial class MainWindow : FluentWindow
         _ = OpenPdfFilesAsync([filePath], intoSplit);
     }
 
+    /// <summary>Files handed over by Windows that are gone or are no PDF. Doing nothing would look like a broken app.</summary>
+    internal void SayNotOpened(IReadOnlyList<string> paths)
+    {
+        if (paths.Count == 0) return;
+        string names = string.Join(", ", paths.Take(3).Select(Path.GetFileName)) + (paths.Count > 3 ? $" and {paths.Count - 3} more" : "");
+        bool gone = paths.All(p => !File.Exists(p));
+        string why = gone ? $"{names} {(paths.Count == 1 ? "is" : "are")} no longer there. Maybe it was moved, renamed or deleted."
+            : $"{names} {(paths.Count == 1 ? "is not a PDF" : "are not PDFs")}. To turn Word, Excel, PowerPoint files or pictures into a PDF, use Create PDF.";
+        AppLogger.Warn("Open", "Not opened: " + why);
+        SayFailed(paths.Count == 1 ? "The file was not opened" : "Some files were not opened", why);
+    }
+
     public async Task OpenPdfFilesAsync(IReadOnlyList<string> filePaths, bool intoSplit = false)
     {
         var valid = filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
+        SayNotOpened([.. filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && !File.Exists(p))]);
         if (valid.Count == 0) return;
 
         bool multi = valid.Count > 1;
@@ -524,6 +545,7 @@ public partial class MainWindow : FluentWindow
             }
             catch (PdfPasswordRequiredException)
             {
+                if (password is null && KnownPassword(filePath) is { } known) { password = known; continue; }
                 var dlg = new PasswordDialog(Path.GetFileName(filePath)) { Owner = this };
                 if (dlg.ShowDialog() != true) return null;
                 password = dlg.EnteredPassword;
@@ -540,6 +562,10 @@ public partial class MainWindow : FluentWindow
             }
         }
     }
+
+    /// <summary>A password that was typed for an open document and opens this file too, such as pages taken from it.</summary>
+    private string? KnownPassword(string filePath) => _tabs.SelectMany(t => new[] { t.Engine.OpenedPassword, t.OriginalPassword })
+        .Where(p => !string.IsNullOrEmpty(p)).Distinct().FirstOrDefault(p => { try { PdfEngine.OpenFile(filePath, p).Dispose(); return true; } catch (Exception) { return false; /* the answer: it does not open it */ } });
 
     private async Task<PdfEngine?> TryOpenDetachedSnapshotAsync(string filePath, string displayName)
     {
@@ -819,6 +845,7 @@ public partial class MainWindow : FluentWindow
             }
             catch (PdfPasswordRequiredException)
             {
+                if (password is null && KnownPassword(filePath) is { } known) { password = known; continue; }
                 var dlg = new PasswordDialog(Path.GetFileName(filePath)) { Owner = this };
                 if (dlg.ShowDialog() != true) return null;
                 password = dlg.EnteredPassword;
@@ -1056,10 +1083,23 @@ public partial class MainWindow : FluentWindow
             if (res != MessageBoxResult.Yes) return;
         }
 
+        if (Reload(tab, oldEngine.OpenedPassword)) view.ShowToast($"Reloaded latest version of \"{tab.Engine.FileName}\" from disk");
+    }
+
+    /// <summary>After a tool replaced the file of an open document: its tab shows the new content. Else the old content would be saved over it later.</summary>
+    private void ShowNewContent(string path, string? password)
+    {
+        if (_tabs.FirstOrDefault(t => string.Equals(t.Engine.FilePath, path, StringComparison.OrdinalIgnoreCase)) is { } tab) Reload(tab, password);
+    }
+
+    private bool Reload(TabDoc tab, string? password)
+    {
+        PdfEngine oldEngine = tab.Engine;
+        string path = oldEngine.FilePath;
         PdfEngine? reloaded = null;
         try
         {
-            reloaded = PdfEngine.OpenFile(path, oldEngine.OpenedPassword);
+            reloaded = PdfEngine.OpenFile(path, password);
         }
         catch (PdfPasswordRequiredException)
         {
@@ -1069,9 +1109,9 @@ public partial class MainWindow : FluentWindow
         {
             AppLogger.Error("File", $"Reload from disk failed for '{path}'", ex);
             MessageBox.Show(this, $"Could not reload PDF from disk:\n{ex.Plain()}", "Reload Failed", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
+            return false;
         }
-        if (reloaded is null) return;
+        if (reloaded is null) return false;
 
         ClearUndoStack(tab.UndoStack);
         ClearUndoStack(tab.RedoStack);
@@ -1104,8 +1144,28 @@ public partial class MainWindow : FluentWindow
         oldEngine.Dispose();
         RebuildTabStrip();
         SyncToolbar();
-        view.ShowToast($"Reloaded latest version of \"{reloaded.FileName}\" from disk");
+        return true;
     }
+
+    private bool IsProtected(PdfEngine eng) => eng.IsEncrypted || FindTabForEngine(eng) is { WasOriginallyEncrypted: true };
+
+    /// <summary>Gives a file made from this document the same protection. A document that was changed is open inside the app, but still counts as protected.</summary>
+    private Func<byte[], byte[]> ProtectedLike(PdfEngine eng)
+    {
+        if (eng.IsEncrypted)
+        {
+            (string? password, uint limits) = (eng.OpenedPassword, eng.DocumentPermissions);
+            byte[]? like = null;
+            return made => PdfProtectionCopy.Keep(made, like ??= PdfProtectionCopy.Remember(eng.RawBytes, password), password, limits);
+        }
+        if (FindTabForEngine(eng) is not { WasOriginallyEncrypted: true } tab) return made => made;
+        (Task<byte[]?>? kept, string? known, uint allowed) = (tab.Protection, tab.OriginalPassword, tab.OriginalPermissions);
+        return made => PdfProtectionCopy.Keep(made, kept?.GetAwaiter().GetResult(), known, allowed);
+    }
+
+    private static string SignatureNote(PdfEngine eng) => eng.SignatureCount > 0 ? $" The {(eng.SignatureCount == 1 ? "signature is" : "signatures are")} only valid in the original." : "";
+
+    private void SayUnprotected(string path) => ShowToolNote("The new file has no password", $"One of the files was protected. {Path.GetFileName(path)} opens without a password.", stays: true, null, ("Set a password", () => SecurityPdf_Click(this, new RoutedEventArgs())));
 
     internal void SyncWindowTitle()
     {
@@ -1244,7 +1304,7 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void UndoOrRedo(bool isRedo)
+    private void UndoOrRedo(bool isRedo, bool quiet = false)
     {
         DrainPendingViewEditsSynchronously();
         TabDoc? tab = FindTabForEngine(_activeView.Engine);
@@ -1310,7 +1370,7 @@ public partial class MainWindow : FluentWindow
         oldEngine.Dispose();
         string opLabel = string.IsNullOrWhiteSpace(entry.ActionLabel) ? "Edit" : entry.ActionLabel;
         AppLogger.Action("History", isRedo ? $"Redo applied: {opLabel}" : $"Undo applied: {opLabel}");
-        _activeView.ShowToast(isRedo ? $"Redid: {opLabel}" : $"Undid: {opLabel}");
+        if (!quiet) _activeView.ShowToast(isRedo ? $"Redid: {opLabel}" : $"Undid: {opLabel}");
         if (dirtyChanged) RebuildTabStrip();
         SyncToolbar();
     }
@@ -1384,7 +1444,7 @@ public partial class MainWindow : FluentWindow
                 DefaultExt = ".pdf"
             };
             DialogPathMemory.ApplySaveDirectory(dlg, fallbackDir);
-            if (dlg.ShowDialog(this) != true) return false;
+            if (Outside.Choose(dlg, this, engine) != true) return false;
             targetPath = dlg.FileName;
             DialogPathMemory.RememberSavePath(targetPath);
         }
@@ -2461,7 +2521,7 @@ public partial class MainWindow : FluentWindow
                 e.Handled = true;
                 _draggingTabIndex = idx;
                 _tabDragStarted = false;
-                _tabDragStartScreen = pill.PointToScreen(e.GetPosition(pill));
+                _tabDragStartScreen = pill.PointToScreen(e.At(pill));
             };
 
             pill.MouseDown += (_, e) => { if (e.ChangedButton == MouseButton.Middle) { e.Handled = true; CloseTab(idx); } };
@@ -2474,10 +2534,10 @@ public partial class MainWindow : FluentWindow
 
     private void TabsScroller_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (_draggingTabIndex < 0 || _draggingTabIndex >= _tabs.Count || e.LeftButton != MouseButtonState.Pressed)
+        if (_draggingTabIndex < 0 || _draggingTabIndex >= _tabs.Count || !e.LeftDown())
             return;
 
-        Point curScreen = TabsScroller.PointToScreen(e.GetPosition(TabsScroller));
+        Point curScreen = TabsScroller.PointToScreen(e.At(TabsScroller));
         Point startWin = PointFromScreen(_tabDragStartScreen);
         Point winPt = PointFromScreen(curScreen);
         double dx = winPt.X - startWin.X;
@@ -2488,6 +2548,7 @@ public partial class MainWindow : FluentWindow
             _tabDragStarted = true;
             TabsScroller.CaptureMouse();
             RebuildTabStrip();
+            if (_draggingTabIndex < 0) return; // the mouse was taken away again at once: the drag is over
         }
 
         int idx = _draggingTabIndex;
@@ -2627,6 +2688,13 @@ public partial class MainWindow : FluentWindow
     private TabDoc? ExtractTabDocForTransfer(int index)
     {
         if (index < 0 || index >= _tabs.Count) return null;
+        if (_backgroundJobs.Any(j => j.Running && ReferenceEquals(j.Engine, _tabs[index].Engine)))
+        {
+            _activeView.ShowToast("A tool still works on this file. Wait for it or stop it in the bar below"); // its result would find no tab
+            return null;
+        }
+        DrainPendingViewEditsSynchronously(); // a change still on its way would be lost
+        if (index >= _tabs.Count) return null;
         if (index == _activeTabIndex) SaveCurrentTabState();
         TabDoc doc = _tabs[index];
 
@@ -2713,8 +2781,10 @@ public partial class MainWindow : FluentWindow
         {
             DpiScale dpi = VisualTreeHelper.GetDpi(this);
             newWin.WindowStartupLocation = WindowStartupLocation.Manual;
-            newWin.Left = Math.Max(0, pt.X / dpi.DpiScaleX - 180);
-            newWin.Top = Math.Max(0, pt.Y / dpi.DpiScaleY - 40);
+            // A second screen can lie to the left of the first or above it: its places are below zero
+            (double left, double top) = (SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop);
+            newWin.Left = Math.Clamp(pt.X / dpi.DpiScaleX - 180, left, left + Math.Max(0, SystemParameters.VirtualScreenWidth - 300));
+            newWin.Top = Math.Clamp(pt.Y / dpi.DpiScaleY - 40, top, top + Math.Max(0, SystemParameters.VirtualScreenHeight - 200));
         }
         newWin.Show();
         newWin.AcceptTransferredTabDoc(doc);
@@ -2739,7 +2809,9 @@ public partial class MainWindow : FluentWindow
         for (int i = _tabs.Count - 1; i >= 0; i--)
         {
             if (ReferenceEquals(_tabs[i], keep)) continue;
+            int before = _tabs.Count;
             CloseTab(i);
+            if (_tabs.Count == before) return; // the user pressed Cancel
         }
     }
 
@@ -2747,7 +2819,11 @@ public partial class MainWindow : FluentWindow
     {
         if (keepIndex < 0 || keepIndex >= _tabs.Count - 1) return;
         for (int i = _tabs.Count - 1; i > keepIndex; i--)
+        {
+            int before = _tabs.Count;
             CloseTab(i);
+            if (_tabs.Count == before) return; // the user pressed Cancel
+        }
     }
 
     internal void CloseAllTabs()
@@ -3339,6 +3415,13 @@ public partial class MainWindow : FluentWindow
             // Let PageBox, SearchInput, and inline AcroForm editors handle their own Escape first.
             if (inText) return;
 
+            // What is going on on the page comes first: someone who stops drawing does not mean the list of tools beside it.
+            if (!_showingHome && (_showingOrganizeGrid ? OrganizeGridView.HasChosen && OrganizeGridView.HandleKeyboardShortcut(Key.Escape, mods) : _activeView.HandleEscape()))
+            {
+                e.Handled = true;
+                return;
+            }
+
             if (_aiSidebarVisible)
             {
                 SetAiSidebarVisible(false);
@@ -3367,10 +3450,7 @@ public partial class MainWindow : FluentWindow
                     SetHomeVisible(false);
                     e.Handled = true;
                 }
-                return;
             }
-
-            if (_activeView.HandleEscape()) e.Handled = true;
             return;
         }
 
